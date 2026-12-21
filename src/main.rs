@@ -18,6 +18,7 @@ mod mp3fix;
 #[cfg(target_os = "android")]
 mod nfs;
 #[cfg(feature = "gui")]
+mod discogs;
 mod musicbrainz;
 mod fileops;
 mod formattest;

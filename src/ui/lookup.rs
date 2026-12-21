@@ -1,9 +1,10 @@
-//! Tagging > Look up on MusicBrainz: find the selected album's release, preview how its tracks
+//! Tagging > Look up tags (MusicBrainz or Discogs): find the selected album's release, preview how its tracks
 //! line up with the files, then write the tags (and save the front cover when the folder has no
 //! picture).
 
 use super::actions::{batch, taggable};
 use super::Ui;
+use crate::discogs as dg;
 use crate::musicbrainz::{self as mb, Candidate, FileInfo, Mapping, Release};
 use crate::tags;
 use crate::track::{fmt_time, Track};
@@ -16,6 +17,9 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, TryRecvError};
 use std::time::Duration;
+
+/// Settings key for the source last chosen.
+const SOURCE_SETTING: &str = "lookup.source";
 
 /// How many of the best-fitting search results are read in full to compare track lengths.
 const CHECK: usize = 6;
@@ -77,6 +81,8 @@ struct Lookup {
     shown: RefCell<Option<String>>,
     /// Bumped by each search, so the results of an older one are dropped.
     generation: Cell<u32>,
+    /// Searching Discogs rather than MusicBrainz.
+    discogs: Cell<bool>,
     /// The user clicked a release: don't move the selection for them.
     picked: Cell<bool>,
     /// Selecting a row from code, not a click.
@@ -111,7 +117,7 @@ pub fn open(ui: &Rc<Ui>) {
     let bare_dirs: Vec<String> = dirs.into_iter().filter(|d| crate::art::default_image(&crate::art::images(d)).is_none()).collect();
 
     let win = gtk::Window::builder()
-        .title(format!("Look up on MusicBrainz ({} track{})", tracks.len(), if tracks.len() == 1 { "" } else { "s" }))
+        .title(format!("Look up tags ({} track{})", tracks.len(), if tracks.len() == 1 { "" } else { "s" }))
         .transient_for(&ui.win)
         .modal(true)
         .default_width(980)
@@ -128,6 +134,16 @@ pub fn open(ui: &Rc<Ui>) {
         l
     };
     let saved_contact = ui.db.borrow().setting(mb::CONTACT_SETTING).unwrap_or_default();
+    let saved_token = ui.db.borrow().setting(dg::TOKEN_SETTING).unwrap_or_default();
+    let discogs = ui.db.borrow().setting(SOURCE_SETTING).as_deref() == Some("discogs");
+    let source = gtk::DropDown::from_strings(&["MusicBrainz", "Discogs"]);
+    source.set_selected(discogs as u32);
+    let token_e = gtk::PasswordEntry::builder()
+        .show_peek_icon(true)
+        .placeholder_text("Personal access token from discogs.com > Settings > Developers")
+        .hexpand(true)
+        .build();
+    token_e.set_text(&saved_token);
     let contact_e = gtk::Entry::builder()
         .text(&saved_contact)
         .placeholder_text("Your email address: MusicBrainz answers no one without a contact")
@@ -138,16 +154,34 @@ pub fn open(ui: &Rc<Ui>) {
     let id_e = gtk::Entry::builder().placeholder_text("https://musicbrainz.org/release/…").hexpand(true).build();
     let search_b = gtk::Button::with_label("Search");
     let id_b = gtk::Button::with_label("Look up");
-    grid.attach(&label("Contact"), 0, 0, 1, 1);
-    grid.attach(&contact_e, 1, 0, 1, 1);
-    grid.attach(&label("Artist"), 0, 1, 1, 1);
-    grid.attach(&artist_e, 1, 1, 1, 1);
-    grid.attach(&label("Album"), 0, 2, 1, 1);
-    grid.attach(&album_e, 1, 2, 1, 1);
-    grid.attach(&search_b, 2, 2, 1, 1);
-    grid.attach(&label("Release link or ID"), 0, 3, 1, 1);
-    grid.attach(&id_e, 1, 3, 1, 1);
-    grid.attach(&id_b, 2, 3, 1, 1);
+    let contact_l = label("Contact");
+    let token_l = label("Token");
+    grid.attach(&label("Source"), 0, 0, 1, 1);
+    grid.attach(&source, 1, 0, 1, 1);
+    grid.attach(&contact_l, 0, 1, 1, 1);
+    grid.attach(&contact_e, 1, 1, 1, 1);
+    grid.attach(&token_l, 0, 1, 1, 1);
+    grid.attach(&token_e, 1, 1, 1, 1);
+    grid.attach(&label("Artist"), 0, 2, 1, 1);
+    grid.attach(&artist_e, 1, 2, 1, 1);
+    grid.attach(&label("Album"), 0, 3, 1, 1);
+    grid.attach(&album_e, 1, 3, 1, 1);
+    grid.attach(&search_b, 2, 3, 1, 1);
+    grid.attach(&label("Release link or ID"), 0, 4, 1, 1);
+    grid.attach(&id_e, 1, 4, 1, 1);
+    grid.attach(&id_b, 2, 4, 1, 1);
+    // Only the chosen source's sign-in row shows.
+    let show_source = {
+        let (cl, ce, tl, te, id) = (contact_l.clone(), contact_e.clone(), token_l.clone(), token_e.clone(), id_e.clone());
+        move |discogs: bool| {
+            cl.set_visible(!discogs);
+            ce.set_visible(!discogs);
+            tl.set_visible(discogs);
+            te.set_visible(discogs);
+            id.set_placeholder_text(Some(if discogs { "https://www.discogs.com/release/…" } else { "https://musicbrainz.org/release/…" }));
+        }
+    };
+    show_source(discogs);
     root.append(&grid);
 
     let status = label("");
@@ -191,6 +225,7 @@ pub fn open(ui: &Rc<Ui>) {
         releases: RefCell::default(),
         shown: RefCell::default(),
         generation: Cell::new(0),
+        discogs: Cell::new(discogs),
         picked: Cell::new(false),
         selecting: Cell::new(false),
         list,
@@ -205,20 +240,31 @@ pub fn open(ui: &Rc<Ui>) {
         let w = win.clone();
         cancel.connect_clicked(move |_| w.close());
     }
-    // The contact as typed, remembered for next time; false (with a hint) while it is empty.
+    // The contact or token as typed, remembered for next time; false (with a hint) while empty.
     let contact_ok = {
-        let (lk, e) = (lk.clone(), contact_e.clone());
+        let (lk, c_e, t_e) = (lk.clone(), contact_e.clone(), token_e.clone());
         Rc::new(move || {
-            let c = e.text().trim().to_string();
-            mb::set_contact(&c);
+            let discogs = lk.discogs.get();
+            let (value, key) = if discogs { (t_e.text(), dg::TOKEN_SETTING) } else { (c_e.text(), mb::CONTACT_SETTING) };
+            let c = value.trim().to_string();
+            if discogs {
+                dg::set_token(&c);
+            } else {
+                mb::set_contact(&c);
+            }
             if c.is_empty() {
-                lk.status.set_text("Fill in Contact first: MusicBrainz only answers programs that give one.");
-                e.grab_focus();
+                if discogs {
+                    lk.status.set_text("Fill in Token first: Discogs needs a personal access token.");
+                    t_e.grab_focus();
+                } else {
+                    lk.status.set_text("Fill in Contact first: MusicBrainz only answers programs that give one.");
+                    c_e.grab_focus();
+                }
                 return false;
             }
             let db = lk.ui.db.borrow();
-            if db.setting(mb::CONTACT_SETTING).as_deref() != Some(c.as_str()) {
-                db.set_setting(mb::CONTACT_SETTING, &c);
+            if db.setting(key).as_deref() != Some(c.as_str()) {
+                db.set_setting(key, &c);
             }
             true
         })
@@ -231,6 +277,10 @@ pub fn open(ui: &Rc<Ui>) {
             }
         })
     };
+    {
+        let s = do_search.clone();
+        token_e.connect_activate(move |_| s());
+    }
     for e in [&contact_e, &artist_e, &album_e] {
         let s = do_search.clone();
         e.connect_activate(move |_| s());
@@ -241,13 +291,13 @@ pub fn open(ui: &Rc<Ui>) {
     }
     let do_id = {
         let (lk, e, ok) = (lk.clone(), id_e.clone(), contact_ok.clone());
-        Rc::new(move || match mb::parse_id(&e.text()) {
+        Rc::new(move || match if lk.discogs.get() { dg::parse_id(&e.text()) } else { mb::parse_id(&e.text()) } {
             Some(id) => {
                 if ok() {
                     lk.lookup_id(id)
                 }
             }
-            None => lk.status.set_text("That isn't a MusicBrainz release link or ID."),
+            None => lk.status.set_text("That isn't a release link or ID for the chosen source."),
         })
     };
     {
@@ -269,8 +319,25 @@ pub fn open(ui: &Rc<Ui>) {
         let lk2 = lk.clone();
         lk.write.connect_clicked(move |_| lk2.write_tags());
     }
+    {
+        let lk2 = lk.clone();
+        source.connect_selected_notify(move |d| {
+            let discogs = d.selected() == 1;
+            lk2.discogs.set(discogs);
+            lk2.ui.db.borrow().set_setting(SOURCE_SETTING, if discogs { "discogs" } else { "musicbrainz" });
+            show_source(discogs);
+            // Results from the other source no longer apply.
+            lk2.reset();
+            lk2.fill(Vec::new());
+            lk2.releases.borrow_mut().clear();
+            lk2.status.set_text("Press Search.");
+        });
+    }
     win.present();
-    if saved_contact.is_empty() {
+    if discogs && saved_token.is_empty() {
+        lk.status.set_text("Fill in Token: a personal access token from your Discogs developer settings. It is remembered.");
+        token_e.grab_focus();
+    } else if !discogs && saved_contact.is_empty() {
         lk.status.set_text("Fill in Contact (your email address): MusicBrainz needs one. It is remembered for next time.");
         contact_e.grab_focus();
     } else if !album.is_empty() {
@@ -291,10 +358,11 @@ impl Lookup {
         let tracks: usize = c.media.iter().sum();
         let fit = match self.releases.borrow().get(&c.id) {
             Some((_, m)) => format!("{:>3.0}%", m.score * 100.0),
-            None if mb::rank(c, n).0 < 2 => "   ·".into(),
+            None if c.media.is_empty() || mb::rank(c, n).0 < 2 => "   ·".into(),
             None => "   –".into(),
         };
-        let mut parts = vec![c.date.clone(), c.country.clone(), c.format.clone(), format!("{tracks} tracks")];
+        let count = if c.media.is_empty() { String::new() } else { format!("{tracks} tracks") };
+        let mut parts = vec![c.date.clone(), c.country.clone(), c.format.clone(), count];
         let label = [c.label.as_str(), c.catno.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
         parts.push(label);
         parts.retain(|p| !p.is_empty());
@@ -345,23 +413,28 @@ impl Lookup {
     fn search(self: &Rc<Self>, artist: String, album: String) {
         let gen = self.reset();
         self.fill(Vec::new());
-        self.status.set_text("Searching MusicBrainz…");
+        let discogs = self.discogs.get();
+        let name = if discogs { "Discogs" } else { "MusicBrainz" };
+        self.status.set_text(&format!("Searching {name}…"));
         let lk = self.clone();
         let n = self.files.len();
         background(
-            move || mb::search(&artist, &album, n),
+            move || if discogs { dg::search(&artist, &album) } else { mb::search(&artist, &album, n) },
             move |r| {
                 if !lk.alive(gen) {
                     return;
                 }
                 match r {
                     Err(e) => lk.status.set_text(&format!("{e:#}")),
-                    Ok(list) if list.is_empty() => lk.status.set_text("MusicBrainz found nothing. Try fewer words, or paste the release's link."),
+                    Ok(list) if list.is_empty() => lk.status.set_text(&format!("{name} found nothing. Try fewer words, or paste the release's link.")),
                     Ok(mut list) => {
                         let n = lk.files.len();
                         // Releases with as many tracks first, then editions with more.
-                        list.sort_by_key(|c| (mb::rank(c, n), std::cmp::Reverse(c.score)));
-                        let check: Vec<String> = list.iter().filter(|c| mb::rank(c, n).0 < 2).take(CHECK).map(|c| c.id.clone()).collect();
+                        // Discogs gives no track counts: keep its order and read the first few.
+                        if !discogs {
+                            list.sort_by_key(|c| (mb::rank(c, n), std::cmp::Reverse(c.score)));
+                        }
+                        let check: Vec<String> = list.iter().filter(|c| discogs || mb::rank(c, n).0 < 2).take(CHECK).map(|c| c.id.clone()).collect();
                         let found = list.len();
                         lk.fill(list);
                         if check.is_empty() {
@@ -407,8 +480,9 @@ impl Lookup {
             return then(true);
         }
         let lk = self.clone();
+        let discogs = self.discogs.get();
         background(
-            move || mb::release(&id),
+            move || if discogs { dg::release(&id) } else { mb::release(&id) },
             move |r| {
                 if !lk.alive(gen) {
                     return;
@@ -417,7 +491,11 @@ impl Lookup {
                     Ok(rel) => {
                         let m = mb::map(&lk.files, &rel);
                         let id = rel.id.clone();
+                        let counts: Vec<usize> = rel.media.iter().map(|m| m.tracks.len()).collect();
                         lk.releases.borrow_mut().insert(id.clone(), (rel, m));
+                        if let Some(c) = lk.candidates.borrow_mut().iter_mut().find(|c| c.id == id) {
+                            c.media = counts;
+                        }
                         let idx = lk.candidates.borrow().iter().position(|c| c.id == id);
                         if let Some(i) = idx {
                             lk.refresh_row(i);
@@ -538,7 +616,7 @@ impl Lookup {
         self.write.set_sensitive(matched > 0);
         self.write.set_label(&format!("Write tags to {matched} track{}", if matched == 1 { "" } else { "s" }));
         self.cover.set_sensitive(r.has_front && !self.bare_dirs.is_empty());
-        let none = "Save the front cover (the Cover Art Archive has none for this release)";
+        let none = "Save the front cover (there is none for this release)";
         self.cover.set_label(Some(if r.has_front { &self.cover_text } else { none }));
     }
 
@@ -557,9 +635,11 @@ impl Lookup {
         self.win.close();
         if want_cover {
             let (ui, dirs, rid) = (self.ui.clone(), self.bare_dirs.clone(), r.id.clone());
+            let (discogs, url) = (r.discogs, r.cover_url.clone());
             background(
                 move || -> anyhow::Result<Vec<String>> {
-                    let Some((data, ext)) = mb::front_cover(&rid)? else { return Ok(Vec::new()) };
+                    let found = if discogs { dg::front_cover(&url)? } else { mb::front_cover(&rid)? };
+                    let Some((data, ext)) = found else { return Ok(Vec::new()) };
                     let mut saved = Vec::new();
                     for d in dirs {
                         // Another picture may have appeared meanwhile; never replace one.
@@ -581,7 +661,7 @@ impl Lookup {
                 },
             );
         }
-        batch(&self.ui, "Writing MusicBrainz tags", todo, move |i, t| {
+        batch(&self.ui, if r.discogs { "Writing Discogs tags" } else { "Writing MusicBrainz tags" }, todo, move |i, t| {
             let cur = tags::read_t(t)?;
             let changes = new_tags[i].iter().filter(|(k, v)| cur.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
             tags::write_t(t, &cur, &changes)
