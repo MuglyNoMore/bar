@@ -1,0 +1,57 @@
+[package]
+name = "barfoo"
+version = "0.1.0"
+edition = "2021"
+description = "Bit-perfect Linux audio player"
+
+[dependencies]
+ffmpeg-next = "9.1"
+rusqlite = "0.40"
+gtk4 = { version = "0.11", features = ["v4_12"], optional = true }
+walkdir = "2"
+anyhow = "1"
+libc = "0.2"
+md-5 = "0.10"
+serde_json = "1"
+mdns-sd = "0.13"
+lofty = "0.26.0"
+roxmltree = "0.21.3"
+
+[target.'cfg(not(any(windows, target_os = "android")))'.dependencies]
+alsa = "0.12"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Android has no system SQLite for apps to link to.
+rusqlite = { version = "0.40", features = ["bundled"] }
+
+[target.'cfg(windows)'.dependencies]
+# Windows has no system SQLite to link to.
+rusqlite = { version = "0.40", features = ["bundled"] }
+windows = { version = "0.101", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[features]
+# Build with --no-default-features for a daemon-only binary that does not need GTK.
+default = ["gui"]
+gui = ["dep:gtk4"]
+
+[profile.release]
+opt-level = 3
+# Optimise the whole program as one: about 15% smaller, no faster at decoding DST, slower to build.
+lto = "fat"
+codegen-units = 1
+# No debug info in release builds, and symbols stripped. For profiling, add it back for one
+# build: CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=none cargo build --release
+debug = false
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,177 @@
+# barfoo: notes for Claude
+
+## FFmpeg: dynamically linked, not bundled
+
+`ffmpeg-next` is built without its `static` feature, so barfoo links against the system's
+FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresample`), plus
+`libbluray`. Check with `ldd target/release/barfoo`.
+
+- Decoding is done by the distro's FFmpeg. A minor FFmpeg update is picked up without a
+  rebuild. A major version change (new `.so` number) needs one.
+- The binary is not portable to systems without a compatible FFmpeg.
+- Make release builds with `./build.sh` (arguments go to cargo). A plain `cargo build --release`
+  puts the home folder's path into the binary, in the crates' panic messages.
+- `./package.sh` makes the archive to give away, with [linux/README.txt](linux/README.txt) inside.
+- Don't make FFmpeg static or add heavy crates without asking: keep the binary small. External tools (curl, ffmpeg, metaflac, flac, wavpack, lame) are run as subprocesses.
+
+## What FFmpeg decodes vs what barfoo does itself
+
+FFmpeg does all ordinary codec decoding and demuxing: FLAC, ALAC, APE, WavPack, TTA, TAK, WMA
+Lossless, PCM; MP3, AAC, Vorbis, Opus, Musepack, WMA; AC-3, E-AC-3, DTS/DTS-HD (`dca`),
+TrueHD, MLP, DSD, DST; containers such as Matroska, MP4, Ogg, DSF/DFF. Its spdif muxer builds
+the IEC 61937 bursts for HDMI passthrough ([src/spdif.rs](src/spdif.rs)).
+
+barfoo's own code covers what FFmpeg doesn't:
+
+| Area | barfoo | FFmpeg |
+|---|---|---|
+| SACD ISO | TOC, areas, disc text, DSD/DST frame extraction ([src/sacd.rs](src/sacd.rs)) | DSD to PCM |
+| DST | Own decoder ported from libdstdec, the default ([src/dst.rs](src/dst.rs)) | Its `dst` decoder exists but isn't used by default |
+| DVD-Audio ISO | ISO 9660, ATS title tables, AOB demux ([src/dvda.rs](src/dvda.rs)) | MLP / PCM decoding |
+| Blu-ray | Playlists, chapters, streams via libbluray ([src/bluray.rs](src/bluray.rs)) | Demux through `bluray:` and decode |
+| Native DSD over DLNA | DSF packaging on the fly, 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
+| Cue sheets | Parser ([src/cue.rs](src/cue.rs)) | Decodes the underlying file |
+| MP3 repair | Frame scan and Xing/LAME rebuild ([src/mp3fix.rs](src/mp3fix.rs)) | None |
+| ReplayGain | BS.1770 measurement ([src/rg.rs](src/rg.rs)) | Decoding |
+
+Integer PCM from FFmpeg is passed through unchanged, left-justified in i32
+([src/decode.rs](src/decode.rs)), which keeps lossless playback bit-perfect. Only float-output
+codecs (lossy formats, DSD) are converted.
+
+Adding folders only picks up the extensions in `AUDIO_EXTS` ([src/config.rs](src/config.rs)),
+a narrower set than FFmpeg can decode.
+
+## Configuration
+
+No personal paths or device names in the code. Machine-specific settings (library folders,
+ALSA device, DLNA renderer) are edited in the Settings window ([src/ui/settings.rs](src/ui/settings.rs),
+right-click > Settings) and stored in `~/.config/barfoo/config` by
+[src/config.rs](src/config.rs); `BARFOO_LIBRARY`, `BARFOO_DEVICE` and `BARFOO_RENDERER`
+override them. New options go in a tab of the Settings window. Everything else stays fixed in
+code.
+
+## Machines barfoo has to run on
+
+One binary per architecture, no `target-cpu=native`: CPU-specific code is chosen at run time.
+
+- x86-64 with AVX-512 (Zen 4): the development machine.
+- x86-64 with AVX2 but no AVX-512 (Zen 2).
+- aarch64 Linux: none of the x86 code paths apply.
+
+Any x86-only fast path needs a portable path beside it that stays correct and reasonably fast.
+
+## Windows
+
+- [src/output_windows.rs](src/output_windows.rs) stands in for `src/output.rs` there, with the
+  same public interface: change both together. `Out::Hdmi` is WASAPI exclusive mode (bit-perfect,
+  IEC 61937 passthrough), `Out::PipeWire` is shared mode (the device name `system`).
+- Build with `windows\build.ps1` (tests: `windows\build.ps1 test`), after `windows\setup-deps.ps1`
+  has built FFmpeg, libbluray and GTK once. `-DaemonOnly` leaves GTK out. vcpkg's FFmpeg has no
+  libbluray option, so the setup script adds it.
+- Run helper programs through `config::tool`, so they don't open console windows.
+- A symbolic icon GTK doesn't bundle needs an SVG in `windows/icons`.
+- `windows\package.ps1` makes the 7z to give away. No build may hold the user's name or home
+  folder: `build.ps1` strips source paths from the program, the libraries are built outside the
+  home folder, and the packaging stops if it finds one.
+
+## DST decoder ([src/dst.rs](src/dst.rs))
+
+- Two builds of the bit loop, chosen at run time: AVX2 (+BMI/LZCNT) and a portable one.
+  `BARFOO_DST=plain` forces the portable one, which is how to test it on an x86 machine.
+- `barfoo dstbench <sacd.iso> [frames] [stereo|multi]` times the decoder on frames held in
+  memory and prints an MD5 of the output. The MD5 must not change when the decoder does.
+- `cargo test dst::` checks that every build decodes the same bits, against fixed checksums.
+- Measured on a Zen 4 desktop, stereo / 5.1, as multiples of real time: AVX2 about 41 / 15 to 17,
+  portable about 27 / 9 to 11. The table-lookup decoder this replaced did 24 / 7 to 9.
+- Tried and dropped: an AVX-512 (VNNI) build of the sums was slower than AVX2 on Zen 4.
+- The loop is limited by instructions per bit and by the arithmetic decoder's serial chain.
+  Calls or panics inside the loop push its state onto the stack and cost a lot.
+- Not checked on ARM: the portable path is plain Rust and has only been compiled and run
+  on x86.
+
+## DLNA device profiles ([src/profile.rs](src/profile.rs))
+
+- `Server::choose` ([src/httpd.rs](src/httpd.rs)) sends what the renderer's profile says it plays:
+  original file, else DSF, else `Profile::wav`. Without a profile it uses `untested_mime` and
+  `UNTESTED_WAV`, fixed rules from a Sony TA-AN1000. New device quirks belong in a profile, not there.
+- Profiles are JSON in `dlna-profiles/` beside `barfoo.db`, named by the device's UDN.
+- A renderer reports PLAYING even when it is silent, so only a listener's answer is certain
+  (`heard`). Lost contact or a blocked port must never be recorded as an unsupported format.
+- The window and the app share one test, held by [src/formattest.rs](src/formattest.rs) and served as
+  `/api/test`. It outlives the window, and answers carry the question's number so that a late one
+  is refused. The engine won't start a track on the renderer while a test runs.
+- `discover` falls back to any renderer it finds; the test refuses one whose name doesn't match.
+
+## Phone output (companion app)
+
+`Out::Phone` plays on the phone whose app chose it (`client` id). The engine plays nothing
+itself: it publishes each track on the httpd server (`Server::publish_phone`) and names it in
+`/api/state` under `stream`; the app's `PhonePlayback` foreground service polls that, plays it
+with Android's MediaPlayer and posts `/api/phone/report` (position, paused, ended, error).
+Quality High sends the original file when Android plays it and it is at most 16-bit stereo,
+otherwise FLAC 16-bit stereo at 44.1/48 kHz; Low is LAME V4. Encoding is `convert::stream`
+(the converter's pipeline into `lame`/`flac` on stdout). Encoded streams have no length, so a
+seek is a new stream with `?start=`. Test on the emulator: the host is `10.0.2.2`.
+
+## Android Player mode (proof of concept)
+
+The companion app opens on a mode choice: Remote Control (the app as before) or Player, where
+barfoo itself runs on the device. The engine is `barfoo daemon` built for Android, shipped as
+`jniLibs/<abi>/libbarfoo.so` and started by `EngineService` ([android/app/src/main/java/org/barfoo/remote/Engine.kt](android/app/src/main/java/org/barfoo/remote/Engine.kt))
+with `BARFOO_LISTEN=127.0.0.1` (no mDNS, nothing reachable from the network) and
+`BARFOO_OUTPUT=pipewire`; the app's usual screens drive it over the same API.
+
+- Build: `android/native/build-deps.sh <abi>` once (FFmpeg and libsmb2 into `~/Android/barfoo-deps`),
+  then `android/native/build-engine.sh <abi> [release]`, then Gradle. ABIs: `arm64-v8a` (devices),
+  `x86_64` (emulator). Needs rustup's toolchain in `~/.cargo/bin`: the system Rust has no Android std.
+- Release APK: `gradle assembleRelease` in android/, then `android/native/sign-release.sh`, which
+  signs it with `~/.android/barfoo-release.p12` into `dist/barfoo-<version>.apk`. apksigner asks
+  for the key's password (the user types it; never ask for it). The Pixel runs release builds
+  now: a debug build won't install over them.
+- Output: [src/output_android.rs](src/output_android.rs), AAudio, same interface as output.rs. No passthrough yet,
+  no USB bit-perfect mode yet (Android 14's mixer attributes are set from Java). More than two
+  channels are downmixed to stereo there with `convert::matrix` (as the converter does), not
+  by Android's mixer.
+- SMB: paths `smb://server[:port]/share/...`, read by libsmb2 ([src/smb.rs](src/smb.rs)); FFmpeg opens them through
+  `io_open`/`io_close2` ([src/vfs.rs](src/vfs.rs)), so tags, probing and decoding need no other change.
+  Logins are `smb_login = //server/share | user | password` in the settings. Never call
+  `smb2_disconnect_share` after a failed call: destroying the context is enough and is safe.
+- Device storage: folders by path, which needs All files access (ISOs and cue sheets aren't media).
+- libbluray is built static (with libudfread) into libavformat and barfoo; no BD-J. A Blu-ray
+  ISO on a share is opened with `bd_open_stream` (blocks read over SMB) and FFmpeg reads its
+  playlist through `BdStream` in bluray.rs, as its own `bluray:` protocol would. `smb::File`
+  reads 1 MiB ahead of small reads: libbluray asks for 6 KiB at a time.
+- Code that reads files itself (SACD, DVD-Audio, cue sheets, DSF packaging, the DLNA server's
+  original-file delivery, WavPack tags, disc XML) goes through `vfs::File` / `vfs::read` /
+  `vfs::is_file`, never `std::fs`, so it works on shares. Not yet on shares: Blu-ray folders,
+  folder art, writing tags or disc XML.
+- libsoxr 0.1.3 (as on Linux) is built static into libswresample, so DSD→PCM and other
+  resampling match Linux: SACD output was bit-identical on the x86_64 emulator. Not checked
+  on ARM, where soxr's float code may round differently.
+- FFmpeg finds libsoxr by `-I`/`-L` paths relative to its build folder: FFmpeg keeps its
+  configure options in libavutil, so absolute ones would hold the home folder. (`LIBRARY_PATH`
+  doesn't work: clang ignores it when cross-compiling to ARM.)
+- NFS: paths `nfs://server/export/...`, read by libnfs ([src/nfs.rs](src/nfs.rs)), v4.2, 4.1, 4.0, then 3. The
+  export isn't in the path, so `nfs_export = //server/export` lines say where each ends. SMB and
+  NFS files are both `vfs::Source`s; `vfs::Remote` keeps the position and reads 1 MiB ahead.
+  The server must accept unprivileged ports (Linux exports: `insecure`): apps can't bind below 1024.
+- libnfs's timeout covers requests, not connecting: `nfs::Conn::reachable` checks port 2049
+  answers within 5 s first, or a mount waits for ever when packets are dropped (Android drops
+  a background app's, so test engines started by hand with the app in the foreground).
+- Share connections are pooled (`vfs::Pool`, a minute idle at most); a pooled one that fails is
+  retried on a new one. Listing a folder costs a round trip, not a mount.
+- The app changes the engine's settings file and then calls `POST /api/reload`, so adds and
+  playback carry on; it restarts the engine only if that call fails.
+- Player mode's ⋮ → Settings… holds DLNA devices (`POST /api/dlna/search`, `/api/dlna/forget`:
+  the same search and merge as the Linux Settings window, `dlna::merge`), Music sources, ISO
+  Track Loading (`GET`/`POST /api/iso`, saved with `isoformat::save` as the window does; with
+  Multi-channel and Stereo ticked the app shows one list, `isoformat::combined`, whose
+  arrangement is kept as `iso.order` and split back into the two lists). Each
+  DLNA device has its own Test formats button, which opens the test for that device only.
+  `EngineService` holds a multicast lock for the DLNA search. Player mode's outputs are "This
+  device" and the found renderers by name: no generic DLNA entry.
+- The app uses its own colours (`LightColors`/`DarkColors` in Ui.kt), not Android's wallpaper
+  colours, which can be too faint: keep white text on the primary blue at 4.5:1 or better.
+- Code that checks a track's file is there uses `vfs::exists`, not `Path::exists`, or every
+  file on a share looks missing (the format test once failed that way).
+- Not on Android yet: the helper programs (conversion, tag writing).

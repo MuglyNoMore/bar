@@ -1,0 +1,686 @@
+//! Remote control for the companion app: a small JSON-over-HTTP API, advertised on the local
+//! network over mDNS as `_barfoo._tcp`. The HTTP threads only parse and forward; every call is
+//! answered by whoever owns the player (the window, or `Headless` when there is none).
+
+use crate::db::Db;
+use crate::dlna::Device;
+use crate::engine::{Cmd, Event, Out, PhoneState, PhoneStream, Player};
+use crate::formattest;
+use crate::httpd::Quality;
+use crate::profile::{Answer, Options};
+use crate::track::Track;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const SERVICE: &str = "_barfoo._tcp.local.";
+
+pub enum Call {
+    State,
+    Playlists,
+    Tracks(i64),
+    Create(String),
+    Rename(i64, String),
+    Delete(i64),
+    Add(i64, Vec<PathBuf>),
+    Remove(i64, Vec<i64>),
+    Clear(i64),
+    Play(i64, usize),
+    Pause,
+    Stop,
+    Next,
+    Prev,
+    Seek(f64),
+    /// Switch output; for the phone, which app and at what quality; for DLNA, the id of the
+    /// device ("" for one known only by name), or None for the one last used.
+    Output(Out, Option<(String, Quality)>, Option<String>),
+    /// The phone output's app reporting on its stream.
+    PhoneReport { client: String, gen: u64, position: f64, state: PhoneState },
+    Shuffle(bool),
+    /// Amp volume (0-100) and/or mute.
+    Volume(Option<u32>, Option<bool>),
+    /// Tracks matching a query, in one playlist or (None) in all of them.
+    Search(String, Option<i64>),
+}
+
+/// Search results sent at most; the count still covers every match.
+pub const SEARCH_SHOWN: usize = 500;
+
+/// Collects search results as the playlists are walked.
+#[derive(Default)]
+pub struct Hits {
+    count: usize,
+    hits: Vec<Value>,
+}
+
+impl Hits {
+    pub fn check(&mut self, query: &str, playlist: i64, index: usize, t: &Track) {
+        if crate::track::matches(t, query) {
+            self.count += 1;
+            if self.hits.len() < SEARCH_SHOWN {
+                self.hits.push(json!({ "playlist": playlist, "index": index, "track": track_json(t) }));
+            }
+        }
+    }
+
+    pub fn json(self) -> Value {
+        json!({ "count": self.count, "hits": self.hits })
+    }
+}
+
+pub type Reply = Result<Value, String>;
+
+pub struct Request {
+    pub call: Call,
+    pub reply: Sender<Reply>,
+}
+
+pub fn host_name() -> String {
+    if cfg!(windows) {
+        return std::env::var("COMPUTERNAME").unwrap_or_else(|_| "barfoo".into());
+    }
+    std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "barfoo".into())
+}
+
+pub fn track_json(t: &Track) -> Value {
+    json!({
+        "id": t.id, "title": t.display_title(), "artist": t.artist, "album": t.album,
+        "track": t.track_no, "year": t.year.chars().take(4).collect::<String>(),
+        "duration": t.duration, "codec": t.codec.to_uppercase(), "rate": t.rate, "bits": t.bits,
+        "channels": t.channels,
+    })
+}
+
+/// What the app shows on its now-playing screen.
+pub struct Snapshot<'a> {
+    pub playing: Option<(i64, usize)>,
+    pub track: Option<&'a Track>,
+    pub position: f64,
+    pub paused: bool,
+    pub info: &'a str,
+    pub output: Out,
+    /// The DLNA devices to choose from: ids, and the names the user knows them by.
+    pub devices: Vec<(String, String)>,
+    /// Id of the one the DLNA output plays on, or would.
+    pub device: Option<String>,
+    /// The amp's volume and mute, once known.
+    pub volume: Option<(u32, bool)>,
+    pub shuffle: bool,
+    /// Changes whenever a playlist or the list of playlists changes.
+    pub rev: u64,
+    pub error: &'a str,
+    /// What the phone output's app should play.
+    pub phone: Option<&'a PhoneStream>,
+}
+
+pub fn state_json(s: &Snapshot) -> Value {
+    let state = match (s.playing, s.paused) {
+        (None, _) => "stopped",
+        (Some(_), true) => "paused",
+        (Some(_), false) => "playing",
+    };
+    json!({
+        "name": host_name(), "version": env!("CARGO_PKG_VERSION"), "state": state,
+        "playlist": s.playing.map(|p| p.0), "index": s.playing.map(|p| p.1),
+        "track": s.track.map(track_json), "position": s.position,
+        "duration": s.track.map(|t| t.duration).unwrap_or(0.0), "info": s.info,
+        "output": s.output.key(), "device": s.device,
+        "devices": s.devices.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
+        "shuffle": s.shuffle, "rev": s.rev,
+        "volume": s.volume.map(|v| v.0), "muted": s.volume.map(|v| v.1),
+        "error": s.error, "testing": formattest::running(),
+        "stream": s.phone.map(|p| json!({
+            "client": p.client, "gen": p.gen, "port": p.port, "path": p.path, "start": p.start, "seekable": p.seekable,
+            "quality": p.quality.key(),
+        })),
+    })
+}
+
+/// Start listening and advertising. Calls arrive on the returned channel.
+pub fn start() -> Receiver<Request> {
+    let (tx, rx) = channel();
+    let port = crate::config::REMOTE_PORT;
+    // BARFOO_LISTEN=127.0.0.1 serves only this machine (the Android app's own Player mode),
+    // and then nothing is advertised.
+    let listen = std::env::var("BARFOO_LISTEN").unwrap_or_else(|_| "0.0.0.0".into());
+    let local = listen != "0.0.0.0";
+    match TcpListener::bind((listen.as_str(), port)) {
+        Ok(listener) => {
+            std::thread::spawn(move || {
+                // Kept alive for as long as we accept connections.
+                let _mdns = (!local).then(|| advertise(port).map_err(|e| eprintln!("barfoo: mDNS advertising failed: {e}")));
+                for conn in listener.incoming().flatten() {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || serve(conn, &tx));
+                }
+            });
+        }
+        Err(e) => eprintln!("barfoo: remote control unavailable, port {port}: {e}"),
+    }
+    rx
+}
+
+fn advertise(port: u16) -> Result<mdns_sd::ServiceDaemon, mdns_sd::Error> {
+    let name = host_name();
+    let daemon = mdns_sd::ServiceDaemon::new()?;
+    let props = [("version", env!("CARGO_PKG_VERSION"))];
+    let info = mdns_sd::ServiceInfo::new(SERVICE, &name, &format!("{name}.local."), "", port, &props[..])?.enable_addr_auto();
+    daemon.register(info)?;
+    Ok(daemon)
+}
+
+fn serve(conn: TcpStream, tx: &Sender<Request>) {
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut rd = BufReader::new(&conn);
+    let mut line = String::new();
+    if rd.read_line(&mut line).is_err() {
+        return;
+    }
+    let mut parts = line.split_whitespace();
+    let (Some(method), Some(path)) = (parts.next().map(str::to_string), parts.next().map(str::to_string)) else { return };
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        if rd.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; len.min(1 << 20)];
+    if rd.read_exact(&mut body).is_err() {
+        return;
+    }
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let (code, out) = match route(&method, &path, &body, tx) {
+        Ok(v) => ("200 OK", v),
+        Err(e) => ("400 Bad Request", json!({ "error": e })),
+    };
+    let out = out.to_string();
+    let mut w = &conn;
+    let _ = write!(w, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+}
+
+fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply {
+    let path = path.split('?').next().unwrap_or("");
+    let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let id = |s: &str| s.parse::<i64>().map_err(|_| "bad playlist id".to_string());
+    let name = || {
+        let n = body["name"].as_str().unwrap_or("").trim().to_string();
+        if n.is_empty() { Err("name is required".to_string()) } else { Ok(n) }
+    };
+    let call = match (method, seg.as_slice()) {
+        ("GET", ["api", "state"]) => Call::State,
+        ("GET", ["api", "playlists"]) => Call::Playlists,
+        ("POST", ["api", "playlists"]) => Call::Create(name()?),
+        ("GET", ["api", "playlists", p, "tracks"]) => Call::Tracks(id(p)?),
+        ("POST", ["api", "playlists", p, "rename"]) => Call::Rename(id(p)?, name()?),
+        ("POST", ["api", "playlists", p, "delete"]) => Call::Delete(id(p)?),
+        ("POST", ["api", "playlists", p, "clear"]) => Call::Clear(id(p)?),
+        ("POST", ["api", "playlists", p, "remove"]) => {
+            Call::Remove(id(p)?, body["ids"].as_array().map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default())
+        }
+        ("POST", ["api", "playlists", p, "add"]) => {
+            let mut paths = Vec::new();
+            for v in body["paths"].as_array().map(Vec::as_slice).unwrap_or_default() {
+                paths.push(allowed(v.as_str().unwrap_or(""))?);
+            }
+            if paths.is_empty() {
+                return Err("paths is required".into());
+            }
+            Call::Add(id(p)?, paths)
+        }
+        ("POST", ["api", "play"]) => Call::Play(
+            body["playlist"].as_i64().ok_or("playlist is required")?,
+            body["index"].as_u64().unwrap_or(0) as usize,
+        ),
+        ("POST", ["api", "pause"]) => Call::Pause,
+        ("POST", ["api", "stop"]) => Call::Stop,
+        ("POST", ["api", "next"]) => Call::Next,
+        ("POST", ["api", "prev"]) => Call::Prev,
+        ("POST", ["api", "seek"]) => Call::Seek(body["position"].as_f64().ok_or("position is required")?),
+        // {"output": "hdmi" | "pipewire" | "dlna"}, for DLNA with "device": id; the older {"dlna": bool} still works.
+        // {"output": "phone", "client": id, "quality": "low" | "high"}: play on that app.
+        ("POST", ["api", "output"]) => {
+            let out = match (body["output"].as_str(), body["dlna"].as_bool()) {
+                (Some(k), _) => Out::from_key(k).ok_or("output must be hdmi, pipewire, dlna or phone")?,
+                (None, Some(true)) => Out::Dlna,
+                (None, Some(false)) => Out::Hdmi,
+                _ => return Err("output is required".into()),
+            };
+            let phone = match out {
+                Out::Phone => {
+                    let client = body["client"].as_str().unwrap_or("").trim().to_string();
+                    if client.is_empty() {
+                        return Err("client is required for the phone output".into());
+                    }
+                    let quality = body["quality"].as_str().and_then(Quality::from_key).ok_or("quality must be low or high")?;
+                    Some((client, quality))
+                }
+                _ => None,
+            };
+            Call::Output(out, phone, body["device"].as_str().filter(|_| out == Out::Dlna).map(str::to_string))
+        }
+        // {"client": id, "gen": n, "position": seconds, "state": "playing" | "paused" | "loading" | "ended" | "error"}
+        ("POST", ["api", "phone", "report"]) => Call::PhoneReport {
+            client: body["client"].as_str().unwrap_or("").to_string(),
+            gen: body["gen"].as_u64().ok_or("gen is required")?,
+            position: body["position"].as_f64().unwrap_or(0.0),
+            state: body["state"].as_str().and_then(PhoneState::from_key).ok_or("state is not one of the known ones")?,
+        },
+        ("POST", ["api", "shuffle"]) => Call::Shuffle(body["on"].as_bool().ok_or("on is required")?),
+        // {"level": 0-100} and/or {"muted": bool}: the amp's own volume (DLNA output).
+        ("POST", ["api", "volume"]) => {
+            let (level, muted) = (body["level"].as_u64().map(|v| v.min(100) as u32), body["muted"].as_bool());
+            if level.is_none() && muted.is_none() {
+                return Err("level or muted is required".into());
+            }
+            Call::Volume(level, muted)
+        }
+        // {"query": "...", "playlist": id}; without a playlist every playlist is searched.
+        ("POST", ["api", "search"]) => {
+            let q = body["query"].as_str().unwrap_or("").trim().to_string();
+            if q.is_empty() {
+                return Ok(Hits::default().json());
+            }
+            Call::Search(q, body["playlist"].as_i64())
+        }
+        // The format test (formattest.rs) runs apart from the player.
+        ("GET", ["api", "test"]) => return Ok(formattest::view().json()),
+        // {"quick": bool, "fresh": bool, "device": id}; without a device, the one the settings name.
+        ("POST", ["api", "test", "start"]) => {
+            let on = |k: &str| body[k].as_bool().unwrap_or(false);
+            let device = match body["device"].as_str().filter(|id| !id.is_empty()) {
+                Some(id) => Some(listed(id)?),
+                None => None,
+            };
+            formattest::start(Options { device, ask: true, fresh: on("fresh"), quick: on("quick") })?;
+            return Ok(json!({}));
+        }
+        // {"question": n, "answer": "plays" | "silent" | "wrong" | "again" | "ahead" | "skip"}
+        ("POST", ["api", "test", "answer"]) => {
+            let answer = body["answer"].as_str().and_then(Answer::from_key).ok_or("answer is not one of the known ones")?;
+            formattest::answer(body["question"].as_u64().ok_or("question is required")?, answer)?;
+            return Ok(json!({}));
+        }
+        ("POST", ["api", "test", "stop"]) => {
+            formattest::stop();
+            return Ok(json!({}));
+        }
+        ("POST", ["api", "browse"]) => return browse(body["path"].as_str().unwrap_or("")),
+        ("POST", ["api", "dlna", "search"]) => return dlna_search(),
+        ("POST", ["api", "dlna", "forget"]) => return dlna_forget(body["id"].as_str().ok_or("id is required")?),
+        ("GET", ["api", "iso"]) => return Ok(iso_json()),
+        ("POST", ["api", "iso"]) => return iso_set(&body),
+        // The settings file changed (the Android app's Music sources): read it again. Adds and
+        // playback carry on.
+        ("POST", ["api", "reload"]) => {
+            crate::config::reload();
+            crate::vfs::drop_connections();
+            return Ok(json!({}));
+        }
+        _ => return Err(format!("no such call: {method} {path}")),
+    };
+    let (reply, answer) = channel();
+    tx.send(Request { call, reply }).map_err(|_| "player has gone away".to_string())?;
+    answer.recv_timeout(Duration::from_secs(10)).map_err(|_| "player did not answer".to_string())?
+}
+
+/// Search the network for DLNA renderers (a few seconds) and add them to the outputs.
+fn dlna_search() -> Reply {
+    let found = crate::dlna::devices().map_err(|e| format!("{e:#}"))?;
+    let names: Vec<String> = found.iter().map(|r| r.name.clone()).collect();
+    let mut s = crate::config::settings();
+    let new = crate::dlna::merge(&mut s, found);
+    crate::config::save(&s).map_err(|e| format!("can't save the settings: {e}"))?;
+    Ok(json!({ "found": names, "new": new }))
+}
+
+/// Take a DLNA device off the outputs (until a search finds it again).
+fn dlna_forget(id: &str) -> Reply {
+    let mut s = crate::config::settings();
+    s.dlna_devices.retain(|d| d.id != id);
+    s.dlna_names.retain(|(d, _)| d != id);
+    crate::config::save(&s).map_err(|e| format!("can't save the settings: {e}"))?;
+    Ok(json!({}))
+}
+
+/// ISO Track Loading: the choices, with each list in the order the window shows it.
+fn iso_json() -> Value {
+    let p = crate::isoformat::prefs();
+    let known = crate::isoformat::known();
+    json!({
+        "all": p.all, "both": p.both,
+        "multi": crate::isoformat::ordered(&p.multi, &known, true),
+        "stereo": crate::isoformat::ordered(&p.stereo, &known, false),
+        // Both lists as one, as the Android app shows them when both are loaded.
+        "order": crate::isoformat::combined(&p),
+    })
+}
+
+fn iso_set(body: &Value) -> Reply {
+    let list = |k: &str| -> Vec<String> {
+        body[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).filter(|l| crate::isoformat::Format::parse(l).is_some()).map(str::to_string).collect()).unwrap_or_default()
+    };
+    let (all, both) = (body["all"].as_bool().unwrap_or(false), body["both"].as_bool().unwrap_or(false));
+    if body["order"].is_array() {
+        crate::isoformat::save_combined(all, both, list("order"));
+    } else {
+        crate::isoformat::save(crate::isoformat::Prefs { all, both, multi: list("multi"), stereo: list("stereo") });
+    }
+    Ok(iso_json())
+}
+
+/// The DLNA device with this id, from those found in Settings.
+fn listed(id: &str) -> Result<Device, String> {
+    crate::config::settings().dlna_devices.into_iter().find(|d| d.id == id).ok_or_else(|| "that DLNA device is no longer in barfoo's list".to_string())
+}
+
+/// Resolve a path from the app, refusing anything outside the library folders.
+fn allowed(path: &str) -> Result<PathBuf, String> {
+    if crate::vfs::is_remote(path) {
+        // No `..` (the share readers refuse it too), so a prefix check is enough.
+        let path = path.trim_end_matches('/');
+        let inside = crate::config::library().iter().any(|r| {
+            let r = r.to_string_lossy();
+            let r = r.trim_end_matches('/');
+            path.eq_ignore_ascii_case(r) || (path.len() > r.len() && path[..r.len()].eq_ignore_ascii_case(r) && path.as_bytes()[r.len()] == b'/')
+        });
+        return if inside && !path.split('/').any(|c| c == "..") { Ok(PathBuf::from(path)) } else { Err(format!("{path} is outside the library")) };
+    }
+    let real = Path::new(path).canonicalize().map_err(|e| format!("{path}: {e}"))?;
+    let inside = crate::config::library().iter().filter_map(|r| r.canonicalize().ok()).any(|r| real.starts_with(r));
+    if inside { Ok(plain(real)) } else { Err(format!("{path} is outside the library")) }
+}
+
+/// Windows returns canonical paths in their `\\?\` form, which FFmpeg and libbluray may not open:
+/// back to the ordinary one. Other paths are left alone.
+fn plain(p: PathBuf) -> PathBuf {
+    let Some(s) = p.to_str().filter(|_| cfg!(windows)) else { return p };
+    match (s.strip_prefix(r"\\?\UNC\"), s.strip_prefix(r"\\?\")) {
+        (Some(share), _) => PathBuf::from(format!(r"\\{share}")),
+        (_, Some(local)) => PathBuf::from(local),
+        _ => p,
+    }
+}
+
+/// One folder of the library: sub-folders and audio files. An empty path lists the library roots.
+fn browse(path: &str) -> Reply {
+    let entry = |p: &Path| json!({ "name": p.file_name().unwrap_or(p.as_os_str()).to_string_lossy(), "path": p.to_string_lossy() });
+    if path.is_empty() {
+        // A share is listed even when it can't be reached: opening it says why.
+        let shown = |r: &PathBuf| {
+            let s = r.to_string_lossy();
+            crate::vfs::is_remote(&s) || crate::vfs::is_dir(&s)
+        };
+        let roots: Vec<Value> = crate::config::library().iter().filter(|r| shown(r)).map(|r| entry(r)).collect();
+        return Ok(json!({ "path": "", "parent": Value::Null, "dirs": roots, "files": [] }));
+    }
+    let dir = allowed(path)?;
+    let (mut dirs, mut files) = (Vec::new(), Vec::new());
+    let d = dir.to_string_lossy();
+    for (name, is_dir) in crate::vfs::list(&d).map_err(|e| e.to_string())? {
+        let p = PathBuf::from(crate::vfs::join(&d, &name));
+        if is_dir {
+            dirs.push(p);
+        } else if crate::scan::is_audio(&p) {
+            files.push(p);
+        }
+    }
+    dirs.sort();
+    files.sort();
+    // The parent of a library root is the list of roots.
+    let parent = match dir.parent() {
+        Some(p) if allowed(&p.to_string_lossy()).is_ok() => p.to_string_lossy().into_owned(),
+        _ => String::new(),
+    };
+    Ok(json!({
+        "path": dir.to_string_lossy(), "parent": parent,
+        "dirs": dirs.iter().map(|p| entry(p)).collect::<Vec<_>>(),
+        "files": files.iter().map(|p| entry(p)).collect::<Vec<_>>(),
+    }))
+}
+
+/// The player without a window: same playlists database, driven only by the app.
+struct Headless {
+    db: Db,
+    player: Player,
+    /// Playlist whose tracks are in the engine's queue.
+    loaded: i64,
+    index: Option<usize>,
+    position: f64,
+    paused: bool,
+    info: String,
+    output: Out,
+    /// The DLNA device, once chosen or found among those in the settings.
+    device: Option<Device>,
+    volume: Option<(u32, bool)>,
+    shuffle: bool,
+    rev: u64,
+    error: String,
+    phone: Option<PhoneStream>,
+    scan_tx: Sender<(i64, Vec<Track>)>,
+}
+
+pub fn run_headless() -> anyhow::Result<()> {
+    let db = Db::open()?;
+    if db.playlists()?.is_empty() {
+        db.create_playlist("Default")?;
+    }
+    let (scan_tx, scan_rx) = channel();
+    // Without a window the amp is the usual target; BARFOO_OUTPUT picks another.
+    let output = Out::from_env().unwrap_or(Out::Dlna);
+    let player = Player::new(crate::config::device(), crate::config::BUFFER_MS);
+    player.send(Cmd::Output(output));
+    let mut h = Headless {
+        db, player, loaded: 0, index: None, position: 0.0, paused: false, info: String::new(), output, device: crate::config::dlna_device(), volume: None,
+        shuffle: false, rev: 1, error: String::new(), phone: None, scan_tx,
+    };
+    let calls = start();
+    println!("barfoo: remote control on port {} as \"{}\"", crate::config::REMOTE_PORT, host_name());
+    loop {
+        match calls.recv_timeout(Duration::from_millis(20)) {
+            Ok(req) => {
+                let _ = req.reply.send(h.handle(req.call));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => anyhow::bail!("remote control could not start"),
+        }
+        while let Ok((playlist, mut tracks)) = scan_rx.try_recv() {
+            if h.db.add_tracks(playlist, &mut tracks).is_ok() {
+                if h.loaded == playlist {
+                    h.player.queue.lock().unwrap().extend(tracks.into_iter().map(Arc::new));
+                }
+                h.rev += 1;
+            }
+        }
+        while let Ok(ev) = h.player.events.try_recv() {
+            match ev {
+                Event::TrackStarted(idx, info) => {
+                    (h.index, h.info, h.position, h.paused) = (Some(idx), info, 0.0, false);
+                    h.error.clear();
+                }
+                Event::Position(p) => h.position = p,
+                Event::Paused(p) => h.paused = p,
+                Event::Stopped => (h.index, h.position, h.paused) = (None, 0.0, false),
+                Event::Output(_) => {}
+                Event::Volume(v, m) => h.volume = Some((v, m)),
+                Event::Phone(p) => h.phone = p,
+                Event::Error(e) => {
+                    eprintln!("barfoo: {e}");
+                    h.error = e;
+                }
+            }
+        }
+    }
+}
+
+impl Headless {
+    fn devices(&self) -> Vec<(String, String)> {
+        let listed = crate::config::settings().dlna_devices;
+        // One asked for by name without a search.
+        if self.device.is_none() {
+            let named = crate::config::dlna_renderer();
+            let own = (String::new(), if named.is_empty() { "DLNA".to_string() } else { named });
+            return std::iter::once(own).chain(listed.iter().map(|d| (d.id.clone(), d.label()))).collect();
+        }
+        listed.iter().map(|d| (d.id.clone(), d.label())).collect()
+    }
+
+    fn reload_queue(&mut self) -> Result<(), String> {
+        let tracks = self.db.tracks(self.loaded).map_err(|e| e.to_string())?;
+        *self.player.queue.lock().unwrap() = tracks.into_iter().map(Arc::new).collect();
+        Ok(())
+    }
+
+    fn handle(&mut self, call: Call) -> Reply {
+        let e = |e: anyhow::Error| e.to_string();
+        let ok = Ok(json!({}));
+        match call {
+            Call::State => {
+                let track = self.index.and_then(|i| self.player.queue.lock().unwrap().get(i).cloned());
+                return Ok(state_json(&Snapshot {
+                    playing: self.index.map(|i| (self.loaded, i)),
+                    track: track.as_deref(),
+                    position: self.position,
+                    paused: self.paused,
+                    info: &self.info,
+                    output: self.output,
+                    devices: self.devices(),
+                    device: Some(self.device.as_ref().map(|d| d.id.clone()).unwrap_or_default()),
+                    volume: self.volume,
+                    shuffle: self.shuffle,
+                    rev: self.rev,
+                    error: &self.error,
+                    phone: self.phone.as_ref(),
+                }));
+            }
+            Call::Playlists => {
+                let lists = self.db.playlists().map_err(e)?;
+                return Ok(lists.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect());
+            }
+            Call::Tracks(id) => return Ok(self.db.tracks(id).map_err(e)?.iter().map(track_json).collect()),
+            Call::Create(name) => {
+                let id = self.db.create_playlist(&name).map_err(e)?;
+                self.rev += 1;
+                return Ok(json!({ "id": id }));
+            }
+            Call::Rename(id, name) => self.db.rename_playlist(id, &name).map_err(e)?,
+            Call::Delete(id) => {
+                if self.loaded == id {
+                    self.player.send(Cmd::Stop);
+                    self.loaded = 0;
+                }
+                self.db.delete_playlist(id).map_err(e)?;
+                if self.db.playlists().map_err(e)?.is_empty() {
+                    self.db.create_playlist("Default").map_err(e)?;
+                }
+            }
+            Call::Add(id, paths) => {
+                crate::scan::spawn(paths, id, self.scan_tx.clone());
+                return ok;
+            }
+            Call::Remove(id, ids) => {
+                self.db.remove_tracks(&ids).map_err(e)?;
+                if self.loaded == id {
+                    self.reload_queue()?;
+                }
+            }
+            Call::Clear(id) => {
+                self.db.clear_playlist(id).map_err(e)?;
+                if self.loaded == id {
+                    self.reload_queue()?;
+                }
+            }
+            Call::Play(id, index) => {
+                self.loaded = id;
+                self.reload_queue()?;
+                self.error.clear();
+                self.player.send(Cmd::Play(index));
+                return ok;
+            }
+            Call::Pause => return { self.player.send(Cmd::TogglePause); ok },
+            Call::Stop => return { self.player.send(Cmd::Stop); ok },
+            Call::Next => return { self.player.send(Cmd::Next); ok },
+            Call::Prev => return { self.player.send(Cmd::Prev); ok },
+            Call::Seek(p) => return { self.player.send(Cmd::Seek(p)); ok },
+            Call::Output(o, phone, device) => {
+                let device = device.filter(|id| !id.is_empty()).map(|id| listed(&id)).transpose()?;
+                let moved = device.is_some() && device.as_ref().map(|d| &d.id) != self.device.as_ref().map(|d| &d.id);
+                if let Some(d) = device {
+                    self.player.send(Cmd::Renderer(d.clone()));
+                    self.device = Some(d);
+                }
+                if let Some((client, quality)) = phone {
+                    self.player.send(Cmd::PhoneTarget { client, quality });
+                }
+                if o != self.output || moved {
+                    self.output = o;
+                    self.player.send(Cmd::Output(o));
+                }
+                return ok;
+            }
+            Call::PhoneReport { client, gen, position, state } => {
+                self.player.send(Cmd::PhoneReport { client, gen, position, state });
+                return ok;
+            }
+            Call::Shuffle(on) => {
+                self.shuffle = on;
+                self.player.send(Cmd::Shuffle(on));
+                return ok;
+            }
+            Call::Volume(level, muted) => {
+                if let Some(v) = level {
+                    self.player.send(Cmd::Volume(v));
+                }
+                if let Some(m) = muted {
+                    self.player.send(Cmd::Mute(m));
+                }
+                return ok;
+            }
+            Call::Search(query, only) => {
+                let mut hits = Hits::default();
+                for (id, _) in self.db.playlists().map_err(e)? {
+                    if only.is_some_and(|o| o != id) {
+                        continue;
+                    }
+                    for (i, t) in self.db.tracks(id).map_err(e)?.iter().enumerate() {
+                        hits.check(&query, id, i, t);
+                    }
+                }
+                return Ok(hits.json());
+            }
+        }
+        self.rev += 1;
+        ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_hits() {
+        let t = |artist: &str, title: &str| Track { artist: artist.into(), title: title.into(), ..Default::default() };
+        let mut hits = Hits::default();
+        for (i, tr) in [t("Pink Floyd", "Time"), t("Led Zeppelin", "Time"), t("Pink Floyd", "Money")].iter().enumerate() {
+            hits.check("floyd", 7, i, tr);
+        }
+        for i in 0..SEARCH_SHOWN + 5 {
+            hits.check("floyd", 8, i, &t("Pink Floyd", "Echoes"));
+        }
+        let v = hits.json();
+        assert_eq!(v["count"], SEARCH_SHOWN + 7);
+        assert_eq!(v["hits"].as_array().unwrap().len(), SEARCH_SHOWN);
+        assert_eq!((v["hits"][1]["playlist"].as_i64(), v["hits"][1]["index"].as_u64()), (Some(7), Some(2)));
+        assert_eq!(v["hits"][0]["track"]["title"], "Time");
+    }
+}

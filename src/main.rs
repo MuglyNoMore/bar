@@ -1,0 +1,592 @@
+mod art;
+mod bluray;
+mod columns;
+mod config;
+mod convert;
+mod cue;
+mod db;
+mod decode;
+mod dlna;
+mod dsdpad;
+mod dst;
+mod dvda;
+mod engine;
+mod errlog;
+mod isoformat;
+mod metabase;
+mod mp3fix;
+#[cfg(target_os = "android")]
+mod nfs;
+#[cfg(feature = "gui")]
+mod musicbrainz;
+mod fileops;
+mod formattest;
+mod httpd;
+#[cfg_attr(windows, path = "output_windows.rs")]
+#[cfg_attr(target_os = "android", path = "output_android.rs")]
+mod output;
+mod profile;
+mod rg;
+mod remote;
+mod sacd;
+mod scan;
+#[cfg(target_os = "android")]
+mod smb;
+mod sort;
+mod spdif;
+mod tags;
+mod titlefmt;
+mod track;
+mod vfs;
+#[cfg(feature = "gui")]
+mod ui;
+
+use engine::{Cmd, Event, Player};
+use md5::{Digest, Md5};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn usage() {
+    eprintln!(
+        "barfoo                      start the player\n\
+         barfoo daemon               run without a window, controlled by the companion app\n\
+         barfoo play <paths...>      play files/folders without the GUI\n\
+         barfoo verify <paths...>    decode FLAC files and compare with their embedded MD5\n\
+         barfoo decode <paths...>    decode fully and print the PCM format and MD5\n\
+         barfoo probe <file>         show stream info and tags\n\
+         barfoo isoformats           find the formats of every disc image in the playlists\n\
+         barfoo devices              list the outputs (HDMI; on Windows, all of them)\n\
+         barfoo renderer             find the DLNA renderer and show its state\n\
+         barfoo profile              play your music's formats on the DLNA renderer to learn what it supports\n\
+         \x20                           (profile auto: without asking what you hear; again: from scratch;\n\
+         \x20                            quick: leave out what follows from a better version playing)\n\
+         barfoo profile show         what the renderer was found to play\n\
+         barfoo profile formats      the formats in your music\n\
+         (set BARFOO_OUTPUT=dlna to play through the DLNA renderer instead of HDMI)"
+    );
+}
+
+fn main() {
+    // libbluray is built into both barfoo and FFmpeg here, and bluray.rs quiets only barfoo's
+    // copy; both read this before they first log.
+    #[cfg(target_os = "android")]
+    if std::env::var_os("BD_DEBUG_MASK").is_none() {
+        std::env::set_var("BD_DEBUG_MASK", "0");
+    }
+    decode::init();
+    isoformat::load();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let paths = || args[1..].iter().map(PathBuf::from).collect::<Vec<_>>();
+    match args.first().map(String::as_str) {
+        #[cfg(feature = "gui")]
+        None => ui::run(),
+        // convert <flac|wv|mp3|m4a> <quality> <bits|-> <rate|-> <layout index|-> <folder> <paths...>
+        Some("convert") if args.len() > 7 => {
+            let codec = convert::CODECS.iter().find(|(c, _)| c.ext() == args[1]).expect("codec").0;
+            let opt = |s: &str| (s != "-").then(|| s.parse::<u32>().expect("number"));
+            let settings = convert::Settings {
+                codec,
+                quality: args[2].parse().unwrap(),
+                bits: opt(&args[3]).map(|b| b as u8),
+                rate: opt(&args[4]),
+                layout: opt(&args[5]).map(|l| l as usize),
+                foobar_downmix: std::env::var("BARFOO_FOOBAR_DOWNMIX").is_ok(),
+                folder: Some(PathBuf::from(&args[6])),
+                pattern: convert::DEFAULT_PATTERN.into(),
+                overwrite: true,
+                // BARFOO_INPUT_GAIN=track|album, BARFOO_SCAN_OUTPUT=tracks|albums.
+                input_gain: match std::env::var("BARFOO_INPUT_GAIN").as_deref() {
+                    Ok("track") => convert::InputGain::Track,
+                    Ok("album") => convert::InputGain::Album,
+                    _ => convert::InputGain::Off,
+                },
+                prevent_clipping: std::env::var("BARFOO_GAIN_CLIP").is_err(),
+                scan_output: match std::env::var("BARFOO_SCAN_OUTPUT").as_deref() {
+                    Ok("tracks") => convert::OutputScan::Tracks,
+                    Ok("albums") => convert::OutputScan::Albums,
+                    _ => convert::OutputScan::Off,
+                },
+            };
+            let tracks: Vec<_> = scan::expand(&args[7..].iter().map(PathBuf::from).collect::<Vec<_>>())
+                .iter()
+                .filter_map(|f| decode::probe(f).ok())
+                .flatten()
+                .collect();
+            let rx = convert::spawn(tracks.clone(), settings, Default::default());
+            while let Ok(p) = rx.recv() {
+                match p {
+                    convert::Progress::Done(i, r) => println!("{} -> {r:?}", tracks[i].path),
+                    convert::Progress::Finished => break,
+                    convert::Progress::Scanned(i, r) => println!("{} scan: {r:?}", tracks[i].path),
+                    convert::Progress::At(..) | convert::Progress::Scanning(_) => {}
+                }
+            }
+        }
+        // tag <file> [field=value ...]: write fields (empty value removes), then show the tags
+        Some("tag") if args.len() > 1 => {
+            let cur = tags::read(&args[1]).unwrap_or_default();
+            let changes: titlefmt::Fields = args[2..].iter().filter_map(|a| a.split_once('=')).map(|(k, v)| (k.to_lowercase(), v.to_string())).collect();
+            if let Err(e) = tags::write(&args[1], &cur, &changes) {
+                eprintln!("{e:#}");
+            }
+            for (k, v) in tags::read(&args[1]).unwrap_or_default() {
+                println!("{k} = {v}");
+            }
+        }
+        // rg <paths...>: ReplayGain scan, tracks and the whole set as one album
+        Some("rg") if args.len() > 1 => {
+            let tracks: Vec<_> = scan::expand(&paths()).iter().filter_map(|f| decode::probe(f).ok()).flatten().collect();
+            let mut all = Vec::new();
+            for t in &tracks {
+                match rg::measure(t, &Default::default(), &|_| {}) {
+                    Ok(m) => {
+                        println!("{} {}  {}", rg::gain(&m.blocks).map(rg::fmt_gain).unwrap_or("-".into()), rg::fmt_peak(m.peak), t.path);
+                        all.extend(m.blocks);
+                    }
+                    Err(e) => println!("ERROR {}: {e:#}", t.path),
+                }
+            }
+            println!("album {}", rg::gain(&all).map(rg::fmt_gain).unwrap_or("-".into()));
+        }
+        // util <optimize|minimize|rewrite|remove|sanitize|unpicture> <file>: the Utilities menu
+        Some("util") if args.len() > 2 => {
+            let p = &args[2];
+            let r = match args[1].as_str() {
+                "optimize" => tags::optimize(p, false),
+                "minimize" => tags::optimize(p, true),
+                "rewrite" => tags::rewrite(p),
+                "remove" => tags::remove_all(p),
+                "unpicture" => tags::clear_pictures(p),
+                "sanitize" => tags::sanitize(p, &tags::Sanitize {
+                    retain: tags::SANITIZE_RETAIN.split(',').map(String::from).collect(),
+                    keep_replaygain: true,
+                    year_only: true,
+                    drop_single_disc: true,
+                    pictures: tags::Pictures::MoveToFolder,
+                }),
+                o => Err(anyhow::anyhow!("unknown utility {o}")),
+            };
+            if let Err(e) = r {
+                eprintln!("{e:#}");
+            }
+        }
+        // disctag <image.iso|file|cue> <subtrack> [field=value ...]: a track's metabase tags
+        Some("disctag") if args.len() > 2 => {
+            let sub: u32 = args[2].parse().unwrap_or(1);
+            // The track as a playlist has it (a file's tags seed its first XML entry).
+            let probed = if args[1].to_lowercase().ends_with(".cue") { cue::tracks(&args[1]) } else { decode::probe(&args[1]) };
+            let t = probed.ok().and_then(|v| v.into_iter().find(|t| t.subtrack == sub)).unwrap_or(track::Track {
+                path: args[1].clone(),
+                subtrack: sub,
+                ..Default::default()
+            });
+            let changes: titlefmt::Fields = args[3..].iter().filter_map(|a| a.split_once('=')).map(|(k, v)| (k.to_lowercase(), v.to_string())).collect();
+            if let Err(e) = tags::write_t(&t, &Default::default(), &changes) {
+                eprintln!("{e:#}");
+            }
+            match tags::read_t(&t) {
+                Ok(f) => f.iter().for_each(|(k, v)| println!("{k} = {v}")),
+                Err(e) => eprintln!("{e:#}"),
+            }
+        }
+        // art <folder>: the folder's picture as barfoo finds it (decode, then cached)
+        #[cfg(feature = "gui")]
+        Some("art") if args.len() > 1 => {
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            db.execute_batch("CREATE TABLE art(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, data BLOB NOT NULL);").unwrap();
+            println!("images: {:?}", art::images(&args[1]));
+            for pass in ["first (decode)", "second (cache)"] {
+                let t = std::time::Instant::now();
+                let r = art::load(&db, &args[1], None);
+                println!("{pass}: {:?} bytes in {:.0} ms", r.map(|o| o.map(|b| b.len())), t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        Some("daemon") => {
+            if let Err(e) = remote::run_headless() {
+                eprintln!("barfoo: {e:#}");
+            }
+        }
+        Some("play") => play(paths()),
+        Some("verify") => verify(paths()),
+        // Every version of every disc image in the playlists, so ISO Track Loading can offer
+        // their formats; prints how many disc versions come in each.
+        Some("isoformats") => {
+            let paths = isoformat::library_discs();
+            eprintln!("{} disc images", paths.len());
+            let (done, failed) = isoformat::scan(&paths, &|n| {
+                if n % 250 == 0 {
+                    eprintln!("  {n} read");
+                }
+            });
+            eprintln!("{done} read, {failed} could not be read");
+            for (label, n) in isoformat::counts() {
+                println!("{n:>6}  {label}");
+            }
+        }
+        Some("probe") if args.len() > 1 => match decode::probe(&args[1]) {
+            Ok(t) => println!("{t:#?}"),
+            Err(e) => eprintln!("{e:#}"),
+        },
+        Some("decode") => {
+            let tracks = scan::expand(&paths()).iter().filter_map(|f| decode::probe(f).ok()).flatten().collect::<Vec<_>>();
+            for tr in tracks {
+                let (f, t) = (format!("{} #{} {}", tr.path, tr.subtrack, tr.title), std::time::Instant::now());
+                match pcm_md5(&tr) {
+                    Ok((md5, fmt)) => {
+                        let hex: String = md5.iter().map(|b| format!("{b:02x}")).collect();
+                        println!("{hex} {} Hz {} bit {} ch {:?} {:.1}s  {f}", fmt.rate, fmt.bits, fmt.channels, fmt.chmap, t.elapsed().as_secs_f32());
+                    }
+                    Err(e) => println!("ERROR {f}: {e:#}"),
+                }
+            }
+        }
+        // dump <out.raw> <path> <subtrack> [seek secs] [max secs]: raw interleaved s32le for testing
+        Some("dump") if args.len() > 3 => {
+            use std::io::Write;
+            let mut dec = decode::Decoder::open(&args[2], args[3].parse().unwrap_or(0)).expect("open");
+            if let Some(s) = args.get(4).and_then(|s| s.parse::<f64>().ok()) {
+                dec.seek(s).expect("seek");
+            }
+            let max = args.get(5).and_then(|s| s.parse::<f64>().ok()).unwrap_or(f64::MAX);
+            let mut out = std::io::BufWriter::new(std::fs::File::create(&args[1]).expect("create"));
+            let (mut frames, mut first) = (0u64, None);
+            while let Some(c) = dec.next().expect("decode") {
+                first.get_or_insert(c.pos);
+                frames += (c.data.len() / dec.fmt.channels as usize) as u64;
+                for v in &c.data {
+                    out.write_all(&v.to_le_bytes()).unwrap();
+                }
+                if frames as f64 / dec.fmt.rate as f64 >= max {
+                    break;
+                }
+            }
+            println!("{:?} frames={frames} first_pos={:?}", dec.fmt, first);
+        }
+        // spdif <out.raw> <file>: write the IEC 61937 bitstream barfoo would send
+        Some("spdif") if args.len() > 2 => {
+            use std::io::Write;
+            let all = ["ac3", "eac3", "dts", "dtshd", "truehd"].map(String::from);
+            match spdif::Spdif::try_open(&args[2], &all) {
+                Ok(Some(mut s)) => {
+                    let mut out = std::io::BufWriter::new(std::fs::File::create(&args[1]).expect("create"));
+                    let mut total = 0usize;
+                    while let Some(b) = s.next_bytes().expect("read") {
+                        total += b.len();
+                        out.write_all(&b).unwrap();
+                    }
+                    let secs = total as f64 / (2.0 * s.fmt.channels as f64 * s.fmt.rate as f64);
+                    println!("{} carrier {} Hz {} ch, {total} bytes = {secs:.2} s", s.codec, s.fmt.rate, s.fmt.channels);
+                }
+                Ok(None) => println!("not a passthrough format"),
+                Err(e) => eprintln!("{e:#}"),
+            }
+        }
+        // bluray <image.iso|BDMV/index.bdmv>: the playlists, chapters and audio streams barfoo uses
+        Some("bluray") if args.len() > 1 => match bluray::open_disc(&args[1]) {
+            Ok(d) => {
+                println!("name: {:?}", d.name);
+                for t in &d.titles {
+                    let clips: Vec<&str> = t.clips.iter().map(|c| c.id.as_str()).collect();
+                    println!("playlist {:05}: {:.0} s, clips {clips:?}, {} songs", t.playlist, t.duration, t.songs().len());
+                    for a in &t.audio {
+                        println!("  audio pid {:#x} coding {:#x} {} {}", a.pid, a.coding, a.lang, if a.lossless() { "lossless" } else { "" });
+                    }
+                    for (i, (s, l)) in t.songs().iter().enumerate() {
+                        println!("  {:2}. {:8.2} +{:7.2}", i + 1, s, l);
+                    }
+                }
+            }
+            Err(e) => eprintln!("{e:#}"),
+        },
+        Some("sacd") if args.len() > 1 => match sacd::open_disc(&args[1]) {
+            Ok(d) => {
+                println!("{} / {} / {}", d.artist, d.album, d.year);
+                for (name, area) in [("stereo", &d.stereo), ("multi", &d.multi)] {
+                    let Some(a) = area else { continue };
+                    println!("{name}: {} ch dst={} rate={} lsn {}..{}", a.channels, a.dst, a.dsd_rate, a.first_lsn, a.last_lsn);
+                    for (i, t) in a.tracks.iter().enumerate() {
+                        let mut r = sacd::FrameReader::new(&args[1], a, t.start_lsn).unwrap();
+                        let f: Vec<String> = (0..3).filter_map(|_| r.next().ok().flatten()).map(|f| format!("{}:{}", f.time, f.data.len())).collect();
+                        println!("  {:2} start={} frames={} lsn={}+{} first={:?} {} - {}", i + 1, t.start, t.frames, t.start_lsn, t.length_lsn, f, t.performer, t.title);
+                    }
+                }
+            }
+            Err(e) => eprintln!("{e:#}"),
+        },
+        // dstbench <sacd.iso> [frames] [stereo|multi]: time barfoo's DST decoder on frames held in memory
+        Some("dstbench") if args.len() > 1 => match sacd::open_disc(&args[1]) {
+            Ok(d) => {
+                let want: usize = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1500);
+                println!("decoder build: {}", dst::DstDecoder::tier());
+                for (name, area) in [("stereo", &d.stereo), ("multi", &d.multi)] {
+                    let Some(a) = area.as_ref().filter(|a| a.dst) else { continue };
+                    if args.get(3).is_some_and(|only| only != name) {
+                        continue;
+                    }
+                    let t = &a.tracks[a.tracks.len() / 2];
+                    let mut r = sacd::FrameReader::new(&args[1], a, t.start_lsn + t.length_lsn / 3).unwrap();
+                    let frames: Vec<_> = (0..want).map_while(|_| r.next().ok().flatten()).collect();
+                    let ch = a.channels as usize;
+                    let mut dst = dst::DstDecoder::new(ch, (a.dsd_rate / 8 / 75) as usize);
+                    let mut out = vec![0u8; dst.frame_bytes()];
+                    let (mut best, mut bad, mut plain) = (f64::MAX, 0, 0);
+                    let mut sum = <md5::Md5 as md5::Digest>::new();
+                    let mut tables = [0usize; 17];
+                    for pass in 0..5 {
+                        let t0 = std::time::Instant::now();
+                        for f in &frames {
+                            let ok = dst.decode(&f.data, &mut out).is_ok();
+                            if pass == 0 {
+                                md5::Digest::update(&mut sum, &out);
+                                bad += !ok as usize;
+                                plain += dst.last_orders().is_empty() as usize;
+                                for o in dst.last_orders() {
+                                    tables[o.div_ceil(8)] += 1;
+                                }
+                            }
+                        }
+                        best = best.min(t0.elapsed().as_secs_f64());
+                    }
+                    let n = frames.len() as f64;
+                    let packed: usize = frames.iter().map(|f| f.data.len()).sum();
+                    println!(
+                        "{name}: {ch} ch, {} frames ({:.1} s of audio), ratio {:.2}, {bad} failed, {plain} plain DSD",
+                        frames.len(),
+                        n / 75.0,
+                        n * dst.frame_bytes() as f64 / packed as f64
+                    );
+                    println!(
+                        "  {:.3} s  = {:.1}x real time, {:.0} frames/s, {:.1} ns per bit, {:.1} MB/s of DSD out",
+                        best,
+                        n / 75.0 / best,
+                        n / best,
+                        best * 1e9 / (n * dst.frame_bytes() as f64 * 8.0),
+                        n * dst.frame_bytes() as f64 / best / 1e6
+                    );
+                    let total: usize = tables.iter().sum();
+                    let mean = tables.iter().enumerate().map(|(k, c)| k * c).sum::<usize>() as f64 / total.max(1) as f64;
+                    let hist: Vec<String> = tables.iter().enumerate().filter(|(_, c)| **c > 0).map(|(k, c)| format!("{k}:{:.0}%", 100.0 * *c as f64 / total as f64)).collect();
+                    println!("  lookup tables needed per filter (of 16): mean {mean:.1}  [{}]", hist.join(" "));
+                    let hex: String = md5::Digest::finalize(sum).iter().map(|b| format!("{b:02x}")).collect();
+                    println!("  output md5 {hex}");
+                }
+            }
+            Err(e) => eprintln!("{e:#}"),
+        },
+        // serve <paths...>: publish tracks on the media server and print their URLs (testing)
+        Some("serve") => {
+            let server = httpd::Server::start(config::DLNA_PORT).expect("start server");
+            for f in scan::expand(&paths()).iter().filter_map(|f| decode::probe(f).ok()).flatten() {
+                let p = server.publish(&Arc::new(f));
+                println!("http://127.0.0.1:{}{} {} | {}", server.port, p.path, p.mime, p.how);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(
+                std::env::var("BARFOO_SERVE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(3600),
+            ));
+        }
+        Some("renderer") => match dlna::discover(&config::dlna_renderer()) {
+            Ok(r) if args.get(1).is_some_and(|a| a == "stop") => println!("stop: {:?}", r.stop().map_err(|e| format!("{e:#}"))),
+            // renderer volume <0-100>: set the amp's volume
+            Ok(r) if args.get(1).is_some_and(|a| a == "volume") && args.len() > 2 => {
+                println!("set: {:?}", r.set_volume(args[2].parse().unwrap_or(0)).map_err(|e| format!("{e:#}")));
+                println!("volume now {:?}", r.volume().map_err(|e| format!("{e:#}")));
+            }
+            Ok(r) => println!(
+                "{} | state {} | position {:.0}s | volume {} {}| this PC is {}",
+                r.name,
+                r.state().unwrap_or_else(|e| format!("{e:#}")),
+                r.position().map(|p| p.secs).unwrap_or(0.0),
+                r.volume().map(|v| v.to_string()).unwrap_or_else(|e| format!("({e:#})")),
+                if r.muted().unwrap_or(false) { "(muted) " } else { "" },
+                r.local_ip
+            ),
+            Err(e) => eprintln!("{e:#}"),
+        },
+        Some("profile") => profile_command(&args[1..]),
+        Some("devices") => {
+            for p in output::hdmi_ports() {
+                let state = if p.connected {
+                    let bitstream = if p.codecs.is_empty() { "PCM only".to_string() } else { p.codecs.join(" ") };
+                    format!("{} ({} ch, {})", p.monitor, p.channels, bitstream)
+                } else {
+                    "not connected".into()
+                };
+                println!("{}  {}", p.device, state);
+            }
+            println!("selected: {}", config::device());
+        }
+        _ => usage(),
+    }
+}
+
+/// `barfoo profile`: find out what the DLNA renderer plays (see profile.rs).
+fn profile_command(args: &[String]) {
+    use profile::{Answer, Step};
+    let has = |w: &str| args.iter().any(|a| a == w);
+    if let Some(a) = args.iter().find(|a| !["auto", "again", "quick", "show", "formats"].contains(&a.as_str())) {
+        eprintln!("unknown option {a}");
+        return usage();
+    }
+    if has("formats") {
+        match profile::survey(&|_| true) {
+            Ok(groups) => groups.iter().for_each(|g| println!("{}", g.describe())),
+            Err(e) => eprintln!("{e:#}"),
+        }
+        return;
+    }
+    if has("show") {
+        match dlna::discover(&config::dlna_renderer()) {
+            Ok(r) => match profile::load(&r.id) {
+                Some(p) => {
+                    println!("{}", p.name);
+                    for (f, r) in &p.formats {
+                        println!("  {:8} {}{}", r.verdict.key(), f.label(), if r.heard { "" } else { "  (not checked by ear)" });
+                    }
+                }
+                None => println!("{} has not been tested: run barfoo profile", r.name),
+            },
+            Err(e) => eprintln!("{e:#}"),
+        }
+        return;
+    }
+    let ask = !has("auto");
+    let options = profile::Options { device: None, ask, fresh: has("again"), quick: has("quick") };
+    println!("Plays part of a track in each format on the DLNA renderer, at its current volume.");
+    let (tx, steps) = std::sync::mpsc::channel();
+    let (answer, answers) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || profile::run(options, tx, answers));
+    let mut total = 0;
+    for step in steps {
+        match step {
+            Step::Survey(n) => eprint!("\r{n} tracks looked at"),
+            Step::Start(device, n) => {
+                total = n;
+                println!("\n{n} formats to try on {device}");
+            }
+            Step::Testing { n, label, sending, track, note } => {
+                println!("\n[{n}/{total}] {label}\n  sending {sending}: {track}");
+                if !note.is_empty() {
+                    println!("  {note}");
+                }
+            }
+            Step::Result(label, found) => println!("  {}: {label}", found.verdict.key()),
+            Step::Ask => {
+                let a = loop {
+                    print!("  Heard properly? y = yes, n = silent, w = noise or wrong speakers, r = play again, a = skip ahead, s = skip this format, q = stop: ");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    let mut line = String::new();
+                    if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+                        break Answer::Stop;
+                    }
+                    match line.trim().to_lowercase().as_str() {
+                        "y" | "yes" => break Answer::Plays,
+                        "n" | "no" => break Answer::Silent,
+                        "w" => break Answer::Wrong,
+                        "r" => break Answer::Again,
+                        "a" => break Answer::Ahead,
+                        "s" => break Answer::Skip,
+                        "q" => break Answer::Stop,
+                        _ => {}
+                    }
+                };
+                let _ = answer.send(a);
+            }
+            Step::Done(s) => println!("\n{s}"),
+            Step::Failed(e) => eprintln!("\n{e}"),
+        }
+    }
+    let _ = worker.join();
+}
+
+fn play(paths: Vec<PathBuf>) {
+    let player = Player::new(config::device(), config::BUFFER_MS);
+    let tracks: Vec<_> = scan::expand(&paths)
+        .iter()
+        .filter_map(|f| decode::probe(f).ok())
+        .flatten()
+        .map(Arc::new)
+        .collect();
+    *player.queue.lock().unwrap() = tracks;
+    // BARFOO_REPLAYGAIN=track|album|auto applies ReplayGain (System output only).
+    if let Some(g) = std::env::var("BARFOO_REPLAYGAIN").ok().and_then(|v| engine::Gain::from_key(&v)) {
+        player.send(Cmd::ReplayGain(g));
+    }
+    player.send(Cmd::Play(0));
+    for ev in player.events.iter() {
+        match ev {
+            Event::TrackStarted(i, info) => {
+                let t = player.queue.lock().unwrap()[i].clone();
+                println!("\n{} - {}\n  {}", t.artist, t.display_title(), info);
+            }
+            Event::Error(e) => eprintln!("error: {e}"),
+            Event::Stopped => break,
+            Event::Position(p) => {
+                use std::io::Write;
+                print!("\r  {}  ", track::fmt_time(p));
+                let _ = std::io::stdout().flush();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// MD5 of the decoded PCM, laid out the way FLAC defines its STREAMINFO signature.
+fn pcm_md5(track: &track::Track) -> anyhow::Result<([u8; 16], decode::PcmFormat)> {
+    let mut dec =
+        decode::Decoder::open_opts(&track.path, track.subtrack, None, std::env::var("BARFOO_UNWRAP_DTS").is_ok())?;
+    dec.set_range(track.start, track.end)?;
+    let fmt = dec.fmt.clone();
+    let bytes = (fmt.bits / 8) as usize;
+    let shift = 32 - fmt.bits as u32;
+    let mut h = Md5::new();
+    let mut buf = Vec::new();
+    while let Some(chunk) = dec.next()? {
+        buf.clear();
+        for s in &chunk.data {
+            buf.extend_from_slice(&(s >> shift).to_le_bytes()[..bytes]);
+        }
+        h.update(&buf);
+    }
+    Ok((h.finalize().into(), fmt))
+}
+
+/// (stored MD5, bits per sample) from the STREAMINFO block.
+fn flac_streaminfo(path: &str) -> Option<([u8; 16], u8)> {
+    use std::io::Read;
+    let mut head = [0u8; 42];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    if &head[..4] != b"fLaC" || head[4] & 0x7f != 0 {
+        return None;
+    }
+    let bits = (((head[20] & 1) << 4) | (head[21] >> 4)) + 1;
+    Some((head[26..42].try_into().ok()?, bits))
+}
+
+fn verify(paths: Vec<PathBuf>) {
+    let (mut ok, mut bad, mut skipped) = (0, 0, 0);
+    for f in scan::expand(&paths) {
+        let Some((stored, bits)) = flac_streaminfo(&f) else {
+            skipped += 1;
+            continue;
+        };
+        if stored == [0u8; 16] || bits % 8 != 0 {
+            skipped += 1;
+            continue;
+        }
+        match pcm_md5(&track::Track { path: f.clone(), ..Default::default() }) {
+            Ok((got, fmt)) if got == stored => {
+                ok += 1;
+                println!("OK    {} Hz {} bit {} ch  {f}", fmt.rate, fmt.bits, fmt.channels);
+            }
+            Ok((_, fmt)) => {
+                bad += 1;
+                println!("FAIL  {} Hz {} bit {} ch  {f}", fmt.rate, fmt.bits, fmt.channels);
+            }
+            Err(e) => {
+                bad += 1;
+                println!("ERROR {f}: {e:#}");
+            }
+        }
+    }
+    println!("\n{ok} bit-perfect, {bad} failed, {skipped} skipped (not FLAC, no stored MD5, or odd bit depth)");
+}

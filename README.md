@@ -1,0 +1,229 @@
+<p align="center"><img src="assets/barfoo.svg" width="96" alt="barfoo"></p>
+
+# barfoo
+
+**A simple but powerful Rust-based Linux audio player.**
+
+barfoo is a bit-perfect music player in the spirit of foobar2000 and DeaDBeeF: a fast
+playlist-centred window, a single self-contained executable, and no plugin system or settings
+maze. Your audio reaches the DAC or amplifier unchanged: barfoo doesn't resample, mix or apply
+volume unless you ask it to.
+
+## Highlights
+
+- **Comprehensive playback support**: FLAC, WAV, AIFF, ALAC, APE, WavPack, TTA, TAK, MP3,
+  AAC, Ogg Vorbis, Opus, Musepack, WMA, DSF/DFF (including DST), AC-3, E-AC-3, DTS, DTS-HD,
+  TrueHD/MLP, Matroska audio and cue sheets.
+- **Disc image playback**: SACD, DVD-Audio and Blu-ray ISO images play directly, with no
+  ripping or extraction step.
+- **Bitstreaming over DLNA to networked amps**: barfoo streams to DLNA/UPnP renderers on your
+  network, including **native multichannel DSD**.
+- **HDMI bitstream passthrough** for Dolby TrueHD (including Atmos), E-AC-3, AC-3, DTS and
+  DTS-HD MA.
+- **Gapless playback**, including gapless SACD playback to a networked amp.
+
+## SACD, DVD-Audio and Blu-ray ISO playback
+
+Drop an `.iso` into a playlist and barfoo lists its tracks, with disc text, track titles and
+durations.
+
+| Disc | What barfoo reads |
+|---|---|
+| **SACD** | Stereo and multichannel areas, plain DSD and DST-compressed. DST is decoded by barfoo's own decoder, ported from the reference implementation. |
+| **DVD-Audio** | MLP and LPCM titles from `AUDIO_TS`, including alternate mixes. |
+| **Blu-ray** | ISO images and `BDMV` folders. barfoo finds the playlists that hold the music, uses chapters as songs, and handles each audio stream (TrueHD, DTS-HD MA, LPCM and more). |
+
+barfoo itself reads only unencrypted discs. For Blu-rays with AACS copy protection, libbluray uses
+[libaacs](https://www.videolan.org/developers/libaacs.html) if it is installed (on Windows, `libaacs.dll`
+beside `barfoo.exe`). barfoo doesn't include libaacs or any keys: libaacs needs a `KEYDB.cfg` of
+your own, and whether using it is legal depends on where you live. When a disc can't be read,
+barfoo says why.
+
+Discs often hold more than one version of the same programme, such as stereo and 5.1 mixes, or
+MLP and PCM. **Settings > ISO Track Loading** lets you rank formats (for example
+`DSD / 5.1` above `MLP / 24bit / 96kHz / 5.1`). barfoo then adds the best multichannel version
+of each disc, and the best stereo version too if you want it.
+
+Tags and ReplayGain for disc images are kept in an XML file next to the ISO, so the image itself
+is never modified.
+
+## DLNA streaming to networked amplifiers
+
+**Settings > Outputs > Search network** finds the DLNA devices on your network. Each one is
+then listed as an output of its own, and is remembered; until you've searched, no DLNA output is
+shown. barfoo finds them over SSDP. It controls playback over UPnP
+AVTransport, and the amp's own volume and mute over RenderingControl. It serves each track in the
+most faithful form the renderer accepts:
+
+- **Native DSD, including multichannel.** SACD ISO tracks and DST-compressed DFF files go to the
+  amp as **native DSD**. barfoo unpacks DST back to the original DSD bits and packages the result
+  as DSF on the fly. Nothing is converted to PCM. **Multichannel DSD streaming over DLNA works**:
+  5.1 SACD programmes play in full surround on the amp. 5.0 material is padded with a silent LFE
+  channel for renderers that only accept 5.1 DSD.
+- **Original files, bit for bit.** FLAC, WAV, AIFF, ALAC, MP3 and other formats the renderer
+  supports are served unchanged.
+- **Lossless PCM for everything else.** DVD-Audio MLP, Blu-ray TrueHD and DTS-HD MA, and other
+  formats the renderer can't take directly are decoded losslessly and streamed as WAV, at the
+  source's own sample rate, bit depth and channel count.
+- **Gapless**, including across SACD tracks.
+
+### Teaching barfoo what your amp plays
+
+Renderers differ in what they support, so barfoo can find out by trying. **Test formats…**
+beside a device in Settings (or `barfoo profile`) lists every format in your playlists (or your
+library folders, if the playlists are empty), then plays part of a random track in each on the
+renderer. Where a format doesn't play, it tries WAV versions, losing as little as possible,
+until one does. The result is kept for that renderer, and barfoo uses it from then on.
+
+Some renderers accept a format but play silence, or use the wrong speakers, and don't report
+it. So barfoo asks what you hear for each format that seems to play. You can answer on the PC
+or in the Android app (**⋮ > Test formats…**), which can also start the test. The quick test
+tries only the best version of each format, and takes it that lower rates and depths play too;
+it leaves out anything beyond 7.1. A format that is refused, silent or wrong is checked with a
+second track before barfoo gives up on it. `barfoo profile auto` skips the questions and takes
+the renderer's word. A renderer that hasn't been tested gets fixed rules that suit the Sony
+TA-AN1000.
+
+barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
+
+## HDMI output
+
+- **Exclusive ALSA output.** barfoo opens the device directly, with no resampling, mixing or
+  software volume. It picks the HDMI output whose ELD advertises the most capability.
+- **Bitstream passthrough.** Dolby TrueHD and Atmos, E-AC-3, AC-3, DTS and DTS-HD go to the
+  receiver as IEC 61937 bitstreams whenever the sink supports them. Otherwise they're decoded
+  to PCM.
+- **DSD to PCM** at 176.4 kHz (or 192 kHz for the 48 kHz family), with no added gain, so it
+  never clips.
+- **System output** through PipeWire, for when you want the desktop's own sink and volume, with
+  ReplayGain applied on playback.
+
+## Library and tagging
+
+- Playlists stored in SQLite, with fast background refresh of changed files.
+- foobar2000-style columns: choose them, move them, and sort by clicking a header. An album art
+  column and title-formatting strings are included.
+- Search, shuffle playback, and resume where you left off.
+- Tag editing for every common format, with MP3 tags written as ID3v2.4. Tags for DTS, WAV and
+  other files that can't carry them are kept in a sidecar file.
+- **MusicBrainz album tagging**, which also fetches the front cover from the Cover Art Archive
+  for folders that don't have one.
+- **ReplayGain 2.0 scanning** (ITU-R BS.1770, gated album gain).
+
+## Utilities
+
+- **Converter** to FLAC, WavPack, MP3 or AAC, with optional remixing, resampling and bit-depth
+  reduction. Audio you don't change stays bit-exact. Processing is done in 64-bit float, with
+  TPDF dither.
+- **MP3 stream repair** removes junk and damaged frames, rebuilds the Xing/LAME header and seek
+  table, and keeps tags byte for byte.
+- **Decode problem log**: damaged frames found during playback are logged next to the playlist
+  database, and shown in **Settings > Decode Problem Log**.
+
+## Remote control
+
+barfoo advertises a JSON-over-HTTP remote control API on the local network over mDNS
+(`_barfoo._tcp`). The companion **Android app** in [`android/`](android/) browses the library,
+searches, manages the playlist and controls playback, including the amp's volume.
+
+### Play on your phone
+
+The app can also make **the phone itself** the output: tap the output button, choose
+**This phone…** from the list, then pick a quality:
+
+- **Low**: MP3 (LAME VBR V4, about 165 kbps), light on mobile data.
+- **High**: the original file when the phone can play it and it's CD quality or less (16-bit
+  FLAC, MP3, AAC, Ogg Vorbis, 16-bit WAV); anything better, such as hi-res, multichannel,
+  DSD and disc images, is sent as 16-bit stereo FLAC at 44.1 or 48 kHz.
+
+Choosing it mid-track carries on from the same place. Playback continues with the screen off,
+and the notification has Pause, Next and Stop. barfoo still runs the playlist: the phone
+plays what it's given and reports back, and the window and app show its progress. Encoding
+needs `lame` and `flac` installed where barfoo runs.
+
+barfoo can also run as a **headless daemon** (`barfoo daemon`), with no window, controlled
+entirely from the app.
+
+## Building
+
+barfoo needs Rust and the development packages for FFmpeg, ALSA, GTK 4 and libbluray.
+
+```bash
+cargo build --release
+```
+
+To share the binary, build it with `./build.sh` instead: it leaves out the path of your home
+folder, which Rust otherwise puts into the program. `./package.sh` does that and packs the result
+into `dist/barfoo-linux-x86_64.tar.xz` (`./package.sh app.apk` adds the Android app). It runs only
+on systems with the same major versions of FFmpeg and the other libraries.
+
+To build a daemon-only binary that doesn't need GTK:
+
+```bash
+cargo build --release --no-default-features
+```
+
+The converter and some utilities call command-line tools when they're used: `flac`, `wavpack`,
+`lame`, `ffmpeg`, `metaflac` and `curl`.
+
+### Windows
+
+It needs Rust (MSVC), Visual Studio's C++ and Clang components, and [vcpkg](https://vcpkg.io)
+with `VCPKG_ROOT` set. In PowerShell:
+
+```powershell
+windows\setup-deps.ps1   # once, and slow: builds FFmpeg, libbluray and GTK into barfoo\ in the vcpkg folder
+windows\build.ps1        # target\release\barfoo.exe, with everything it needs beside it
+windows\package.ps1      # packs it all into dist\barfoo-windows-x64.7z (-Apk adds the Android app)
+```
+
+Add `-DaemonOnly` to both for the build without a window. The command-line tools other than
+`ffmpeg` and `curl` aren't included: put them beside `barfoo.exe` or on the `PATH`.
+
+Two outputs play on the PC itself:
+
+- **Exclusive (bit-perfect)** takes over the device (WASAPI exclusive mode), bypassing the
+  Windows mixer, and sends Dolby and DTS as bitstreams when the device accepts them. Lossy
+  formats and DSD, decoded to 32 bits, are cut to 24 when that is all the device takes.
+- **System (Windows)** goes through the Windows mixer, along with other programs' sound.
+
+## Configuration
+
+Right-click a playlist and open **Settings…**:
+
+- **Library** sets the folders the remote app may browse.
+- **ISO Track Loading** chooses which versions of a disc are added to a playlist.
+- **Outputs** sets the HDMI output device (automatic by default), and finds the DLNA devices to
+  offer as outputs (**Search network**). **Rename…** changes what barfoo calls a device.
+- **Decode Problem Log** shows the damaged frames found during playback.
+
+Settings are kept in `~/.config/barfoo/config` (`%APPDATA%\barfoo\config` on Windows). For scripts and the headless daemon, the
+environment variables `BARFOO_LIBRARY` (folders separated by `:`, or `;` on Windows), `BARFOO_DEVICE` and
+`BARFOO_RENDERER` (the device's own name, not one given with **Rename…**) override them.
+
+A few fixed choices live in [`src/config.rs`](src/config.rs): change them and rebuild. They
+include passthrough on or off, the DLNA and remote-control ports, the maximum DLNA sample rate,
+native DSD over DLNA and the DSD-to-PCM rate.
+
+Playlists and logs are stored in `$XDG_DATA_HOME/barfoo` (normally `~/.local/share/barfoo`,
+or `%LOCALAPPDATA%\barfoo` on Windows).
+
+## Credits
+
+barfoo's SACD support stands on earlier open work:
+
+- **DST decoder.** [`src/dst.rs`](src/dst.rs) is a Rust port of **libdstdec**, the DST
+  (Direct Stream Transfer) decoder derived from the reference decoder of ISO/IEC 14496-3
+  (MPEG-4 Audio, Subpart 10, lossless coding of oversampled audio), as distributed with
+  [sacd-ripper](https://github.com/sacd-ripper/sacd-ripper) and Maxim V. Anisiutkin's
+  foo_input_sacd. The vectorised prediction and the AVX2 build are barfoo's own; the bit
+  stream handling, filter and probability tables follow libdstdec.
+- **SACD disc layout.** The reading of the master TOC, area TOCs, disc text and audio
+  sectors in [`src/sacd.rs`](src/sacd.rs) follows sacd-ripper and foo_input_sacd.
+- **SACD metabase.** Tags for disc images are kept in the XML "SACD metabase" format of
+  foo_input_sacd, so files written by either program open in the other.
+
+Thanks also to [FFmpeg](https://ffmpeg.org), which does the rest of the decoding,
+[libbluray](https://www.videolan.org/developers/libbluray.html),
+[MusicBrainz](https://musicbrainz.org) and the [Cover Art Archive](https://coverartarchive.org),
+and to foobar2000 and DeaDBeeF, whose design barfoo follows.
