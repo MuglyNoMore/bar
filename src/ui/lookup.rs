@@ -1,4 +1,4 @@
-//! Tagging > Look up tags (MusicBrainz or Discogs): find the selected album's release, preview how its tracks
+//! Tagging > Look up tags (MusicBrainz, Discogs or an XML file): find the selected album's release, preview how its tracks
 //! line up with the files, then write the tags (and save the front cover when the folder has no
 //! picture).
 
@@ -8,8 +8,9 @@ use crate::discogs as dg;
 use crate::musicbrainz::{self as mb, Candidate, FileInfo, Mapping, Release};
 use crate::tags;
 use crate::track::{fmt_time, Track};
+use crate::xmltags as xt;
 use gtk::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
 use gtk4 as gtk;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -20,6 +21,8 @@ use std::time::Duration;
 
 /// Settings key for the source last chosen.
 const SOURCE_SETTING: &str = "lookup.source";
+/// Settings key for the XML file last chosen.
+const XML_SETTING: &str = "lookup.xml";
 
 /// How many of the best-fitting search results are read in full to compare track lengths.
 const CHECK: usize = 6;
@@ -83,6 +86,8 @@ struct Lookup {
     generation: Cell<u32>,
     /// Searching Discogs rather than MusicBrainz.
     discogs: Cell<bool>,
+    /// Reading an existing XML file.
+    xml: Cell<bool>,
     /// The user clicked a release: don't move the selection for them.
     picked: Cell<bool>,
     /// Selecting a row from code, not a click.
@@ -135,9 +140,17 @@ pub fn open(ui: &Rc<Ui>) {
     };
     let saved_contact = ui.db.borrow().setting(mb::CONTACT_SETTING).unwrap_or_default();
     let saved_token = ui.db.borrow().setting(dg::TOKEN_SETTING).unwrap_or_default();
-    let discogs = ui.db.borrow().setting(SOURCE_SETTING).as_deref() == Some("discogs");
-    let source = gtk::DropDown::from_strings(&["MusicBrainz", "Discogs"]);
-    source.set_selected(discogs as u32);
+    let mode: u32 = match ui.db.borrow().setting(SOURCE_SETTING).as_deref() {
+        Some("discogs") => 1,
+        Some("xml") => 2,
+        _ => 0,
+    };
+    let (discogs, xml) = (mode == 1, mode == 2);
+    let source = gtk::DropDown::from_strings(&["MusicBrainz", "Discogs", "XML file"]);
+    source.set_selected(mode);
+    let saved_xml = ui.db.borrow().setting(XML_SETTING).unwrap_or_default();
+    let xml_e = gtk::Entry::builder().text(&saved_xml).placeholder_text("A metabase XML file, such as Album.xml").hexpand(true).build();
+    let choose_b = gtk::Button::with_label("Choose…");
     let token_e = gtk::PasswordEntry::builder()
         .show_peek_icon(true)
         .placeholder_text("Personal access token from discogs.com > Settings > Developers")
@@ -156,32 +169,55 @@ pub fn open(ui: &Rc<Ui>) {
     let id_b = gtk::Button::with_label("Look up");
     let contact_l = label("Contact");
     let token_l = label("Token");
+    let xml_l = label("XML file");
+    let artist_l = label("Artist");
+    let album_l = label("Album");
+    let id_l = label("Release link or ID");
     grid.attach(&label("Source"), 0, 0, 1, 1);
     grid.attach(&source, 1, 0, 1, 1);
     grid.attach(&contact_l, 0, 1, 1, 1);
     grid.attach(&contact_e, 1, 1, 1, 1);
     grid.attach(&token_l, 0, 1, 1, 1);
     grid.attach(&token_e, 1, 1, 1, 1);
-    grid.attach(&label("Artist"), 0, 2, 1, 1);
+    grid.attach(&xml_l, 0, 1, 1, 1);
+    grid.attach(&xml_e, 1, 1, 1, 1);
+    grid.attach(&choose_b, 2, 1, 1, 1);
+    grid.attach(&artist_l, 0, 2, 1, 1);
     grid.attach(&artist_e, 1, 2, 1, 1);
-    grid.attach(&label("Album"), 0, 3, 1, 1);
+    grid.attach(&album_l, 0, 3, 1, 1);
     grid.attach(&album_e, 1, 3, 1, 1);
     grid.attach(&search_b, 2, 3, 1, 1);
-    grid.attach(&label("Release link or ID"), 0, 4, 1, 1);
+    grid.attach(&id_l, 0, 4, 1, 1);
     grid.attach(&id_e, 1, 4, 1, 1);
     grid.attach(&id_b, 2, 4, 1, 1);
-    // Only the chosen source's sign-in row shows.
+    // Only the chosen source's rows show: its sign-in, or for an XML file the file to read.
     let show_source = {
         let (cl, ce, tl, te, id) = (contact_l.clone(), contact_e.clone(), token_l.clone(), token_e.clone(), id_e.clone());
-        move |discogs: bool| {
-            cl.set_visible(!discogs);
-            ce.set_visible(!discogs);
-            tl.set_visible(discogs);
-            te.set_visible(discogs);
-            id.set_placeholder_text(Some(if discogs { "https://www.discogs.com/release/…" } else { "https://musicbrainz.org/release/…" }));
+        let (xl, xe, xb) = (xml_l.clone(), xml_e.clone(), choose_b.clone());
+        let search_rows: Vec<gtk::Widget> = vec![
+            artist_l.clone().upcast(),
+            artist_e.clone().upcast(),
+            album_l.clone().upcast(),
+            album_e.clone().upcast(),
+            search_b.clone().upcast(),
+            id_l.clone().upcast(),
+            id_e.clone().upcast(),
+            id_b.clone().upcast(),
+        ];
+        move |mode: u32| {
+            let (mb, dg, x) = (mode == 0, mode == 1, mode == 2);
+            cl.set_visible(mb);
+            ce.set_visible(mb);
+            tl.set_visible(dg);
+            te.set_visible(dg);
+            xl.set_visible(x);
+            xe.set_visible(x);
+            xb.set_visible(x);
+            search_rows.iter().for_each(|w| w.set_visible(!x));
+            id.set_placeholder_text(Some(if dg { "https://www.discogs.com/release/…" } else { "https://musicbrainz.org/release/…" }));
         }
     };
-    show_source(discogs);
+    show_source(mode);
     root.append(&grid);
 
     let status = label("");
@@ -226,6 +262,7 @@ pub fn open(ui: &Rc<Ui>) {
         shown: RefCell::default(),
         generation: Cell::new(0),
         discogs: Cell::new(discogs),
+        xml: Cell::new(xml),
         picked: Cell::new(false),
         selecting: Cell::new(false),
         list,
@@ -322,19 +359,58 @@ pub fn open(ui: &Rc<Ui>) {
     {
         let lk2 = lk.clone();
         source.connect_selected_notify(move |d| {
-            let discogs = d.selected() == 1;
-            lk2.discogs.set(discogs);
-            lk2.ui.db.borrow().set_setting(SOURCE_SETTING, if discogs { "discogs" } else { "musicbrainz" });
-            show_source(discogs);
+            let mode = d.selected();
+            lk2.discogs.set(mode == 1);
+            lk2.xml.set(mode == 2);
+            lk2.ui.db.borrow().set_setting(SOURCE_SETTING, ["musicbrainz", "discogs", "xml"][mode.min(2) as usize]);
+            show_source(mode);
             // Results from the other source no longer apply.
             lk2.reset();
             lk2.fill(Vec::new());
             lk2.releases.borrow_mut().clear();
-            lk2.status.set_text("Press Search.");
+            lk2.status.set_text(if mode == 2 { "Choose the XML file whose tags to use." } else { "Press Search." });
+        });
+    }
+    // An XML file: read it, and match its tracks to the selected ones by disc track number.
+    let do_xml = {
+        let (lk, e) = (lk.clone(), xml_e.clone());
+        Rc::new(move || {
+            let path = e.text().trim().to_string();
+            if path.is_empty() {
+                return lk.status.set_text("Choose an XML file first.");
+            }
+            lk.ui.db.borrow().set_setting(XML_SETTING, &path);
+            lk.lookup_id(path)
+        })
+    };
+    {
+        let d = do_xml.clone();
+        xml_e.connect_activate(move |_| d());
+    }
+    {
+        let (parent, e, d) = (win.clone(), xml_e.clone(), do_xml.clone());
+        choose_b.connect_clicked(move |_| {
+            let filter = gtk::FileFilter::new();
+            filter.add_pattern("*.xml");
+            filter.add_pattern("*.XML");
+            filter.set_name(Some("XML files"));
+            let filters = gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+            let dialog = gtk::FileDialog::builder().title("Choose an XML file").modal(true).filters(&filters).build();
+            let (e, d) = (e.clone(), d.clone());
+            dialog.open(Some(&parent), gio::Cancellable::NONE, move |r| {
+                if let Some(p) = r.ok().and_then(|f| f.path()) {
+                    e.set_text(&p.to_string_lossy());
+                    d();
+                }
+            });
         });
     }
     win.present();
-    if discogs && saved_token.is_empty() {
+    if xml {
+        lk.status.set_text("Choose the XML file whose tags to use.");
+        choose_b.grab_focus();
+    } else if discogs && saved_token.is_empty() {
         lk.status.set_text("Fill in Token: a personal access token from your Discogs developer settings. It is remembered.");
         token_e.grab_focus();
     } else if !discogs && saved_contact.is_empty() {
@@ -480,16 +556,27 @@ impl Lookup {
             return then(true);
         }
         let lk = self.clone();
-        let discogs = self.discogs.get();
+        let (discogs, xml) = (self.discogs.get(), self.xml.get());
+        let tracks = if xml { self.tracks.clone() } else { Vec::new() };
         background(
-            move || if discogs { dg::release(&id) } else { mb::release(&id) },
+            move || -> anyhow::Result<(Release, Option<Mapping>)> {
+                if xml {
+                    let r = xt::read(&id)?;
+                    let m = xt::map(&tracks, &r);
+                    Ok((r, m))
+                } else if discogs {
+                    Ok((dg::release(&id)?, None))
+                } else {
+                    Ok((mb::release(&id)?, None))
+                }
+            },
             move |r| {
                 if !lk.alive(gen) {
                     return;
                 }
                 match r {
-                    Ok(rel) => {
-                        let m = mb::map(&lk.files, &rel);
+                    Ok((rel, m)) => {
+                        let m = m.unwrap_or_else(|| mb::map(&lk.files, &rel));
                         let id = rel.id.clone();
                         let counts: Vec<usize> = rel.media.iter().map(|m| m.tracks.len()).collect();
                         lk.releases.borrow_mut().insert(id.clone(), (rel, m));
@@ -525,8 +612,13 @@ impl Lookup {
                 let r = &rel[&id].0;
                 Candidate {
                     id: r.id.clone(),
-                    title: r.title.clone(),
-                    artist: r.artist.clone(),
+                    // An XML file may name neither album nor artist: show the file instead.
+                    title: if r.xml.is_empty() || !r.title.is_empty() {
+                        r.title.clone()
+                    } else {
+                        Path::new(&r.id).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                    },
+                    artist: if r.xml.is_empty() || !r.artist.is_empty() { r.artist.clone() } else { "XML file".to_string() },
                     date: r.date.clone(),
                     country: r.country.clone(),
                     format: r.format(),
@@ -577,6 +669,9 @@ impl Lookup {
                 text.push_str(&format!("{:<14}{v}\n", k));
             }
         };
+        if !r.xml.is_empty() {
+            line("Source", &format!("XML file {}", Path::new(&r.id).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+        }
         line("Album", &r.title);
         line("Album artist", &r.artist);
         let date = match (r.date.get(..4).unwrap_or(&r.date), r.original_date.as_str()) {
@@ -661,7 +756,7 @@ impl Lookup {
                 },
             );
         }
-        batch(&self.ui, if r.discogs { "Writing Discogs tags" } else { "Writing MusicBrainz tags" }, todo, move |i, t| {
+        batch(&self.ui, if !r.xml.is_empty() { "Writing tags from XML" } else if r.discogs { "Writing Discogs tags" } else { "Writing MusicBrainz tags" }, todo, move |i, t| {
             let cur = tags::read_t(t)?;
             let changes = new_tags[i].iter().filter(|(k, v)| cur.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
             tags::write_t(t, &cur, &changes)

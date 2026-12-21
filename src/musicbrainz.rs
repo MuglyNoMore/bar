@@ -51,6 +51,8 @@ pub struct Release {
     pub genre: String,
     pub style: String,
     pub cover_url: String,
+    /// Read from a metabase XML file: its store type ("DVDA", "SACD", "BD"); empty otherwise.
+    pub xml: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -73,6 +75,10 @@ pub struct MbTrack {
     pub artist_ids: Vec<String>,
     /// Seconds (None when MusicBrainz doesn't know).
     pub length: Option<f64>,
+    /// From an XML file: all of the track's tags as the file has them, and the disc track number
+    /// it is for.
+    pub raw: Option<Fields>,
+    pub key: Option<u32>,
 }
 
 impl Release {
@@ -265,6 +271,7 @@ fn parse_release(r: &Value) -> Release {
                         artist: a,
                         artist_ids: ids,
                         length: ms.map(|ms| ms / 1000.0),
+                        ..Default::default()
                     }
                 })
                 .collect(),
@@ -534,6 +541,9 @@ pub fn rank(c: &Candidate, n: usize) -> (u8, usize) {
 pub fn tags(r: &Release, m: usize, t: usize) -> Fields {
     let med = &r.media[m];
     let tr = &med.tracks[t];
+    if let Some(raw) = &tr.raw {
+        return raw.clone();
+    }
     let mut f = Fields::new();
     let mut put = |k: &str, v: &str| {
         if !v.is_empty() {
