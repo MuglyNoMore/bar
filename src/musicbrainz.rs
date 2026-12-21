@@ -46,6 +46,11 @@ pub struct Release {
     pub group_id: String,
     pub has_front: bool,
     pub media: Vec<Medium>,
+    /// Read from Discogs: the ids above are Discogs', and these are filled in.
+    pub discogs: bool,
+    pub genre: String,
+    pub style: String,
+    pub cover_url: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -279,6 +284,7 @@ fn parse_release(r: &Value) -> Release {
         group_id: s(&r["release-group"]["id"]),
         has_front: r["cover-art-archive"]["front"].as_bool().unwrap_or(false),
         media,
+        ..Default::default()
     }
 }
 
@@ -552,8 +558,15 @@ pub fn tags(r: &Release, m: usize, t: usize) -> Fields {
     put("barcode", &r.barcode);
     put("releasecountry", &r.country);
     put("media", &med.format);
-    put("musicbrainz_albumid", &r.id);
-    put("musicbrainz_releasegroupid", &r.group_id);
+    put("genre", &r.genre);
+    put("style", &r.style);
+    if r.discogs {
+        put("discogs_release_id", &r.id);
+        put("discogs_master_id", &r.group_id);
+    } else {
+        put("musicbrainz_albumid", &r.id);
+        put("musicbrainz_releasegroupid", &r.group_id);
+    }
     put("musicbrainz_albumartistid", &r.artist_ids.join("; "));
     put("musicbrainz_artistid", &tr.artist_ids.join("; "));
     put("musicbrainz_trackid", &tr.recording);
