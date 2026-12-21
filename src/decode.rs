@@ -27,6 +27,14 @@ pub struct PcmFormat {
     pub spdif: Option<&'static str>,
 }
 
+impl PcmFormat {
+    /// An id for each channel in stream order: its speaker position (FFmpeg's id), or 1000 plus
+    /// its place when the layout isn't known. Volume trims are kept under these.
+    pub fn channel_ids(&self) -> Vec<i32> {
+        if self.chmap.len() == self.channels as usize { self.chmap.clone() } else { (0..self.channels as i32).map(|i| 1000 + i).collect() }
+    }
+}
+
 pub struct Chunk {
     /// Interleaved samples, left-justified in i32.
     pub data: Vec<i32>,

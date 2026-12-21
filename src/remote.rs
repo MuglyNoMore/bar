@@ -510,7 +510,7 @@ pub fn run_headless() -> anyhow::Result<()> {
                 Event::Position(p) => h.position = p,
                 Event::Paused(p) => h.paused = p,
                 Event::Stopped => (h.index, h.position, h.paused) = (None, 0.0, false),
-                Event::Output(_) => {}
+                Event::Output(_) | Event::Channels(_) => {}
                 Event::Volume(v, m) => h.volume = Some((v, m)),
                 Event::Phone(p) => h.phone = p,
                 Event::Error(e) => {
