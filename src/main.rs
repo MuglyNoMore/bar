@@ -19,7 +19,10 @@ mod mp3fix;
 mod nfs;
 #[cfg(feature = "gui")]
 mod discogs;
+#[cfg(feature = "gui")]
 mod musicbrainz;
+#[cfg(feature = "gui")]
+mod xmltags;
 mod fileops;
 mod formattest;
 mod httpd;

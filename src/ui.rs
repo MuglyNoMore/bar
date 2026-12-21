@@ -1763,7 +1763,7 @@ fn context_model(read_only: bool) -> gio::Menu {
         ("Sanitize tags…", "app.sanitize"),
         ("Copy name(s)", "app.copy-names"),
     ], &[
-        ("Look up tags (MusicBrainz or Discogs)…", "app.mb-lookup"),
+        ("Look up tags (MusicBrainz, Discogs or XML)…", "app.mb-lookup"),
     ]]);
     sub("Utilities", &[&[
         ("Optimize file layout", "app.optimize"),
