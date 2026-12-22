@@ -957,6 +957,7 @@ impl Ui {
         let add = gio::Menu::new();
         add.append(Some("Add file(s)…"), Some("app.add-files"));
         add.append(Some("Add folder(s)…"), Some("app.add-folder"));
+        add.append(Some("Open playlist file (.m3u)…"), Some("app.open-m3u"));
         add.append(Some("Clear playlist"), Some("app.clear"));
         menu.append_section(None, &add);
         let settings = gio::Menu::new();
@@ -1254,6 +1255,24 @@ impl Ui {
         } else {
             dialog.open_multiple(Some(&self.win), gio::Cancellable::NONE, done);
         }
+    }
+
+    /// Add what a playlist file names. Add file(s) and dropping one on the window do the same;
+    /// this one shows only playlist files.
+    fn pick_m3u(self: &Rc<Self>) {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Playlist files (.m3u, .m3u8)"));
+        filter.add_suffix("m3u");
+        filter.add_suffix("m3u8");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        let dialog = gtk::FileDialog::builder().title("Open playlist file").modal(true).filters(&filters).build();
+        let ui = self.clone();
+        dialog.open(Some(&self.win), gio::Cancellable::NONE, move |res| {
+            if let Some(p) = res.ok().and_then(|f| f.path()) {
+                ui.add_paths(vec![p]);
+            }
+        });
     }
 
     fn new_playlist(self: &Rc<Self>) {
@@ -2010,7 +2029,15 @@ fn build(app: &gtk::Application) {
     }
     for (id, name) in lists {
         let tracks = ui.db.borrow().tracks(id).unwrap_or_default();
+        // "Open with" on Windows: the launcher puts the file in as a row before barfoo starts. A
+        // playlist file gives way to what it names.
+        let (lists, tracks): (Vec<Track>, Vec<Track>) = tracks.into_iter().partition(|t| crate::m3u::is_m3u(&t.path));
         ui.add_tab(id, &name, tracks);
+        if !lists.is_empty() {
+            let _ = ui.db.borrow_mut().remove_tracks(&lists.iter().map(|t| t.id).collect::<Vec<_>>());
+            let paths = lists.into_iter().map(|t| PathBuf::from(t.path)).collect();
+            ui.scans.borrow_mut().push(crate::scan::spawn(paths, id, ui.scan_tx.clone()));
+        }
     }
 
     let action = |name: &str, accel: &[&str], f: Box<dyn Fn(&Rc<Ui>)>| {
@@ -2021,6 +2048,7 @@ fn build(app: &gtk::Application) {
         app.set_accels_for_action(&format!("app.{name}"), accel);
     };
     action("add-files", &["<Ctrl>o"], Box::new(|ui| ui.pick(false)));
+    action("open-m3u", &[], Box::new(|ui| ui.pick_m3u()));
     action("search", &["<Ctrl>f"], Box::new(|ui| search::open(ui)));
     action("refresh-playlist", &["F5"], Box::new(|ui| ui.refresh_playlist()));
     {

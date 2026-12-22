@@ -93,6 +93,8 @@ Section "barfoo (required)" SecMain
   !insertmacro TYPE ".iso"
   !insertmacro TYPE ".mka"
   !insertmacro TYPE ".wma"
+  !insertmacro TYPE ".m3u"
+  !insertmacro TYPE ".m3u8"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
   CreateDirectory "$SMPROGRAMS\barfoo"

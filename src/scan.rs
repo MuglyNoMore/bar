@@ -25,7 +25,9 @@ pub fn expand(paths: &[PathBuf]) -> Vec<String> {
 /// `expand`, counting files found into `found` as it goes.
 fn expand_counted(paths: &[PathBuf], found: &AtomicUsize) -> Vec<String> {
     let mut files = Vec::new();
-    for p in paths {
+    let mut named = Vec::new();
+    open_playlists(paths, 0, &mut named);
+    for p in &named {
         let s = p.to_string_lossy();
         if crate::vfs::is_remote(&s) {
             let mut all = Vec::new();
@@ -56,6 +58,33 @@ fn expand_counted(paths: &[PathBuf], found: &AtomicUsize) -> Vec<String> {
         .collect();
     files.retain(|f| !covered.iter().any(|c| c == Path::new(f)));
     files
+}
+
+/// `paths` with the files that playlist files (.m3u) name in their place. Only for a playlist
+/// file added itself: those in an added folder are passed over, as they mostly name the music
+/// beside them, which would then be added twice.
+fn open_playlists(paths: &[PathBuf], depth: usize, out: &mut Vec<PathBuf>) {
+    for p in paths {
+        let s = p.to_string_lossy();
+        if !crate::m3u::is_m3u(&s) || crate::vfs::is_dir(&s) {
+            out.push(p.clone());
+            continue;
+        }
+        // One may name another, but not without end (it may name itself).
+        if depth > 4 {
+            crate::errlog::report(&s, "not added: too many playlist files inside one another");
+            continue;
+        }
+        match crate::m3u::read(&s) {
+            Ok(list) => {
+                if let Some(what) = list.problem() {
+                    crate::errlog::report(&s, &what);
+                }
+                open_playlists(&list.found, depth + 1, out);
+            }
+            Err(e) => crate::errlog::report(&s, &format!("not added: {e:#}")),
+        }
+    }
 }
 
 /// How far an add has got, for the status bar.
@@ -174,4 +203,30 @@ pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(
         });
     });
     progress
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playlist_files() {
+        let dir = std::env::temp_dir().join(format!("barfoo-scan-m3u-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("album")).unwrap();
+        for f in ["2.mp3", "1.mp3", "album/a.flac", "album/b.flac"] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        // Another playlist, a folder, and itself.
+        std::fs::write(dir.join("outer.m3u8"), "2.mp3\ninner.m3u\nalbum\n").unwrap();
+        std::fs::write(dir.join("inner.m3u"), "1.mp3\n").unwrap();
+        std::fs::write(dir.join("loop.m3u"), "1.mp3\nloop.m3u\n").unwrap();
+        let names = |p: PathBuf| -> Vec<String> {
+            expand(&[p]).iter().map(|f| Path::new(f).file_name().unwrap().to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(names(dir.join("outer.m3u8")), ["2.mp3", "1.mp3", "a.flac", "b.flac"]);
+        assert_eq!(names(dir.join("loop.m3u")).len(), 5);
+        // In a folder they are passed over.
+        assert_eq!(names(dir.clone()), ["1.mp3", "2.mp3", "a.flac", "b.flac"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
