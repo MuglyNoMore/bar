@@ -16,6 +16,11 @@ and between the original Windows package and the current `barfoo-setup.exe`.
     MusicBrainz ids. The front cover is saved from Discogs when the folder has no picture.
   - `src/ui.rs`, `src/main.rs`: the menu entry is "Look up tags (MusicBrainz or Discogs)..." and the new
     module is registered.
+- **Opens .m3u and .m3u8 playlist files.** New `src/m3u.rs` reads them; `scan::expand` puts the files they
+  name in their place, so Add file(s), drag and drop, the command line and the new menu entry "Open playlist
+  file (.m3u)..." all take them. Files that aren't there and internet streams are left out and reported in the
+  problem log. Playlist files inside an added folder are passed over. A playlist file the Windows launcher
+  put in a playlist ("Open with") is replaced by its files when barfoo starts (`src/ui.rs`).
 - **Catalog number in the Discogs lookup.** Look up tags has a Catalog number box when the source is
   Discogs. It narrows the search by artist and album; if nothing fits all three, the catalog number is
   searched alone. It also works with the album left empty (`discogs::search`, `src/ui/lookup.rs`).
@@ -54,7 +59,7 @@ These were part of earlier work on the Windows package. The original source does
 - **`barfoo-app.exe`** is the program without a console window (Windows GUI subsystem).
   **`barfoo-cli.exe`** is the console build, for commands such as `isoformats`.
 - The installer registers barfoo under "Open with" for .flac .wav .mp3 .m4a .aac .ogg .opus .wv .ape .aif
-  .aiff .dsf .dff .iso .mka .wma, adds Start menu and optional desktop shortcuts, and an uninstaller.
+  .aiff .dsf .dff .iso .mka .wma .m3u .m3u8, adds Start menu and optional desktop shortcuts, and an uninstaller.
 - The installer's README has Discogs and XML file sections.
 
 ## How the current Windows build was made
