@@ -124,19 +124,41 @@ fn disc_of(position: &str) -> Option<u32> {
     digits.parse().ok().filter(|d| (1..=50).contains(d))
 }
 
-/// Releases named `album` (by `artist`, when given). Search results don't say how many tracks
-/// a release has; that is learnt when it is read.
-pub fn search(artist: &str, album: &str) -> Result<Vec<Candidate>> {
-    let (artist, album) = (artist.trim(), album.trim());
-    if album.is_empty() {
-        bail!("Give an album title to look for");
+/// The search address for whichever of the three are given.
+fn search_url(artist: &str, album: &str, catno: &str) -> String {
+    let mut url = format!("{API}/database/search?type=release&per_page=50");
+    if !album.is_empty() {
+        url.push_str(&format!("&release_title={}", encode(album)));
     }
-    let mut url = format!("{API}/database/search?type=release&per_page=50&release_title={}", encode(album));
     if !artist.is_empty() && !artist.eq_ignore_ascii_case("various artists") {
         url.push_str(&format!("&artist={}", encode(artist)));
     }
-    let v = get(&url)?;
-    Ok(list(&v["results"])
+    if !catno.is_empty() {
+        url.push_str(&format!("&catno={}", encode(catno)));
+    }
+    url
+}
+
+/// Releases named `album` (by `artist`, when given) with the catalog number `catno` (when
+/// given; the album may then be left out). When nothing fits all of them, the catalog number is
+/// looked for alone: the files' artist and album may be spelt differently on Discogs. Search
+/// results don't say how many tracks a release has; that is learnt when it is read.
+pub fn search(artist: &str, album: &str, catno: &str) -> Result<Vec<Candidate>> {
+    let (artist, album, catno) = (artist.trim(), album.trim(), catno.trim());
+    if album.is_empty() && catno.is_empty() {
+        bail!("Give an album title or a catalog number to look for");
+    }
+    let full = search_url(artist, album, catno);
+    let found = candidates(&get(&full)?);
+    let alone = search_url("", "", catno);
+    if found.is_empty() && !catno.is_empty() && alone != full {
+        return Ok(candidates(&get(&alone)?));
+    }
+    Ok(found)
+}
+
+fn candidates(v: &Value) -> Vec<Candidate> {
+    list(&v["results"])
         .iter()
         .map(|r| {
             let full = s(&r["title"]);
@@ -153,7 +175,7 @@ pub fn search(artist: &str, album: &str) -> Result<Vec<Candidate>> {
                 ..Default::default()
             }
         })
-        .collect())
+        .collect()
 }
 
 fn parse_release(r: &Value) -> Release {
@@ -272,6 +294,25 @@ mod tests {
         assert_eq!((r.artist.as_str(), r.date.as_str(), r.media.len()), ("Band", "1999-03", 2));
         assert_eq!(r.media[0].tracks[0].length, Some(185.0));
         assert_eq!(r.media[1].position, 2);
+    }
+
+    #[test]
+    fn search_addresses() {
+        let base = format!("{API}/database/search?type=release&per_page=50");
+        assert_eq!(search_url("A B", "C", ""), format!("{base}&release_title=C&artist=A%20B"));
+        assert_eq!(search_url("Various Artists", "C", "XX 1/2"), format!("{base}&release_title=C&catno=XX%201%2F2"));
+        assert_eq!(search_url("", "", "XX-1"), format!("{base}&catno=XX-1"));
+        assert!(search("Band", " ", " ").is_err());
+    }
+
+    #[test]
+    fn reads_search_results() {
+        let v = serde_json::json!({"results": [
+            {"id": 5, "title": "Band (2) - Set", "year": "1999", "country": "UK", "format": ["CD", "Album"], "label": ["Lbl"], "catno": "XX-1"}
+        ]});
+        let c = candidates(&v);
+        assert_eq!((c[0].id.as_str(), c[0].artist.as_str(), c[0].title.as_str(), c[0].catno.as_str()), ("5", "Band", "Set", "XX-1"));
+        assert!(candidates(&serde_json::json!({"results": []})).is_empty());
     }
 
     #[test]

@@ -16,6 +16,9 @@ and between the original Windows package and the current `barfoo-setup.exe`.
     MusicBrainz ids. The front cover is saved from Discogs when the folder has no picture.
   - `src/ui.rs`, `src/main.rs`: the menu entry is "Look up tags (MusicBrainz or Discogs)..." and the new
     module is registered.
+- **Catalog number in the Discogs lookup.** Look up tags has a Catalog number box when the source is
+  Discogs. It narrows the search by artist and album; if nothing fits all three, the catalog number is
+  searched alone. It also works with the album left empty (`discogs::search`, `src/ui/lookup.rs`).
 - **XML file as a tagging source.** Look up tags has a third Source, "XML file": choose any
   metabase XML (such as a DVD-Audio `Album.xml` from foobar2000's SACD plugin), wherever it is and
   whatever it is called.

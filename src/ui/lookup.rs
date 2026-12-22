@@ -164,11 +164,13 @@ pub fn open(ui: &Rc<Ui>) {
         .build();
     let artist_e = gtk::Entry::builder().text(&artist).hexpand(true).build();
     let album_e = gtk::Entry::builder().text(&album).hexpand(true).build();
+    let catno_e = gtk::Entry::builder().placeholder_text("Optional: as printed on the spine or label").hexpand(true).build();
     let id_e = gtk::Entry::builder().placeholder_text("https://musicbrainz.org/release/…").hexpand(true).build();
     let search_b = gtk::Button::with_label("Search");
     let id_b = gtk::Button::with_label("Look up");
     let contact_l = label("Contact");
     let token_l = label("Token");
+    let catno_l = label("Catalog number");
     let xml_l = label("XML file");
     let artist_l = label("Artist");
     let album_l = label("Album");
@@ -187,13 +189,16 @@ pub fn open(ui: &Rc<Ui>) {
     grid.attach(&album_l, 0, 3, 1, 1);
     grid.attach(&album_e, 1, 3, 1, 1);
     grid.attach(&search_b, 2, 3, 1, 1);
-    grid.attach(&id_l, 0, 4, 1, 1);
-    grid.attach(&id_e, 1, 4, 1, 1);
-    grid.attach(&id_b, 2, 4, 1, 1);
+    grid.attach(&catno_l, 0, 4, 1, 1);
+    grid.attach(&catno_e, 1, 4, 1, 1);
+    grid.attach(&id_l, 0, 5, 1, 1);
+    grid.attach(&id_e, 1, 5, 1, 1);
+    grid.attach(&id_b, 2, 5, 1, 1);
     // Only the chosen source's rows show: its sign-in, or for an XML file the file to read.
     let show_source = {
         let (cl, ce, tl, te, id) = (contact_l.clone(), contact_e.clone(), token_l.clone(), token_e.clone(), id_e.clone());
         let (xl, xe, xb) = (xml_l.clone(), xml_e.clone(), choose_b.clone());
+        let (nl, ne) = (catno_l.clone(), catno_e.clone());
         let search_rows: Vec<gtk::Widget> = vec![
             artist_l.clone().upcast(),
             artist_e.clone().upcast(),
@@ -210,6 +215,8 @@ pub fn open(ui: &Rc<Ui>) {
             ce.set_visible(mb);
             tl.set_visible(dg);
             te.set_visible(dg);
+            nl.set_visible(dg);
+            ne.set_visible(dg);
             xl.set_visible(x);
             xe.set_visible(x);
             xb.set_visible(x);
@@ -307,10 +314,10 @@ pub fn open(ui: &Rc<Ui>) {
         })
     };
     let do_search = {
-        let (lk, a, b, ok) = (lk.clone(), artist_e.clone(), album_e.clone(), contact_ok.clone());
+        let (lk, a, b, n, ok) = (lk.clone(), artist_e.clone(), album_e.clone(), catno_e.clone(), contact_ok.clone());
         Rc::new(move || {
             if ok() {
-                lk.search(a.text().to_string(), b.text().to_string())
+                lk.search(a.text().to_string(), b.text().to_string(), n.text().to_string())
             }
         })
     };
@@ -318,7 +325,7 @@ pub fn open(ui: &Rc<Ui>) {
         let s = do_search.clone();
         token_e.connect_activate(move |_| s());
     }
-    for e in [&contact_e, &artist_e, &album_e] {
+    for e in [&contact_e, &artist_e, &album_e, &catno_e] {
         let s = do_search.clone();
         e.connect_activate(move |_| s());
     }
@@ -486,7 +493,7 @@ impl Lookup {
         gen
     }
 
-    fn search(self: &Rc<Self>, artist: String, album: String) {
+    fn search(self: &Rc<Self>, artist: String, album: String, catno: String) {
         let gen = self.reset();
         self.fill(Vec::new());
         let discogs = self.discogs.get();
@@ -495,7 +502,7 @@ impl Lookup {
         let lk = self.clone();
         let n = self.files.len();
         background(
-            move || if discogs { dg::search(&artist, &album) } else { mb::search(&artist, &album, n) },
+            move || if discogs { dg::search(&artist, &album, &catno) } else { mb::search(&artist, &album, n) },
             move |r| {
                 if !lk.alive(gen) {
                     return;
