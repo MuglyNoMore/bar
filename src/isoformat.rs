@@ -8,6 +8,7 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -111,6 +112,8 @@ pub struct Prefs {
 
 pub const KEY_ALL: &str = "iso.all";
 pub const KEY_BOTH: &str = "iso.both";
+/// Ask which versions to add ("0": don't).
+pub const KEY_ASK: &str = "iso.ask";
 pub const KEY_MULTI: &str = "iso.multi";
 pub const KEY_STEREO: &str = "iso.stereo";
 /// The Android app's single list (multi-channel and stereo together): where each kind sits.
@@ -119,6 +122,7 @@ pub const KEY_ORDER: &str = "iso.order";
 pub const KEY_KNOWN: &str = "iso.known";
 
 static PREFS: RwLock<Option<Prefs>> = RwLock::new(None);
+static ASK: AtomicBool = AtomicBool::new(true);
 /// Formats seen (labels), and how many disc versions in each, since barfoo started.
 static KNOWN: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
 static COUNTS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
@@ -147,11 +151,29 @@ pub fn load() {
         stereo: lines(setting(&c, KEY_STEREO)),
     };
     *PREFS.write().unwrap() = Some(p);
+    ASK.store(setting(&c, KEY_ASK).as_deref() != Some("0"), Ordering::Relaxed);
     *KNOWN.lock().unwrap() = Some(lines(setting(&c, KEY_KNOWN)).into_iter().collect());
 }
 
 pub fn prefs() -> Prefs {
     PREFS.read().unwrap().clone().unwrap_or_default()
+}
+
+/// Does the window ask which versions of a disc to add? (The setting itself; see `asking`.)
+pub fn ask() -> bool {
+    ASK.load(Ordering::Relaxed)
+}
+
+pub fn save_ask(on: bool) {
+    if let Some(c) = db() {
+        let _ = c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)", rusqlite::params![KEY_ASK, if on { "1" } else { "0" }]);
+    }
+    ASK.store(on, Ordering::Relaxed);
+}
+
+/// Is there anything to ask: not when every version is wanted anyway.
+pub fn asking() -> bool {
+    ask() && !prefs().all
 }
 
 pub fn set_prefs(p: Prefs) {
@@ -298,6 +320,76 @@ pub fn every<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Is a disc being read by `every`, rather than listed for a playlist?
+pub fn reading_every() -> bool {
+    EVERY.with(|e| e.get())
+}
+
+/// One version of a disc's music, as offered when the disc is added.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Version {
+    /// Its songs' subtrack numbers: `count` of them from `first`.
+    pub first: u32,
+    pub count: u32,
+    pub seconds: f64,
+    pub format: Format,
+    /// The stream's language ("eng"), where the disc says.
+    pub lang: String,
+    /// Which of the disc's programmes (Blu-ray playlist, DVD-Audio title) it belongs to, from 1.
+    pub programme: usize,
+    /// ISO Track Loading would have picked it.
+    pub picked: bool,
+}
+
+impl Version {
+    pub fn has(&self, subtrack: u32) -> bool {
+        (self.first..self.first + self.count).contains(&subtrack)
+    }
+
+    fn layout(&self) -> (u8, u8) {
+        (self.format.main, self.format.lfe)
+    }
+}
+
+thread_local! {
+    static OFFERED: std::cell::RefCell<Vec<Version>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The versions of the disc just read on this thread (called while it is read).
+pub fn offer(versions: Vec<Version>) {
+    OFFERED.with(|o| *o.borrow_mut() = versions);
+}
+
+pub fn take_offer() -> Vec<Version> {
+    OFFERED.with(|o| std::mem::take(&mut *o.borrow_mut()))
+}
+
+/// What ISO Track Loading picks.
+pub fn usual(versions: &[Version]) -> Vec<usize> {
+    (0..versions.len()).filter(|&i| versions[i].picked).collect()
+}
+
+/// The choice made for one disc carried over to another: the same formats, or where it lacks
+/// one, its best version with the same channels. Only the disc's first programme with a match
+/// counts, so bonus material isn't added unseen. With no match at all, the usual pick.
+pub fn like(chosen: &[Version], versions: &[Version]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for c in chosen {
+        let same = |i: &usize| versions[*i].format == c.format;
+        let close = |i: &usize| versions[*i].layout() == c.layout();
+        let all = 0..versions.len();
+        let hit = all.clone().find(same).or_else(|| all.filter(close).min_by_key(|&i| (versions[i].programme, versions[i].format.default_key(), i)));
+        if let Some(i) = hit.filter(|i| !out.contains(i)) {
+            out.push(i);
+        }
+    }
+    if out.is_empty() {
+        return usual(versions);
+    }
+    out.sort();
+    out
+}
+
 pub fn choose_with(p: &Prefs, versions: &[Format]) -> Vec<usize> {
     let best = |multi: bool, list: &[String]| {
         versions.iter().enumerate().filter(|(_, f)| f.multichannel() == multi).min_by_key(|(i, f)| (rank(f, list), *i)).map(|(i, _)| i)
@@ -353,6 +445,21 @@ mod tests {
         assert_eq!(Format::layout_of(6), (5, 1));
         assert!(!f("PCM / 24bit / 96kHz / 2.0").multichannel());
         assert!(f("PCM / 24bit / 48kHz / 2.1").multichannel());
+    }
+
+    #[test]
+    fn same_choice_for_the_next_disc() {
+        let v = |label: &str, programme, picked| Version { first: 1, count: 1, seconds: 60.0, format: f(label), lang: String::new(), programme, picked };
+        let chosen = [v("TrueHD / 24bit / 96kHz / 5.1", 1, true)];
+        // The same format, wherever it is; else the same channels, lossless first; else the usual.
+        let a = [v("PCM / 24bit / 96kHz / 2.0", 1, false), v("TrueHD / 24bit / 96kHz / 5.1", 1, true)];
+        assert_eq!(like(&chosen, &a), [1]);
+        let b = [v("AC-3 / lossy / 48kHz / 5.1", 1, false), v("DTS-HD MA / 24bit / 48kHz / 5.1", 1, false), v("PCM / 24bit / 96kHz / 7.1", 1, true)];
+        assert_eq!(like(&chosen, &b), [1]);
+        let c = [v("PCM / 16bit / 48kHz / 2.0", 1, true), v("PCM / 24bit / 96kHz / 7.1", 2, false)];
+        assert_eq!(like(&chosen, &c), [0]);
+        assert_eq!(like(&[chosen[0].clone(), chosen[0].clone()], &a), [1]);
+        assert!(v("PCM / 16bit / 48kHz / 2.0", 1, true).has(1) && !v("PCM / 16bit / 48kHz / 2.0", 1, true).has(2));
     }
 
     #[test]

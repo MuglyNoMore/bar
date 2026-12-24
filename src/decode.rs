@@ -960,6 +960,13 @@ pub fn probe_every(path: &str) -> Result<Vec<Track>> {
     crate::isoformat::every(|| probe(path))
 }
 
+/// `probe_every`, with what the disc's versions are: for asking which ones to add.
+pub fn probe_versions(path: &str) -> Result<(Vec<Track>, Vec<crate::isoformat::Version>)> {
+    crate::isoformat::take_offer();
+    let tracks = probe_every(path)?;
+    Ok((tracks, crate::isoformat::take_offer()))
+}
+
 /// Read metadata and stream parameters without decoding. A disc image lists the versions
 /// ISO Track Loading picks: this is for adding to a playlist (see `probe_every`).
 pub fn probe(path: &str) -> Result<Vec<Track>> {
@@ -1058,7 +1065,8 @@ fn stream_details(path: &str, subtrack: u32) -> Option<(u32, u16, u8, Option<boo
 
 /// A Blu-ray disc's songs: each chapter of each playlist worth listing, in the audio streams
 /// ISO Track Loading picks (from the lossless ones, when there are any: a TrueHD or DTS-HD
-/// stream's lossy twin, or a Dolby Digital copy, is left out).
+/// stream's lossy twin, or a Dolby Digital copy, is left out). Read by `probe_every`, the
+/// copies are listed too: they can be picked by hand when the disc is added.
 fn probe_bluray(path: &str) -> Result<Vec<Track>> {
     let disc = crate::bluray::open_disc(path)?;
     let name = if !disc.name.is_empty() {
@@ -1078,7 +1086,11 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
         channels: u16,
         kbps: u32,
         format: crate::isoformat::Format,
+        lang: String,
+        /// A lossy stream beside lossless ones.
+        copy: bool,
     }
+    let every = crate::isoformat::reading_every();
     // Each playlist worth listing, with its songs and the versions of them in its streams.
     let mut programmes: Vec<(&crate::bluray::Title, Vec<(f64, f64)>, Vec<Version>)> = Vec::new();
     for title in &disc.titles {
@@ -1088,7 +1100,8 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
         // with what FFmpeg says about each.
         let mut versions = Vec::new();
         for (si, a) in title.audio.iter().enumerate() {
-            if si > 39 || (lossless && !a.lossless()) {
+            let copy = lossless && !a.lossless();
+            if si > 39 || (copy && !every) {
                 continue;
             }
             // FFmpeg's stream for this PID (not a TrueHD stream's AC-3 core).
@@ -1138,7 +1151,7 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
             // Lossless streams report no rate: their uncompressed rate stands in.
             let kbps = if bit_rate > 0 { (bit_rate / 1000) as u32 } else { rate * bits.max(16) as u32 * channels as u32 / 1000 };
             let format = crate::isoformat::Format { codec: name, bits: if lossy { 0 } else { bits }, rate, main, lfe };
-            versions.push(Version { si, codec, rate, bits, channels, kbps, format });
+            versions.push(Version { si, codec, rate, bits, channels, kbps, format, lang: a.lang.clone(), copy });
         }
         programmes.push((title, title.songs(), versions));
     }
@@ -1158,11 +1171,12 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
     let mut all: Vec<(usize, usize)> = programmes.iter().enumerate().flat_map(|(p, (_, _, vs))| (0..vs.len()).map(move |v| (p, v))).collect();
     // Longest playlists first, so a tie goes to the longest.
     all.sort_by(|a, b| total(&programmes[b.0].1).total_cmp(&total(&programmes[a.0].1)).then(a.cmp(b)));
+    // The choices are among the lossless streams, where there are any.
+    let listed = all.clone();
+    all.retain(|&(p, v)| !programmes[p].2[v].copy);
     let formats: Vec<crate::isoformat::Format> = all.iter().map(|&(p, v)| programmes[p].2[v].format.clone()).collect();
     crate::isoformat::note(&formats);
-    let chosen: Vec<(usize, usize)> = if crate::isoformat::listing_every() {
-        all.clone()
-    } else {
+    let picked: Vec<(usize, usize)> = {
         let pick = |multi: bool| {
             let longest = all.iter().filter(|&&(p, v)| programmes[p].2[v].format.multichannel() == multi).map(|&(p, _)| total(&programmes[p].1)).fold(0.0, f64::max);
             let main: Vec<usize> = (0..all.len()).filter(|&k| total(&programmes[all[k].0].1) >= longest * 0.5).collect();
@@ -1173,6 +1187,22 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
         let stereo = if crate::isoformat::wants_stereo(multi.is_some()) { pick(false) } else { None };
         multi.into_iter().chain(stereo).collect()
     };
+    if every {
+        let version = |&(p, v): &(usize, usize)| {
+            let (title, songs, versions) = &programmes[p];
+            crate::isoformat::Version {
+                first: crate::bluray::subtrack(title.playlist, versions[v].si, 1),
+                count: songs.len() as u32,
+                seconds: total(songs),
+                format: versions[v].format.clone(),
+                lang: versions[v].lang.clone(),
+                programme: p + 1,
+                picked: picked.contains(&(p, v)),
+            }
+        };
+        crate::isoformat::offer(listed.iter().map(version).collect());
+    }
+    let chosen = if every { listed } else if crate::isoformat::listing_every() { all } else { picked };
     let mut out = Vec::new();
     for (p, vi) in chosen {
         let (title, songs, versions) = &programmes[p];
@@ -1207,6 +1237,19 @@ fn probe_sacd(path: &str) -> Result<Vec<Track>> {
     let areas: Vec<(&sacd::Area, u32)> = [(disc.multi.as_ref(), 1000), (disc.stereo.as_ref(), 0)].into_iter().filter_map(|(a, b)| a.map(|a| (a, b))).collect();
     let formats: Vec<crate::isoformat::Format> = areas.iter().map(|(a, _)| sacd_format(a)).collect();
     crate::isoformat::note(&formats);
+    if crate::isoformat::reading_every() {
+        let picked = crate::isoformat::choose_with(&crate::isoformat::prefs(), &formats);
+        let version = |(i, (area, base)): (usize, &(&sacd::Area, u32))| crate::isoformat::Version {
+            first: base + 1,
+            count: area.tracks.len() as u32,
+            seconds: area.tracks.iter().map(|t| t.frames as f64 / sacd::FRAMES_PER_SEC as f64).sum(),
+            format: formats[i].clone(),
+            lang: String::new(),
+            programme: 1,
+            picked: picked.contains(&i),
+        };
+        crate::isoformat::offer(areas.iter().enumerate().map(version).collect());
+    }
     let mut out = Vec::new();
     for i in crate::isoformat::choose(&formats) {
         let (area, base) = areas[i];
@@ -1258,9 +1301,7 @@ fn probe_dvda(path: &str) -> Result<Vec<Track>> {
     // across titles.
     let formats: Vec<crate::isoformat::Format> = titles.iter().map(|t| t.format()).collect();
     crate::isoformat::note(&formats);
-    let chosen: Vec<&dvda::Title> = if crate::isoformat::listing_every() {
-        titles.iter().collect()
-    } else {
+    let picked: Vec<usize> = {
         let pick = |multi: bool| -> Vec<usize> {
             let longest = titles.iter().zip(&formats).filter(|(_, f)| f.multichannel() == multi).map(|(t, _)| t.duration()).fold(0.0, f64::max);
             let main: Vec<usize> = (0..titles.len()).filter(|&i| formats[i].multichannel() == multi && titles[i].duration() >= longest * 0.5).collect();
@@ -1286,8 +1327,21 @@ fn probe_dvda(path: &str) -> Result<Vec<Track>> {
         let stereo = if crate::isoformat::wants_stereo(!multi.is_empty()) { pick(false) } else { Vec::new() };
         let mut keep: Vec<usize> = multi.into_iter().chain(stereo).collect();
         keep.sort();
-        keep.into_iter().map(|i| &titles[i]).collect()
+        keep
     };
+    if crate::isoformat::reading_every() {
+        let version = |(i, t): (usize, &dvda::Title)| crate::isoformat::Version {
+            first: t.titleset * 10000 + t.title * 100 + 1,
+            count: t.tracks.len() as u32,
+            seconds: t.duration(),
+            format: formats[i].clone(),
+            lang: String::new(),
+            programme: i + 1,
+            picked: picked.contains(&i),
+        };
+        crate::isoformat::offer(titles.iter().enumerate().map(version).collect());
+    }
+    let chosen: Vec<&dvda::Title> = if crate::isoformat::listing_every() { titles.iter().collect() } else { picked.iter().map(|&i| &titles[i]).collect() };
     let album = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let many = chosen.len() > 1;
     let mut out = Vec::new();

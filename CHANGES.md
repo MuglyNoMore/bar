@@ -16,6 +16,14 @@ and between the original Windows package and the current `barfoo-setup.exe`.
     MusicBrainz ids. The front cover is saved from Discogs when the folder has no picture.
   - `src/ui.rs`, `src/main.rs`: the menu entry is "Look up tags (MusicBrainz or Discogs)..." and the new
     module is registered.
+- **Asks which versions of a disc to add.** A disc with its music in several formats or channel layouts
+  (2.0, 5.1, 7.1...) shows them when it is added, to tick. What ISO Track Loading would pick is ticked to
+  begin with. The choice can be repeated for the other discs of the same add. A new "Ask which versions to
+  add" box in Settings > ISO Track Loading (`iso.ask`, on by default) turns it off; "Load all tracks" also does.
+  - `src/ui/versions.rs` is the window. `scan::spawn` takes a channel to ask on and waits for the answer
+    there, so the playlist keeps the order of the files. Adds from the phone app never ask.
+  - A Blu-ray's lossy copies (AC-3, DTS beside a lossless stream) are offered too. They used to be left out
+    everywhere, and still are when barfoo picks. They share tags with the other versions of the same songs.
 - **Fix: writing tags to a Blu-ray disc ended the program on Windows.** `Handle::read_file` (`src/bluray.rs`)
   released memory from libbluray's DLL with barfoo's own C library, which differs in the MinGW build. The
   file is now read through `bd_open_file_dec` into barfoo's own memory. The XML written is unchanged.

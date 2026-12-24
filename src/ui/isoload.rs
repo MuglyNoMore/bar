@@ -169,6 +169,7 @@ impl Ranking {
 /// The tab, and the choices in it.
 pub struct Tab {
     pub root: gtk::Box,
+    ask: gtk::CheckButton,
     all: gtk::CheckButton,
     both: gtk::CheckButton,
     multi: Rc<Ranking>,
@@ -192,6 +193,13 @@ impl Tab {
         about.set_xalign(0.0);
         about.set_max_width_chars(110);
         root.append(&about);
+        let ask = gtk::CheckButton::with_label("Ask which versions to add");
+        ask.set_active(isoformat::ask());
+        ask.set_tooltip_text(Some(
+            "Ticked: a disc with more than one version (stereo, 5.1, 7.1...) shows them all when it is added, to choose from. \
+             The choices below are ticked to begin with. Unticked: they are added without asking.",
+        ));
+        root.append(&ask);
         let all = gtk::CheckButton::with_label("Load all tracks");
         all.set_active(p.all);
         all.set_tooltip_text(Some("Ticked: a disc added to a playlist lists every version on it (every SACD area, DVD-Audio title and Blu-ray audio stream), and the lists below are not used."));
@@ -217,19 +225,21 @@ impl Tab {
         }
         // With every version loaded the choices below don't apply: shown greyed out.
         let follow = {
-            let (both, lists) = (both.clone(), lists.clone());
+            let (ask, both, lists) = (ask.clone(), both.clone(), lists.clone());
             move |on: bool| {
+                ask.set_sensitive(!on);
                 both.set_sensitive(!on);
                 lists.set_sensitive(!on);
             }
         };
         follow(p.all);
         all.connect_toggled(move |a| follow(a.is_active()));
-        Tab { root, all, both, multi, stereo }
+        Tab { root, ask, all, both, multi, stereo }
     }
 
     /// Keep the choices, for discs added from now on.
     pub fn save(&self, _ui: &Ui) {
+        isoformat::save_ask(self.ask.is_active());
         isoformat::save(Prefs {
             all: self.all.is_active(),
             both: self.both.is_active(),
