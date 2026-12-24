@@ -44,6 +44,9 @@ MLP and PCM. **Settings > ISO Track Loading** lets you rank formats (for example
 `DSD / 5.1` above `MLP / 24bit / 96kHz / 5.1`). barfoo then adds the best multichannel version
 of each disc, and the best stereo version too if you want it.
 
+When you add a disc with more than one version, barfoo asks which to add, with those already ticked.
+**Ask which versions to add** in the same tab turns the question off.
+
 Tags and ReplayGain for disc images are kept in an XML file next to the ISO, so the image itself
 is never modified.
 

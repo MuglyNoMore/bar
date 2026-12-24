@@ -584,7 +584,7 @@ impl Headless {
                 }
             }
             Call::Add(id, paths) => {
-                crate::scan::spawn(paths, id, self.scan_tx.clone());
+                crate::scan::spawn(paths, id, self.scan_tx.clone(), None);
                 return ok;
             }
             Call::Remove(id, ids) => {
