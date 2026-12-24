@@ -13,6 +13,7 @@ mod dvda;
 mod engine;
 mod errlog;
 mod isoformat;
+mod m3u;
 mod metabase;
 mod mp3fix;
 #[cfg(target_os = "android")]
