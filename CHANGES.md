@@ -16,6 +16,9 @@ and between the original Windows package and the current `barfoo-setup.exe`.
     MusicBrainz ids. The front cover is saved from Discogs when the folder has no picture.
   - `src/ui.rs`, `src/main.rs`: the menu entry is "Look up tags (MusicBrainz or Discogs)..." and the new
     module is registered.
+- **Fix: writing tags to a Blu-ray disc ended the program on Windows.** `Handle::read_file` (`src/bluray.rs`)
+  released memory from libbluray's DLL with barfoo's own C library, which differs in the MinGW build. The
+  file is now read through `bd_open_file_dec` into barfoo's own memory. The XML written is unchanged.
 - **Opens .m3u and .m3u8 playlist files.** New `src/m3u.rs` reads them; `scan::expand` puts the files they
   name in their place, so Add file(s), drag and drop, the command line and the new menu entry "Open playlist
   file (.m3u)..." all take them. Files that aren't there and internet streams are left out and reported in the
