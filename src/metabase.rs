@@ -152,25 +152,34 @@ fn escape(v: &str) -> String {
     out
 }
 
+/// What a disc or file is, the id its XML carries, an SACD's track counts and a Blu-ray's linked
+/// track ids (see `Metabase`).
+type Identity = (Kind, String, (u32, u32), Vec<Vec<u32>>);
+
+fn identify(path: &str) -> Result<Identity> {
+    let mut bd_links = Vec::new();
+    let (kind, store_id, areas) = if !is_iso(path) {
+        (Kind::File, file_name(path), (0, 0))
+    } else if crate::bluray::is_folder_disc(path) || (crate::sacd::Image::open(path).is_err() && crate::bluray::is_bluray(path)) {
+        let (id, links) = bluray_identity(path)?;
+        bd_links = links;
+        (Kind::Bluray, id, (0, 0))
+    } else if let Ok(mut img) = crate::sacd::Image::open(path) {
+        let toc = img.master_toc()?;
+        let disc = img.disc()?;
+        let count = |a: &Option<crate::sacd::Area>| a.as_ref().map(|a| a.tracks.len() as u32).unwrap_or(0);
+        (Kind::Sacd, hex_md5(&toc), (count(&disc.stereo), count(&disc.multi)))
+    } else {
+        (Kind::Dvda, hex_md5(&crate::dvda::audio_ts_ifo(path)?), (0, 0))
+    };
+    Ok((kind, store_id, areas, bd_links))
+}
+
 impl Metabase {
     /// Load (or start) the metabase of an image or file. Fails when an image is neither an
     /// SACD nor a DVD-Audio disc, or when the XML beside it belongs to another disc.
     pub fn open(path: &str) -> Result<Self> {
-        let mut bd_links = Vec::new();
-        let (kind, store_id, areas) = if !is_iso(path) {
-            (Kind::File, file_name(path), (0, 0))
-        } else if crate::bluray::is_folder_disc(path) || (crate::sacd::Image::open(path).is_err() && crate::bluray::is_bluray(path)) {
-            let (id, links) = bluray_identity(path)?;
-            bd_links = links;
-            (Kind::Bluray, id, (0, 0))
-        } else if let Ok(mut img) = crate::sacd::Image::open(path) {
-            let toc = img.master_toc()?;
-            let disc = img.disc()?;
-            let count = |a: &Option<crate::sacd::Area>| a.as_ref().map(|a| a.tracks.len() as u32).unwrap_or(0);
-            (Kind::Sacd, hex_md5(&toc), (count(&disc.stereo), count(&disc.multi)))
-        } else {
-            (Kind::Dvda, hex_md5(&crate::dvda::audio_ts_ifo(path)?), (0, 0))
-        };
+        let (kind, store_id, areas, bd_links) = identify(path)?;
         let xml = xml_path(path);
         let mut mb = Metabase {
             path: xml.clone(),
@@ -556,6 +565,11 @@ pub fn write(t: &Track, changes: &Fields) -> Result<()> {
     all.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
     mb.set(t.subtrack, &all);
     mb.save()
+}
+
+/// The id a disc's XML carries. None when the image can't be read.
+pub fn store_id(path: &str) -> Option<String> {
+    identify(path).ok().map(|(_, id, _, _)| id)
 }
 
 /// The metabase of an image or file, when there is an XML for it.

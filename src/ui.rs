@@ -961,7 +961,7 @@ impl Ui {
         let add = gio::Menu::new();
         add.append(Some("Add file(s)…"), Some("app.add-files"));
         add.append(Some("Add folder(s)…"), Some("app.add-folder"));
-        add.append(Some("Open playlist file (.m3u)…"), Some("app.open-m3u"));
+        add.append(Some("Open playlist file (.m3u, .xml)…"), Some("app.open-m3u"));
         add.append(Some("Clear playlist"), Some("app.clear"));
         menu.append_section(None, &add);
         let settings = gio::Menu::new();
@@ -1265,9 +1265,10 @@ impl Ui {
     /// this one shows only playlist files.
     fn pick_m3u(self: &Rc<Self>) {
         let filter = gtk::FileFilter::new();
-        filter.set_name(Some("Playlist files (.m3u, .m3u8)"));
+        filter.set_name(Some("Playlist files (.m3u, .m3u8, .xml)"));
         filter.add_suffix("m3u");
         filter.add_suffix("m3u8");
+        filter.add_suffix("xml");
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         filters.append(&filter);
         let dialog = gtk::FileDialog::builder().title("Open playlist file").modal(true).filters(&filters).build();

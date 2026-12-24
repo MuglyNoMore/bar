@@ -16,6 +16,9 @@ and between the original Windows package and the current `barfoo-setup.exe`.
     MusicBrainz ids. The front cover is saved from Discogs when the folder has no picture.
   - `src/ui.rs`, `src/main.rs`: the menu entry is "Look up tags (MusicBrainz or Discogs)..." and the new
     module is registered.
+- **Opens a disc's tag XML.** Dropping `Album.xml` in (or adding it, or naming it in an .m3u) adds the ISO
+  beside it with the same name, or the Blu-ray folder it is in; `barfoo.xml` adds the files it has tags
+  for. An XML under another name finds its ISO by the id in it (`src/xmllist.rs`, `metabase::store_id`).
 - **Asks which versions of a disc to add.** A disc with its music in several formats or channel layouts
   (2.0, 5.1, 7.1...) shows them when it is added, to tick. What ISO Track Loading would pick is ticked to
   begin with. The choice can be repeated for the other discs of the same add. A new "Ask which versions to
