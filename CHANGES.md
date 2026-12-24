@@ -27,6 +27,11 @@ and between the original Windows package and the current `barfoo-setup.exe`.
     (`metabase::disc_kind`, `disc_track_id`). If no id matches, the usual match by track number
     applies. Tags are written through the normal path, so for an ISO they land in the XML beside it.
   - `src/ui/lookup.rs`: the XML row (file box and Choose...) replaces the search rows for this source.
+- **Volume for each channel.** A button beside the volume slider opens one slider per channel of the
+  playing track (stereo 2, 5.1 six, and so on; `ui/channels.rs`), -30 to +6 dB, double-click to reset.
+  The engine applies the trims in the ReplayGain stage in one rounding (`engine::scale`), so at 0 dB
+  samples are untouched and playback stays bit-perfect. Settings are kept in `channels.gain`. Not
+  applied to bitstream passthrough, DLNA or phone output (the button is greyed there).
 - **Fix:** `src/main.rs` had `mod musicbrainz;` ungated since the Discogs change, and `mod discogs;`
   gated in its place. Both are behind the `gui` feature again, as `musicbrainz` was originally.
 - **`windows/barfoo.nsi`**: the NSIS script for the Windows 11 installer (see below).

@@ -28,6 +28,11 @@ pub enum Cmd {
     Shuffle(bool),
     /// ReplayGain on playback (System output only). Takes effect at once.
     ReplayGain(Gain),
+    /// Volume trims per channel on playback, in dB (channel id, dB), one or several at once. Local
+    /// PCM output only: a bitstream can't be changed. 0 dB everywhere leaves the samples
+    /// untouched (bit-perfect). Takes effect at once.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    ChannelGain(Vec<(i32, f64)>),
     /// Stop now, dropping buffered audio (and stopping the renderer), then answer.
     Quit(Sender<()>),
     /// The amp's own volume (0-100) and mute, over the network (DLNA output only).
@@ -174,10 +179,27 @@ pub enum Event {
     Error(String),
     /// Name of the output now in use.
     Output(String),
+    /// The channels of the track now playing, in stream order, with their trims in dB (empty:
+    /// a bitstream, or an output that plays the file itself, where nothing can be trimmed).
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    Channels(Vec<(i32, f64)>),
     /// The amp's volume (0-100) and whether it is muted, as it reports them.
     Volume(u32, bool),
     /// What the phone output's app should play now (None: nothing).
     Phone(Option<PhoneStream>),
+}
+
+/// Scale interleaved samples (left-justified in i32) by `gain` and by each channel's own factor
+/// (`factors`, in stream order; empty: none). One rounding, saturating at full scale. A sample
+/// whose factor is exactly 1 is left alone, so unity stays bit-perfect.
+fn scale(data: &mut [i32], gain: f64, factors: &[f64]) {
+    let n = factors.len().max(1);
+    for (i, v) in data.iter_mut().enumerate() {
+        let f = gain * factors.get(i % n).copied().unwrap_or(1.0);
+        if f != 1.0 {
+            *v = (*v as f64 * f).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        }
+    }
 }
 
 pub struct Player {
@@ -200,6 +222,7 @@ impl Player {
                     rx, etx, queue: q, hdmi: (device.clone(), sink.clone()), device, buffer_ms, cur: None, sink, out: None,
                     paused: false, dlna: false, link: None, renderer: None, server: None, remote: None, shuffle: false, order: Vec::new(),
                     pipewire: false, gain_mode: Gain::Off, gain: 1.0, gain_info: String::new(),
+                    chan_db: Default::default(), chan_factor: Vec::new(),
                     volume: None, volume_check: Instant::now(),
                     phone: false, phone_client: String::new(), phone_quality: Quality::High, phone_server: None, phone_now: None,
                     phone_gen: 0, last_pos: std::cell::Cell::new(0.0),
@@ -209,6 +232,12 @@ impl Player {
             })
             .expect("spawn playback thread");
         Player { tx, events, queue }
+    }
+
+    /// A second handle for sending commands (to the window's controls).
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn sender(&self) -> Sender<Cmd> {
+        self.tx.clone()
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -254,6 +283,10 @@ struct Engine {
     /// Linear factor for the current track (1.0: untouched), and how it was chosen.
     gain: f64,
     gain_info: String,
+    /// Volume trim in dB per channel id, and the linear factors for the open output's channels
+    /// in stream order (empty while every one is 0 dB, or for a bitstream).
+    chan_db: std::collections::HashMap<i32, f64>,
+    chan_factor: Vec<f64>,
     /// The amp's volume and mute as last read, and when to read them again.
     volume: Option<(u32, bool)>,
     volume_check: Instant,
@@ -605,7 +638,7 @@ impl Engine {
                     }
                 }
             }
-            Cmd::Output(_) | Cmd::Renderer(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_)
+            Cmd::Output(_) | Cmd::Renderer(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::ChannelGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_)
             | Cmd::PhoneTarget { .. } | Cmd::PhoneReport { .. } => {}
         }
     }
@@ -797,6 +830,27 @@ impl Engine {
         crate::rg::factor(&tags, album, true).unwrap_or_else(|| (1.0, "no ReplayGain info".into()))
     }
 
+    /// Work out the per-channel factors for the open output.
+    fn refresh_channel_gain(&mut self) {
+        self.chan_factor.clear();
+        let Some(out) = self.out.as_ref() else { return };
+        if out.fmt.spdif.is_some() {
+            return;
+        }
+        let f: Vec<f64> = out.fmt.channel_ids().iter().map(|id| 10f64.powf(self.chan_db.get(id).copied().unwrap_or(0.0) / 20.0)).collect();
+        if f.iter().any(|g| *g != 1.0) {
+            self.chan_factor = f;
+        }
+    }
+
+    /// The open output's channels with their trims, for the window.
+    fn channel_report(&self) -> Vec<(i32, f64)> {
+        match self.out.as_ref() {
+            Some(o) if o.fmt.spdif.is_none() => o.fmt.channel_ids().into_iter().map(|id| (id, self.chan_db.get(&id).copied().unwrap_or(0.0))).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn emit(&self, e: Event) {
         match e {
             Event::Position(p) => self.last_pos.set(p),
@@ -870,6 +924,8 @@ impl Engine {
                 )
             };
             (self.gain, self.gain_info) = self.replaygain(&track);
+            self.refresh_channel_gain();
+            self.emit(Event::Channels(self.channel_report()));
             let info = if self.gain_info.is_empty() { info } else { format!("{info} | ReplayGain: {}", self.gain_info) };
             self.cur = Some((idx, dec));
             self.paused = false;
@@ -986,6 +1042,14 @@ impl Engine {
             }
             return;
         }
+        if let Cmd::ChannelGain(list) = cmd {
+            for (id, db) in list {
+                // 0 dB is no entry: it must not leave a trace that stops the fast path.
+                if db == 0.0 { self.chan_db.remove(&id) } else { self.chan_db.insert(id, db.clamp(-60.0, 12.0)) };
+            }
+            self.refresh_channel_gain();
+            return;
+        }
         if let Cmd::Shuffle(on) = cmd {
             self.shuffle = on;
             self.order.clear();
@@ -1002,7 +1066,7 @@ impl Engine {
             return self.phone_handle(cmd);
         }
         match cmd {
-            Cmd::Output(_) | Cmd::Renderer(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_)
+            Cmd::Output(_) | Cmd::Renderer(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::ChannelGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_)
             | Cmd::PhoneTarget { .. } | Cmd::PhoneReport { .. } => {}
             Cmd::Play(i) => {
                 self.order.clear();
@@ -1093,11 +1157,8 @@ impl Engine {
             let idx = *idx;
             match dec.next() {
                 Ok(Some(mut chunk)) => {
-                    if self.gain != 1.0 {
-                        let g = self.gain;
-                        for v in chunk.data.iter_mut() {
-                            *v = (*v as f64 * g).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
-                        }
+                    if self.gain != 1.0 || !self.chan_factor.is_empty() {
+                        scale(&mut chunk.data, self.gain, &self.chan_factor);
                     }
                     let out = self.out.as_mut().unwrap();
                     let frames = chunk.data.len() / out.fmt.channels as usize;
@@ -1121,5 +1182,41 @@ impl Engine {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod channel_gain_tests {
+    use super::scale;
+
+    #[test]
+    fn unity_is_untouched() {
+        let mut d = vec![i32::MIN, -1, 0, 1, 12345, i32::MAX];
+        let before = d.clone();
+        scale(&mut d, 1.0, &[1.0, 1.0]);
+        assert_eq!(d, before);
+    }
+
+    #[test]
+    fn one_channel_only() {
+        // Stereo, right channel halved (-6.02 dB).
+        let half = 10f64.powf(-6.0206 / 20.0);
+        let mut d = vec![1000, 1000, -2000, -2000, 0, 0];
+        scale(&mut d, 1.0, &[1.0, half]);
+        assert_eq!(d, vec![1000, 500, -2000, -1000, 0, 0]);
+    }
+
+    #[test]
+    fn replaygain_and_trim_together_and_clipping() {
+        let mut d = vec![1 << 20, 1 << 20, i32::MAX, i32::MIN];
+        scale(&mut d, 0.5, &[1.0, 2.0]);
+        assert_eq!(d, vec![1 << 19, 1 << 20, i32::MAX / 2 + 1, i32::MIN]);
+        let mut e = vec![i32::MAX, i32::MIN];
+        scale(&mut e, 1.0, &[2.0, 2.0]);
+        assert_eq!(e, vec![i32::MAX, i32::MIN]);
+        // No factors: the plain ReplayGain gain.
+        let mut f = vec![100, -100];
+        scale(&mut f, 0.5, &[]);
+        assert_eq!(f, vec![50, -50]);
     }
 }

@@ -19,6 +19,7 @@ use std::time::Duration;
 mod actions;
 mod artview;
 mod changes;
+mod channels;
 mod search;
 mod dialogs;
 mod isoload;
@@ -89,6 +90,8 @@ struct Ui {
     /// Set while `output` is refilled, when its selection changes by itself.
     refilling: Cell<bool>,
     gain: gtk::DropDown,
+    /// Volume per channel of the track playing (local PCM output only).
+    channels: Rc<channels::Channels>,
     /// The amp's volume and mute (DLNA output only).
     volume: gtk::Scale,
     mute: gtk::ToggleButton,
@@ -259,6 +262,7 @@ impl Ui {
         self.gain.set_sensitive(c.out == Out::PipeWire);
         self.volume.set_sensitive(c.out == Out::Dlna);
         self.mute.set_sensitive(c.out == Out::Dlna);
+        self.channels.set_available(matches!(c.out, Out::Hdmi | Out::PipeWire));
         if let Some(d) = &c.device {
             self.player.send(Cmd::Renderer(d.clone()));
             self.db.borrow().set_setting("ui.output.device", &d.id);
@@ -1594,6 +1598,7 @@ impl Ui {
                     last_pos = None;
                 }
                 Event::Output(name) => self.status.set_text(&format!("Stopped | output: {name}")),
+                Event::Channels(list) => self.channels.show(list),
                 Event::Phone(p) => *self.phone.borrow_mut() = p,
                 Event::Volume(v, m) => {
                     self.amp_volume.set(Some((v, m)));
@@ -1820,6 +1825,10 @@ fn build(app: &gtk::Application) {
     volume.set_valign(gtk::Align::Center);
     volume.set_margin_end(6);
     toolbar.append(&volume);
+    // One volume per channel of the track playing, for the local outputs.
+    let player = Player::new(crate::config::device(), crate::config::BUFFER_MS);
+    let channels = channels::Channels::new(player.sender(), &db.setting(channels::SETTING).unwrap_or_default());
+    toolbar.append(&channels.button);
     for (icon, action) in [
         ("media-playback-stop-symbolic", "app.stop"),
         ("media-playback-start-symbolic", "app.play"),
@@ -1941,7 +1950,7 @@ fn build(app: &gtk::Application) {
         seek: seek.clone(),
         tabs: RefCell::new(Vec::new()),
         db: RefCell::new(db),
-        player: Player::new(crate::config::device(), crate::config::BUFFER_MS),
+        player,
         scan_tx,
         scan_rx,
         playing: Cell::new(None),
@@ -1953,6 +1962,7 @@ fn build(app: &gtk::Application) {
         outputs: RefCell::new(outputs),
         refilling: Cell::new(false),
         gain: gain.clone(),
+        channels: channels.clone(),
         volume: volume.clone(),
         mute: mute.clone(),
         volume_sync: Cell::new(false),
@@ -2145,10 +2155,19 @@ fn build(app: &gtk::Application) {
         let g = saved("ui.replaygain").and_then(|v| Gain::from_key(&v)).unwrap_or(Gain::Off);
         gain.set_selected(Gain::ALL.iter().position(|x| *x == g).unwrap_or(0) as u32);
         ui.player.send(Cmd::ReplayGain(g));
+        ui.player.send(Cmd::ChannelGain(ui.channels.initial()));
+        {
+            // Kept for next time once the panel is closed.
+            let u = ui.clone();
+            if let Some(p) = ui.channels.button.popover() {
+                p.connect_closed(move |_| u.db.borrow().set_setting(channels::SETTING, &u.channels.saved()));
+            }
+        }
         gain.set_sensitive(ui.choice().out == Out::PipeWire);
         let dlna = ui.choice().out == Out::Dlna;
         ui.volume.set_sensitive(dlna);
         ui.mute.set_sensitive(dlna);
+        ui.channels.set_available(matches!(ui.choice().out, Out::Hdmi | Out::PipeWire));
         // Slider moves are gathered for 150 ms, so a drag sends a few changes, not dozens.
         let pending: Rc<Cell<Option<u32>>> = Rc::default();
         let u = ui.clone();
