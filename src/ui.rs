@@ -27,6 +27,7 @@ mod settings;
 mod lookup;
 mod profiler;
 mod problems;
+mod versions;
 
 /// Called on a right-click in a playlist row: row, widget clicked, position within it.
 type MenuFn = Rc<dyn Fn(u32, &gtk::Widget, f64, f64)>;
@@ -78,6 +79,9 @@ struct Ui {
     player: Player,
     scan_tx: Sender<(i64, Vec<Track>)>,
     scan_rx: Receiver<(i64, Vec<Track>)>,
+    /// Discs being added that have several versions, for asking which to add.
+    offer_tx: Sender<crate::scan::Offer>,
+    offer_rx: Receiver<crate::scan::Offer>,
     /// Playlist id and row of the track being played.
     playing: Cell<Option<(i64, u32)>>,
     playing_track: Rc<Cell<i64>>,
@@ -465,7 +469,7 @@ impl Ui {
             if paths.is_empty() {
                 return false;
             }
-            ui.scans.borrow_mut().push(crate::scan::spawn(paths, id, ui.scan_tx.clone()));
+            ui.scans.borrow_mut().push(crate::scan::spawn(paths, id, ui.scan_tx.clone(), Some(ui.offer_tx.clone())));
             true
         });
         scroll.add_controller(drop);
@@ -1237,7 +1241,7 @@ impl Ui {
     fn add_paths(&self, paths: Vec<PathBuf>) {
         let Some(i) = self.current_tab() else { return };
         let id = self.tabs.borrow()[i].id;
-        self.scans.borrow_mut().push(crate::scan::spawn(paths, id, self.scan_tx.clone()));
+        self.scans.borrow_mut().push(crate::scan::spawn(paths, id, self.scan_tx.clone(), Some(self.offer_tx.clone())));
     }
 
     fn pick(self: &Rc<Self>, folders: bool) {
@@ -1440,7 +1444,7 @@ impl Ui {
             }
             Call::Add(id, paths) => {
                 self.tab_index(id)?;
-                self.scans.borrow_mut().push(crate::scan::spawn(paths, id, self.scan_tx.clone()));
+                self.scans.borrow_mut().push(crate::scan::spawn(paths, id, self.scan_tx.clone(), None));
                 ok
             }
             Call::Remove(id, ids) => {
@@ -1582,6 +1586,9 @@ impl Ui {
             }
             let items: Vec<glib::BoxedAnyObject> = arcs.into_iter().map(glib::BoxedAnyObject::new).collect();
             tab.store.extend_from_slice(&items);
+        }
+        while let Ok(offer) = self.offer_rx.try_recv() {
+            versions::ask(self, offer);
         }
         let mut last_pos = None;
         while let Ok(ev) = self.player.events.try_recv() {
@@ -1953,6 +1960,7 @@ fn build(app: &gtk::Application) {
     win.set_child(Some(&root));
 
     let (scan_tx, scan_rx) = channel();
+    let (offer_tx, offer_rx) = channel();
     // Columns chosen last time (ids that still exist), or the default set.
     let db_columns: Option<Vec<String>> = db
         .setting("ui.columns")
@@ -1972,6 +1980,8 @@ fn build(app: &gtk::Application) {
         player,
         scan_tx,
         scan_rx,
+        offer_tx,
+        offer_rx,
         playing: Cell::new(None),
         playing_track: Rc::new(Cell::new(0)),
         info: RefCell::new(String::new()),
@@ -2036,7 +2046,7 @@ fn build(app: &gtk::Application) {
         if !lists.is_empty() {
             let _ = ui.db.borrow_mut().remove_tracks(&lists.iter().map(|t| t.id).collect::<Vec<_>>());
             let paths = lists.into_iter().map(|t| PathBuf::from(t.path)).collect();
-            ui.scans.borrow_mut().push(crate::scan::spawn(paths, id, ui.scan_tx.clone()));
+            ui.scans.borrow_mut().push(crate::scan::spawn(paths, id, ui.scan_tx.clone(), Some(ui.offer_tx.clone())));
         }
     }
 

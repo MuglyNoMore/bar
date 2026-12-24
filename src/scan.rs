@@ -1,5 +1,6 @@
 //! Expand files and folders into probed tracks on background threads.
 
+use crate::isoformat::Version;
 use crate::track::Track;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -106,8 +107,44 @@ pub struct Progress {
 /// makes it faster, fewer once it stops helping (a network share and a local disk differ).
 const MAX_READERS: usize = 24;
 
+/// A disc with more than one version of its music, waiting to hear which to add.
+pub struct Offer {
+    pub path: String,
+    pub versions: Vec<Version>,
+    /// More files of the same add come after it.
+    pub more: bool,
+    pub reply: Sender<Answer>,
+}
+
+/// The versions to add (none: leave the disc out), by index.
+pub struct Answer {
+    pub chosen: Vec<usize>,
+    /// Do likewise for the discs still to come in this add.
+    pub same: bool,
+}
+
+/// The tracks of the chosen versions.
+fn keep(mut tracks: Vec<Track>, versions: &[Version], chosen: &[usize]) -> Vec<Track> {
+    tracks.retain(|t| chosen.iter().any(|&i| versions[i].has(t.subtrack)));
+    // DVD-Audio songs are numbered through all the titles listed, and named after theirs when
+    // there are several: count again over what is left.
+    let stand_in = |t: &Track| t.title.starts_with("Title ") && t.title.contains(" Track ");
+    if tracks.iter().all(stand_in) {
+        for (i, t) in tracks.iter_mut().enumerate() {
+            t.track_no = (i + 1).to_string();
+            if chosen.len() == 1 {
+                t.title = format!("Track {}", i + 1);
+            }
+        }
+    }
+    tracks
+}
+
 /// Probe in parallel but deliver tracks in file order. `tag` is passed back with every batch.
-pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(T, Vec<Track>)>) -> Arc<Progress> {
+/// With `ask`, a disc with several versions is offered there, and those after it wait for the
+/// answer (they are read meanwhile); otherwise ISO Track Loading picks.
+pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(T, Vec<Track>)>, ask: Option<Sender<Offer>>) -> Arc<Progress> {
+    let ask = ask.filter(|_| crate::isoformat::asking());
     let progress = Arc::new(Progress::default());
     let p = progress.clone();
     std::thread::spawn(move || {
@@ -125,11 +162,11 @@ pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(
         p.active.store(2, Ordering::Relaxed);
         p.listed.store(true, Ordering::Relaxed);
         let next = AtomicUsize::new(0);
-        let results: Mutex<std::collections::BTreeMap<usize, Vec<Track>>> = Mutex::default();
+        let results: Mutex<std::collections::BTreeMap<usize, (Vec<Track>, Vec<Version>)>> = Mutex::default();
         let stop = AtomicBool::new(false);
         std::thread::scope(|s| {
             for w in 0..MAX_READERS {
-                let (p, files, next, results, stop) = (&p, &files, &next, &results, &stop);
+                let (p, files, next, results, stop, asking) = (&p, &files, &next, &results, &stop, ask.is_some());
                 s.spawn(move || loop {
                     if stop.load(Ordering::Relaxed) {
                         return;
@@ -146,16 +183,18 @@ pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(
                     if i >= n {
                         return;
                     }
-                    let tracks = match crate::decode::probe(&files[i]) {
+                    let disc = files[i].to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(&files[i]);
+                    let read = if asking && disc { crate::decode::probe_versions(&files[i]) } else { crate::decode::probe(&files[i]).map(|t| (t, Vec::new())) };
+                    let tracks = match read {
                         Ok(t) => t,
                         Err(e) => {
                             // A disc image that can't be read (copy protection, damage) is
                             // reported rather than left out without a word.
                             let f = &files[i];
-                            if f.to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(f) {
+                            if disc {
                                 crate::errlog::report(f, &format!("not added: {e:#}"));
                             }
-                            Vec::new()
+                            Default::default()
                         }
                     };
                     results.lock().unwrap().insert(i, tracks);
@@ -166,16 +205,36 @@ pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(
             // second over each 4-second window, compared with the one before.
             let (mut delivered, mut last_send) = (0usize, std::time::Instant::now());
             let mut pending: Vec<Track> = Vec::new();
+            // The choice to repeat for the discs still to come.
+            let mut same: Option<Vec<Version>> = None;
             let (mut window, mut last_rate, mut step) = ((std::time::Instant::now(), 0usize), 0.0f64, 1i32);
             while delivered < n {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                {
-                    let mut ready = results.lock().unwrap();
-                    while let Some(t) = ready.remove(&delivered) {
-                        pending.extend(t);
-                        delivered += 1;
-                        window.1 += 1;
-                    }
+                loop {
+                    let Some((tracks, versions)) = results.lock().unwrap().remove(&delivered) else { break };
+                    let tracks = match (&ask, &same) {
+                        _ if versions.is_empty() => tracks,
+                        (Some(_), Some(like)) => keep(tracks, &versions, &crate::isoformat::like(like, &versions)),
+                        (Some(ask), None) if versions.len() > 1 => {
+                            // What comes before the disc shows while the question is open.
+                            if !pending.is_empty() && tx.send((tag, std::mem::take(&mut pending))).is_err() {
+                                stop.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            let (reply, answer) = std::sync::mpsc::channel();
+                            let offer = Offer { path: files[delivered].clone(), versions: versions.clone(), more: delivered + 1 < n, reply };
+                            let answer = ask.send(offer).ok().and_then(|_| answer.recv().ok());
+                            let chosen = answer.as_ref().map(|a| a.chosen.clone()).unwrap_or_default();
+                            if answer.is_some_and(|a| a.same) && !chosen.is_empty() {
+                                same = Some(chosen.iter().map(|&i| versions[i].clone()).collect());
+                            }
+                            keep(tracks, &versions, &chosen)
+                        }
+                        _ => tracks,
+                    };
+                    pending.extend(tracks);
+                    delivered += 1;
+                    window.1 += 1;
                 }
                 if !pending.is_empty() && (pending.len() >= 256 || last_send.elapsed().as_millis() >= 500 || delivered == n) {
                     if tx.send((tag, std::mem::take(&mut pending))).is_err() {

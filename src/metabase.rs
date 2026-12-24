@@ -442,12 +442,11 @@ fn bluray_identity(path: &str) -> Result<(String, Vec<Vec<u32>>)> {
     let id = hex_md5(&data.concat());
     let mut groups: Vec<(usize, f64, Vec<u32>)> = Vec::new();
     for t in &disc.titles {
-        let lossless = t.audio.iter().any(|a| a.lossless());
         let bases = t
             .audio
             .iter()
             .enumerate()
-            .filter(|(si, a)| *si <= 39 && (!lossless || a.lossless()))
+            .filter(|(si, _)| *si <= 39)
             .map(|(si, _)| crate::bluray::subtrack(t.playlist, si, 0));
         let (songs, len) = (t.songs().len(), t.duration);
         match groups.iter_mut().find(|g| g.0 == songs && (g.1 - len).abs() <= g.1 * 0.02) {
