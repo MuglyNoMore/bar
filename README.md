@@ -104,6 +104,7 @@ barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
 ## Library and tagging
 
 - Opens `.m3u` and `.m3u8` playlist files: the files they name are added in their order.
+- Opens the tag `.xml` beside a disc image too: drop it in, and the disc is added with its tags.
 - Playlists stored in SQLite, with fast background refresh of changed files.
 - foobar2000-style columns: choose them, move them, and sort by clicking a header. An album art
   column and title-formatting strings are included.
