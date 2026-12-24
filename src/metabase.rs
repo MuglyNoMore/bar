@@ -407,6 +407,29 @@ impl Metabase {
     }
 }
 
+/// What kind of disc an image (or Blu-ray folder) is - "SACD", "DVDA" or "BD" - and, for an SACD,
+/// how many tracks its stereo area has. None for anything else. Reads no XML.
+#[cfg(feature = "gui")]
+pub fn disc_kind(path: &str) -> Option<(&'static str, u32)> {
+    if !is_iso(path) {
+        return None;
+    }
+    if crate::bluray::is_folder_disc(path) || (crate::sacd::Image::open(path).is_err() && crate::bluray::is_bluray(path)) {
+        return Some(("BD", 0));
+    }
+    if let Ok(mut img) = crate::sacd::Image::open(path) {
+        let disc = img.disc().ok()?;
+        return Some(("SACD", disc.stereo.as_ref().map(|a| a.tracks.len() as u32).unwrap_or(0)));
+    }
+    Some(("DVDA", 0))
+}
+
+/// The number a metabase XML uses for a disc track (as `Metabase::track_id` does).
+#[cfg(feature = "gui")]
+pub fn disc_track_id(kind: (&str, u32), subtrack: u32) -> u32 {
+    if kind.0 == "SACD" && subtrack > 1000 { (subtrack - 1000) + kind.1 } else { subtrack }
+}
+
 /// A Blu-ray disc's store id (MD5 of its listed playlists' .mpls files, in order) and its
 /// linked track-id bases: per group of playlists holding the same songs (as many, as long
 /// within 2%), every listed stream of each.
@@ -436,7 +459,7 @@ fn bluray_identity(path: &str) -> Result<(String, Vec<Vec<u32>>)> {
 }
 
 /// foobar2000 field name of a metabase tag name.
-fn field_name(name: &str) -> String {
+pub fn field_name(name: &str) -> String {
     let n = name.to_lowercase();
     match n.as_str() {
         "albumartist" | "album_artist" => "album artist".into(),

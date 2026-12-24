@@ -16,6 +16,19 @@ and between the original Windows package and the current `barfoo-setup.exe`.
     MusicBrainz ids. The front cover is saved from Discogs when the folder has no picture.
   - `src/ui.rs`, `src/main.rs`: the menu entry is "Look up tags (MusicBrainz or Discogs)..." and the new
     module is registered.
+- **XML file as a tagging source.** Look up tags has a third Source, "XML file": choose any
+  metabase XML (such as a DVD-Audio `Album.xml` from foobar2000's SACD plugin), wherever it is and
+  whatever it is called.
+  - New `src/xmltags.rs` reads the file's tags and ReplayGain per track. The disc structure
+    entries (`dvda_*`) are not tags.
+  - Tracks are matched to the selected disc tracks by id, not by title or length: DVD-Audio
+    `titleset.title.track` (for example `1.3.2`) becomes barfoo's `titleset*10000 + title*100 +
+    track`; SACD and Blu-ray ids are turned into barfoo's the way the sidecar XML does
+    (`metabase::disc_kind`, `disc_track_id`). If no id matches, the usual match by track number
+    applies. Tags are written through the normal path, so for an ISO they land in the XML beside it.
+  - `src/ui/lookup.rs`: the XML row (file box and Choose...) replaces the search rows for this source.
+- **Fix:** `src/main.rs` had `mod musicbrainz;` ungated since the Discogs change, and `mod discogs;`
+  gated in its place. Both are behind the `gui` feature again, as `musicbrainz` was originally.
 - **`windows/barfoo.nsi`**: the NSIS script for the Windows 11 installer (see below).
 - Tested: Discogs parsing unit tests and the existing test suite pass on a Linux build; confirmed
   working with a real Discogs token and the installer on Windows 11.
@@ -34,7 +47,7 @@ These were part of earlier work on the Windows package. The original source does
   **`barfoo-cli.exe`** is the console build, for commands such as `isoformats`.
 - The installer registers barfoo under "Open with" for .flac .wav .mp3 .m4a .aac .ogg .opus .wv .ape .aif
   .aiff .dsf .dff .iso .mka .wma, adds Start menu and optional desktop shortcuts, and an uninstaller.
-- The installer's README has a Discogs section.
+- The installer's README has Discogs and XML file sections.
 
 ## How the current Windows build was made
 
