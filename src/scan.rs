@@ -61,12 +61,21 @@ fn expand_counted(paths: &[PathBuf], found: &AtomicUsize) -> Vec<String> {
     files
 }
 
-/// `paths` with the files that playlist files (.m3u) name in their place. Only for a playlist
+/// `paths` with the files that playlist files (.m3u) name in their place, and the disc a tag
+/// XML belongs to in its. Only for a playlist
 /// file added itself: those in an added folder are passed over, as they mostly name the music
 /// beside them, which would then be added twice.
 fn open_playlists(paths: &[PathBuf], depth: usize, out: &mut Vec<PathBuf>) {
     for p in paths {
         let s = p.to_string_lossy();
+        if crate::xmllist::is_xml(&s) && !crate::vfs::is_dir(&s) {
+            match crate::xmllist::music(&s) {
+                // Dropped together with its disc, that is one disc.
+                Ok(found) => out.extend(found.into_iter().filter(|f| !paths.contains(f))),
+                Err(e) => crate::errlog::report(&s, &format!("not added: {e:#}")),
+            }
+            continue;
+        }
         if !crate::m3u::is_m3u(&s) || crate::vfs::is_dir(&s) {
             out.push(p.clone());
             continue;
