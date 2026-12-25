@@ -62,6 +62,44 @@ fn file_name(t: &Track) -> String {
     Path::new(&t.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Which song each track is, counted from 0 in the order given. A disc's versions of the same song
+/// (its stereo and surround streams, or playlists as long with as many songs) count as one.
+fn songs_of(tracks: &[Track]) -> Vec<usize> {
+    let part = |t: &Track| crate::bluray::locate(t.subtrack);
+    // Per disc and playlist, how many of one version's songs are selected and how long they are.
+    let mut lists: HashMap<(&str, u32), HashMap<usize, f64>> = HashMap::new();
+    for t in tracks.iter().filter(|t| t.subtrack > 0) {
+        let (playlist, _, chapter) = part(t);
+        lists.entry((t.path.as_str(), playlist)).or_default().insert(chapter, t.duration);
+    }
+    let alike = |path: &str, a: u32, b: u32| {
+        let (x, y) = (&lists[&(path, a)], &lists[&(path, b)]);
+        let (p, q) = (x.values().sum::<f64>(), y.values().sum::<f64>());
+        a == b || (x.len() > 1 && x.len() == y.len() && (p - q).abs() <= p * 0.02)
+    };
+    let mut firsts: Vec<&Track> = Vec::new();
+    tracks
+        .iter()
+        .map(|t| {
+            let same = |f: &&Track| {
+                let ((a, sa, ca), (b, sb, cb)) = (part(f), part(t));
+                f.subtrack > 0
+                    && t.subtrack > 0
+                    && f.path == t.path
+                    && !t.track_no.trim().is_empty()
+                    && f.track_no == t.track_no
+                    && ca == cb
+                    && (a, sa) != (b, sb)
+                    && alike(&t.path, a, b)
+            };
+            firsts.iter().position(same).unwrap_or_else(|| {
+                firsts.push(t);
+                firsts.len() - 1
+            })
+        })
+        .collect()
+}
+
 /// Cut or pad to `w` characters.
 fn cell(text: &str, w: usize) -> String {
     let n = text.chars().count();
@@ -72,11 +110,27 @@ fn cell(text: &str, w: usize) -> String {
     }
 }
 
+/// A drop-down for picking one track, wide enough to tell titles apart.
+fn track_list() -> gtk::DropDown {
+    let d = gtk::DropDown::builder().hexpand(true).enable_search(true).build();
+    d.set_expression(Some(gtk::PropertyExpression::new(gtk::StringObject::static_type(), gtk::Expression::NONE, "string")));
+    d.set_search_match_mode(gtk::StringFilterMatchMode::Substring);
+    d
+}
+
+fn names(items: impl Iterator<Item = String>) -> gtk::StringList {
+    let list = gtk::StringList::new(&[]);
+    items.for_each(|t| list.append(&cell(&t, 40).trim_end().to_string()));
+    list
+}
+
 struct Lookup {
     ui: Rc<Ui>,
     win: gtk::Window,
     tracks: Vec<Track>,
     files: Vec<FileInfo>,
+    /// Which song each track is, counted from 0: a disc's stereo and surround versions share one.
+    songs: Vec<usize>,
     candidates: RefCell<Vec<Candidate>>,
     labels: RefCell<Vec<gtk::Label>>,
     releases: RefCell<HashMap<String, (Release, Mapping)>>,
@@ -92,6 +146,14 @@ struct Lookup {
     picked: Cell<bool>,
     /// Selecting a row from code, not a click.
     selecting: Cell<bool>,
+    /// Match by order rather than by title and length, and where that starts: which selected
+    /// track, and which release track it gets.
+    in_order: gtk::CheckButton,
+    first_file: gtk::DropDown,
+    first_track: gtk::DropDown,
+    order_row: gtk::Box,
+    /// The matching controls are being set from code for a release, not by the user.
+    arranging: Cell<bool>,
     list: gtk::ListBox,
     status: gtk::Label,
     preview: gtk::TextView,
@@ -116,6 +178,7 @@ pub fn open(ui: &Rc<Ui>) {
         tracks.sort_by_key(key);
     }
     let files: Vec<FileInfo> = tracks.iter().map(|t| FileInfo::new(&t.disc, &t.track_no, &t.title, t.duration)).collect();
+    let songs = songs_of(&tracks);
     let artist = most_common(tracks.iter().map(|t| if t.album_artist.is_empty() { t.artist.as_str() } else { t.album_artist.as_str() }));
     let album = most_common(tracks.iter().map(|t| t.album.as_str()));
     let dirs: BTreeSet<String> = tracks.iter().map(|t| crate::art::folder_of(&t.path)).collect();
@@ -233,6 +296,20 @@ pub fn open(ui: &Rc<Ui>) {
     let list_scroll = gtk::ScrolledWindow::builder().child(&list).min_content_height(170).vexpand(true).build();
     list_scroll.add_css_class("frame");
     root.append(&list_scroll);
+    // How the selected tracks line up with the release's.
+    let order_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let in_order = gtk::CheckButton::with_label("Match in order, even if not exact");
+    in_order.set_tooltip_text(Some("Give the selected tracks the release's songs one after another, whatever their titles, lengths and number"));
+    let first_file = track_list();
+    first_file.set_model(Some(&names(tracks.iter().enumerate().map(|(i, t)| format!("{}. {}", i + 1, file_name(t))))));
+    let first_track = track_list();
+    order_row.append(&in_order);
+    order_row.append(&label("starting with"));
+    order_row.append(&first_file);
+    order_row.append(&label("as"));
+    order_row.append(&first_track);
+    order_row.set_sensitive(false);
+    root.append(&order_row);
     let preview = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).wrap_mode(gtk::WrapMode::None).build();
     let prev_scroll = gtk::ScrolledWindow::builder().child(&preview).min_content_height(240).vexpand(true).build();
     prev_scroll.add_css_class("frame");
@@ -263,6 +340,7 @@ pub fn open(ui: &Rc<Ui>) {
         win: win.clone(),
         tracks,
         files,
+        songs,
         candidates: RefCell::default(),
         labels: RefCell::default(),
         releases: RefCell::default(),
@@ -272,6 +350,11 @@ pub fn open(ui: &Rc<Ui>) {
         xml: Cell::new(xml),
         picked: Cell::new(false),
         selecting: Cell::new(false),
+        in_order,
+        first_file,
+        first_track,
+        order_row,
+        arranging: Cell::new(false),
         list,
         status,
         preview,
@@ -357,6 +440,21 @@ pub fn open(ui: &Rc<Ui>) {
                 lk2.picked.set(true);
             }
             lk2.select(row.index() as usize);
+        });
+    }
+    {
+        let lk2 = lk.clone();
+        lk.in_order.connect_toggled(move |_| lk2.rearranged());
+    }
+    for d in [&lk.first_file, &lk.first_track] {
+        let lk2 = lk.clone();
+        // Choosing where to start means wanting them in order.
+        d.connect_selected_notify(move |_| {
+            if !lk2.arranging.replace(true) {
+                lk2.in_order.set_active(true);
+                lk2.arranging.set(false);
+                lk2.rearranged();
+            }
         });
     }
     {
@@ -490,6 +588,7 @@ impl Lookup {
         self.preview.buffer().set_text("");
         self.write.set_sensitive(false);
         self.cover.set_sensitive(false);
+        self.order_row.set_sensitive(false);
         gen
     }
 
@@ -654,22 +753,65 @@ impl Lookup {
         let Some(id) = self.candidates.borrow().get(i).map(|c| c.id.clone()) else { return };
         *self.shown.borrow_mut() = Some(id.clone());
         if self.releases.borrow().contains_key(&id) {
-            return self.show(&id);
+            return self.arrange(&id);
         }
         self.write.set_sensitive(false);
+        self.order_row.set_sensitive(false);
         self.preview.buffer().set_text("Reading the release…");
         let lk = self.clone();
         let gen = self.generation.get();
         self.fetch(gen, id.clone(), move |ok| {
             if ok && lk.shown.borrow().as_deref() == Some(id.as_str()) {
-                lk.show(&id);
+                lk.arrange(&id);
             }
         });
     }
 
+    /// Set the matching controls up for a release and show it. In order from the first track is
+    /// chosen when nothing matches otherwise: a disc's "Chapter 1" is like no song's title.
+    fn arrange(&self, id: &str) {
+        {
+            let rel = self.releases.borrow();
+            let Some((r, m)) = rel.get(id) else { return };
+            self.arranging.set(true);
+            let several = r.media.len() > 1;
+            let titles = r.media.iter().flat_map(|med| {
+                med.tracks.iter().map(move |t| if several { format!("{}.{:02} {}", med.position, t.position, t.title) } else { format!("{}. {}", t.position, t.title) })
+            });
+            self.first_track.set_model(Some(&names(titles)));
+            self.first_file.set_selected(0);
+            self.first_track.set_selected(0);
+            self.in_order.set_active(m.pairs.iter().all(Option::is_none));
+            self.order_row.set_sensitive(true);
+            self.arranging.set(false);
+        }
+        self.show(id);
+    }
+
+    /// The user changed how the tracks are matched.
+    fn rearranged(&self) {
+        if self.arranging.get() {
+            return;
+        }
+        let id = self.shown.borrow().clone();
+        if let Some(id) = id {
+            self.show(&id);
+        }
+    }
+
+    /// The matching to use for a release: in order if so chosen, else the automatic one.
+    fn mapping(&self, r: &Release, auto: &Mapping) -> Mapping {
+        if self.in_order.is_active() {
+            mb::in_order(&self.files, &self.songs, r, self.first_file.selected() as usize, self.first_track.selected() as usize)
+        } else {
+            auto.clone()
+        }
+    }
+
     fn show(&self, id: &str) {
         let rel = self.releases.borrow();
-        let Some((r, m)) = rel.get(id) else { return };
+        let Some((r, auto)) = rel.get(id) else { return };
+        let m = self.mapping(r, auto);
         let mut text = String::new();
         let mut line = |k: &str, v: &str| {
             if !v.is_empty() {
@@ -714,6 +856,11 @@ impl Lookup {
         if self.tracks.len() != r.track_count() {
             text.push_str(&format!("\nThe release has {} tracks; {} selected.\n", r.track_count(), self.tracks.len()));
         }
+        if self.in_order.is_active() {
+            text.push_str("Matched in order, not by title: check the songs above before writing.\n");
+        } else if unmatched > 0 {
+            text.push_str("Tick \"Match in order, even if not exact\" to name the others too.\n");
+        }
         self.preview.buffer().set_text(&text);
         self.write.set_sensitive(matched > 0);
         self.write.set_label(&format!("Write tags to {matched} track{}", if matched == 1 { "" } else { "s" }));
@@ -724,7 +871,8 @@ impl Lookup {
 
     fn write_tags(self: &Rc<Self>) {
         let Some(id) = self.shown.borrow().clone() else { return };
-        let Some((r, m)) = self.releases.borrow().get(&id).cloned() else { return };
+        let Some((r, auto)) = self.releases.borrow().get(&id).cloned() else { return };
+        let m = self.mapping(&r, &auto);
         let mut todo = Vec::new();
         let mut new_tags = Vec::new();
         for (t, p) in self.tracks.iter().zip(&m.pairs) {
@@ -768,5 +916,30 @@ impl Lookup {
             let changes = new_tags[i].iter().filter(|(k, v)| cur.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
             tags::write_t(t, &cur, &changes)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(subtrack: u32, no: u32, duration: f64) -> Track {
+        Track { path: "/d.iso".into(), subtrack, track_no: no.to_string(), duration, ..Default::default() }
+    }
+
+    #[test]
+    fn versions_share_a_song() {
+        let sub = crate::bluray::subtrack;
+        // Two streams of one playlist, in track order.
+        let t = [track(sub(1, 0, 1), 1, 100.0), track(sub(1, 1, 1), 1, 100.0), track(sub(1, 0, 2), 2, 90.0), track(sub(1, 1, 2), 2, 90.0)];
+        assert_eq!(songs_of(&t), vec![0, 0, 1, 1]);
+        // Stereo and surround in playlists of their own; then a playlist for each song.
+        let t = [track(sub(1, 0, 1), 1, 100.0), track(sub(2, 0, 1), 1, 100.5), track(sub(1, 0, 2), 2, 90.0), track(sub(2, 0, 2), 2, 90.0)];
+        assert_eq!(songs_of(&t), vec![0, 0, 1, 1]);
+        let t = [track(sub(1, 0, 1), 1, 100.0), track(sub(2, 0, 1), 1, 100.0), track(sub(3, 0, 1), 1, 95.0)];
+        assert_eq!(songs_of(&t), vec![0, 1, 2]);
+        // An SACD's stereo and multichannel areas, and plain files.
+        assert_eq!(songs_of(&[track(1, 1, 60.0), track(1001, 1, 60.0), track(2, 2, 60.0)]), vec![0, 0, 1]);
+        assert_eq!(songs_of(&[track(0, 1, 60.0), track(0, 1, 60.0)]), vec![0, 1]);
     }
 }

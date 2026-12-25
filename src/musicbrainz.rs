@@ -518,6 +518,18 @@ pub fn map(files: &[FileInfo], r: &Release) -> Mapping {
     scored(files, r, (0..n).map(|i| all.get(i).copied()).collect())
 }
 
+/// Match files to a release's tracks one after another, whatever their titles and lengths: file
+/// `file` gets release track `track` (counted from 0 across all media) and the songs after it
+/// the next ones. Files before it, and those left when the release runs out, get none. `songs`
+/// numbers each file's song from 0, so that several versions of one song get the same track.
+/// For discs whose tracks have no real titles and that have more or fewer than the release.
+pub fn in_order(files: &[FileInfo], songs: &[usize], r: &Release, file: usize, track: usize) -> Mapping {
+    let all: Vec<(usize, usize)> = r.media.iter().enumerate().flat_map(|(m, med)| (0..med.tracks.len()).map(move |t| (m, t))).collect();
+    let first = songs.get(file).copied().unwrap_or(0);
+    let pairs = songs.iter().map(|s| s.checked_sub(first).and_then(|i| all.get(i + track).copied())).collect();
+    scored(files, r, pairs)
+}
+
 /// Could this release hold `n` files: as many tracks in all, or on one medium?
 pub fn fits(c: &Candidate, n: usize) -> bool {
     c.media.iter().sum::<usize>() == n || c.media.contains(&n)
@@ -728,6 +740,21 @@ mod tests {
         assert_eq!(rank(&Candidate { media: vec![5], ..Default::default() }, 4), (1, 1));
         assert_eq!(words("Conociéndome, conociéndote"), words("Conociendome, Conociendote"));
         assert_eq!(words("Ñandú Łódź Žižek øre"), vec!["nandu", "lodz", "zizek", "ore"]);
+    }
+
+    #[test]
+    fn in_order_whatever_the_titles() {
+        // A disc with more chapters than the release has tracks, named after nothing.
+        let mut r = release(&[&[100.0, 200.0], &[300.0]]);
+        r.media[0].tracks[0].title = "Song".into();
+        let f: Vec<FileInfo> = (1..=5).map(|i| FileInfo::new("", &i.to_string(), &format!("Chapter {i}"), 900.0)).collect();
+        assert!(map(&f, &r).pairs.iter().all(Option::is_none));
+        assert_eq!(in_order(&f, &[0, 1, 2, 3, 4], &r, 0, 0).pairs, vec![Some((0, 0)), Some((0, 1)), Some((1, 0)), None, None]);
+        assert_eq!(in_order(&f, &[0, 1, 2, 3, 4], &r, 1, 0).pairs, vec![None, Some((0, 0)), Some((0, 1)), Some((1, 0)), None]);
+        assert_eq!(in_order(&f, &[0, 1, 2, 3, 4], &r, 0, 2).pairs, vec![Some((1, 0)), None, None, None, None]);
+        assert_eq!(in_order(&f, &[0, 1, 2, 3, 4], &r, 0, 9).pairs, vec![None; 5]);
+        // Stereo and surround versions of two songs, and one more song.
+        assert_eq!(in_order(&f, &[0, 0, 1, 1, 2], &r, 0, 0).pairs, vec![Some((0, 0)), Some((0, 0)), Some((0, 1)), Some((0, 1)), Some((1, 0))]);
     }
 
     #[test]
