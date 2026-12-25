@@ -495,7 +495,7 @@ pub fn properties(ui: &Rc<Ui>) {
     let skipped = all.len() - tracks.len();
     if tracks.is_empty() {
         return message(ui, "barfoo can write tags to FLAC, MP3, MP4/M4A, WavPack and Ogg/Opus files, and to SACD and \
-                            DVD-Audio images (in an XML file beside the image). Cue-sheet tracks and other formats can't be tagged here.");
+                            DVD images (in an XML file beside the image). Cue-sheet tracks and other formats can't be tagged here.");
     }
     let mut current: Vec<Fields> = Vec::new();
     for t in &tracks {

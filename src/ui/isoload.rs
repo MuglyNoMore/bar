@@ -185,7 +185,7 @@ impl Tab {
 
         let root = super::settings::page(10);
         let about = gtk::Label::new(Some(
-            "Which version of an SACD, DVD-Audio or Blu-ray disc is loaded when it is added to a playlist: the format \
+            "Which version of an SACD, DVD or Blu-ray disc is loaded when it is added to a playlist: the format \
              highest in the list that the disc has. Discs already in a playlist stay as they are. Drag a format, or \
              select it and use the arrows, to change the order.",
         ));
@@ -202,7 +202,7 @@ impl Tab {
         root.append(&ask);
         let all = gtk::CheckButton::with_label("Load all tracks");
         all.set_active(p.all);
-        all.set_tooltip_text(Some("Ticked: a disc added to a playlist lists every version on it (every SACD area, DVD-Audio title and Blu-ray audio stream), and the lists below are not used."));
+        all.set_tooltip_text(Some("Ticked: a disc added to a playlist lists every version on it (every SACD area, DVD-Audio title, and DVD-Video or Blu-ray audio stream), and the lists below are not used."));
         root.append(&all);
         let both = gtk::CheckButton::with_label("Multi-channel and Stereo?");
         both.set_active(p.both);

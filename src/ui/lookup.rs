@@ -82,6 +82,9 @@ fn songs_of(tracks: &[Track]) -> Vec<usize> {
         .iter()
         .map(|t| {
             let same = |f: &&Track| {
+                if let (Some((a, sa, ca)), Some((b, sb, cb))) = (crate::dvdv::locate(f.subtrack), crate::dvdv::locate(t.subtrack)) {
+                    return f.path == t.path && (a, ca) == (b, cb) && sa != sb;
+                }
                 let ((a, sa, ca), (b, sb, cb)) = (part(f), part(t));
                 f.subtrack > 0
                     && t.subtrack > 0
@@ -938,6 +941,10 @@ mod tests {
         assert_eq!(songs_of(&t), vec![0, 0, 1, 1]);
         let t = [track(sub(1, 0, 1), 1, 100.0), track(sub(2, 0, 1), 1, 100.0), track(sub(3, 0, 1), 1, 95.0)];
         assert_eq!(songs_of(&t), vec![0, 1, 2]);
+        // A DVD-Video title's streams, and another title.
+        let dvd = crate::dvdv::subtrack;
+        let t = [track(dvd(1, 0, 1), 1, 60.0), track(dvd(1, 1, 1), 1, 60.0), track(dvd(1, 0, 2), 2, 60.0), track(dvd(2, 0, 1), 1, 60.0)];
+        assert_eq!(songs_of(&t), vec![0, 0, 1, 2]);
         // An SACD's stereo and multichannel areas, and plain files.
         assert_eq!(songs_of(&[track(1, 1, 60.0), track(1001, 1, 60.0), track(2, 2, 60.0)]), vec![0, 0, 1]);
         assert_eq!(songs_of(&[track(0, 1, 60.0), track(0, 1, 60.0)]), vec![0, 1]);

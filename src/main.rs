@@ -10,6 +10,7 @@ mod dlna;
 mod dsdpad;
 mod dst;
 mod dvda;
+mod dvdv;
 mod engine;
 mod errlog;
 mod isoformat;

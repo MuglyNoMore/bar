@@ -11,15 +11,15 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-/// "eng" as "English"; a code without a name here as it is.
+/// "eng" (or a DVD's "en") as "English"; a code without a name here as it is.
 fn language(code: &str) -> &str {
     match code {
-        "eng" => "English",
-        "jpn" => "Japanese",
-        "deu" | "ger" => "German",
-        "fra" | "fre" => "French",
-        "spa" => "Spanish",
-        "ita" => "Italian",
+        "eng" | "en" => "English",
+        "jpn" | "ja" => "Japanese",
+        "deu" | "ger" | "de" => "German",
+        "fra" | "fre" | "fr" => "French",
+        "spa" | "es" => "Spanish",
+        "ita" | "it" => "Italian",
         "und" => "",
         c => c,
     }
