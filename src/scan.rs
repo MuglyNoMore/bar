@@ -138,7 +138,25 @@ fn keep(mut tracks: Vec<Track>, versions: &[Version], chosen: &[usize]) -> Vec<T
     // DVD-Audio songs are numbered through all the titles listed, and named after theirs when
     // there are several: count again over what is left.
     let stand_in = |t: &Track| t.title.starts_with("Title ") && t.title.contains(" Track ");
-    if tracks.iter().all(stand_in) {
+    if tracks.iter().any(|t| crate::dvdv::locate(t.subtrack).is_some()) {
+        // DVD-Video songs are counted through the titles too, but each format by itself: its
+        // versions of a song keep the same number.
+        let part = |t: &Track| crate::dvdv::locate(t.subtrack).map(|l| l.0);
+        let one = tracks.iter().all(|t| part(t) == part(&tracks[0]));
+        let mut counts: Vec<((String, u32, u8, u16), u32)> = Vec::new();
+        for t in tracks.iter_mut().filter(|t| t.title == format!("Track {}", t.subtrack % 100) || stand_in(t)) {
+            let format = (t.codec.clone(), t.rate, t.bits, t.channels);
+            let at = counts.iter().position(|c| c.0 == format).unwrap_or_else(|| {
+                counts.push((format, 0));
+                counts.len() - 1
+            });
+            counts[at].1 += 1;
+            t.track_no = counts[at].1.to_string();
+            if one {
+                t.title = format!("Track {}", t.subtrack % 100);
+            }
+        }
+    } else if tracks.iter().all(stand_in) {
         for (i, t) in tracks.iter_mut().enumerate() {
             t.track_no = (i + 1).to_string();
             if chosen.len() == 1 {

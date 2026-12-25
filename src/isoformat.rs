@@ -335,7 +335,7 @@ pub struct Version {
     pub format: Format,
     /// The stream's language ("eng"), where the disc says.
     pub lang: String,
-    /// Which of the disc's programmes (Blu-ray playlist, DVD-Audio title) it belongs to, from 1.
+    /// Which of the disc's programmes (Blu-ray playlist, DVD title) it belongs to, from 1.
     pub programme: usize,
     /// ISO Track Loading would have picked it.
     pub picked: bool,
@@ -399,7 +399,7 @@ pub fn choose_with(p: &Prefs, versions: &[Format]) -> Vec<usize> {
     multi.into_iter().chain(stereo).collect()
 }
 
-/// The disc images in the playlists (SACD and DVD-Audio ISOs, Blu-ray ISOs and folders).
+/// The disc images in the playlists (SACD and DVD ISOs, Blu-ray ISOs and folders).
 pub fn library_discs() -> Vec<String> {
     let Some(c) = db() else { return Vec::new() };
     let Ok(mut st) = c.prepare("SELECT DISTINCT path FROM tracks WHERE subtrack > 0 ORDER BY path") else { return Vec::new() };

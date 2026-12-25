@@ -9,17 +9,17 @@ use std::io::{Read, Seek, SeekFrom};
 const SECTOR: usize = 2048;
 const MLP_SYNC: [u8; 4] = [0xf8, 0x72, 0x6f, 0xbb];
 
-fn be16(d: &[u8], o: usize) -> usize {
+pub(crate) fn be16(d: &[u8], o: usize) -> usize {
     u16::from_be_bytes([d[o], d[o + 1]]) as usize
 }
-fn be32(d: &[u8], o: usize) -> u32 {
+pub(crate) fn be32(d: &[u8], o: usize) -> u32 {
     u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
 }
-fn le32(d: &[u8], o: usize) -> u32 {
+pub(crate) fn le32(d: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
 }
 
-fn read_at(f: &mut File, lsn: u64, sectors: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_at(f: &mut File, lsn: u64, sectors: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; sectors * SECTOR];
     f.seek(SeekFrom::Start(lsn * SECTOR as u64))?;
     f.read_exact(&mut buf)?;
@@ -27,7 +27,7 @@ fn read_at(f: &mut File, lsn: u64, sectors: usize) -> Result<Vec<u8>> {
 }
 
 /// ISO 9660 directory listing: upper-cased name -> (extent, size, is_dir).
-fn list_dir(f: &mut File, extent: u32, size: u32) -> Result<Vec<(String, u32, u32, bool)>> {
+pub(crate) fn list_dir(f: &mut File, extent: u32, size: u32) -> Result<Vec<(String, u32, u32, bool)>> {
     let d = read_at(f, extent as u64, (size as usize).div_ceil(SECTOR).clamp(1, 64))?;
     let (mut o, mut out) = (0, Vec::new());
     while o + 34 <= d.len() {

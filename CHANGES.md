@@ -49,6 +49,11 @@ and between the original Windows package and the current `barfoo-setup.exe`.
     (`metabase::disc_kind`, `disc_track_id`). If no id matches, the usual match by track number
     applies. Tags are written through the normal path, so for an ISO they land in the XML beside it.
   - `src/ui/lookup.rs`: the XML row (file box and Choose...) replaces the search rows for this source.
+- **DVD-Video discs.** An .iso with VIDEO_TS (and no DVD-Audio titles) plays: chapters are the songs, and its
+  AC-3, DTS, LPCM and MPEG streams are versions to choose from. CSS-protected discs are refused. New
+  `src/dvdv.rs`; `probe_dvdv` and `Source::Dvdv` in `src/decode.rs`; metabase type "DVDV" (`src/metabase.rs`).
+  This replaces the code setup9 had, whose source was never pushed: song numbers, store ids and tag files are
+  the same (checked against setup9 on test discs), so discs tagged with setup9 keep their tags.
 - **Match in order.** Look up tags can name the selected tracks after a release's songs one after another when
   they don't match by title and length, such as a disc with "Chapter 1" titles and more or fewer tracks than
   the release (`musicbrainz::in_order`, `src/ui/lookup.rs`). A tick box, with lists to choose which selected

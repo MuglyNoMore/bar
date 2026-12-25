@@ -2,6 +2,7 @@
 //! only float-output codecs (lossy formats, DSD) are converted.
 
 use crate::dvda;
+use crate::dvdv;
 use crate::sacd::{self, Frame, FrameReader};
 use crate::track::{fmt_time, Track};
 use anyhow::{anyhow, bail, Context, Result};
@@ -149,6 +150,7 @@ enum Source {
     /// default; BARFOO_FFMPEG_DST=1 lets FFmpeg decode DST itself, for comparison.
     Sacd { reader: FrameReader, held: Option<Frame>, track: sacd::SacdTrack, first_lsn: u32, own_dst: Option<crate::dst::DstDecoder> },
     Dvda { reader: dvda::Reader, first_pts: u32, duration: f64 },
+    Dvdv(Box<dvdv::Reader>),
     /// A DTS stream stored as 16-bit PCM (DTS-CD rips): `inner` yields the PCM, whose bytes
     /// are cut into DTS frames of `spacing` bytes.
     DtsPcm { inner: Box<Decoder>, buf: Vec<u8>, spacing: usize },
@@ -366,6 +368,8 @@ impl Decoder {
         let mut layout: Option<(Vec<i32>, Option<u8>)> = None;
         // Blu-ray: the chapter's place on the playlist's timeline.
         let mut range: Option<(f64, f64)> = None;
+        // The depth of a DVD's uncompressed sound.
+        let mut pcm_bits: Option<u8> = None;
         // Where the audio should end, when the source says (for spotting data that runs out).
         let mut expected: Option<f64> = None;
         let raw_decoder = |id: ff::codec::Id, rate: u32, channels: u16| -> Result<ff::decoder::Audio> {
@@ -401,6 +405,22 @@ impl Decoder {
                 layout = Some((order.to_vec(), None));
             }
             (src, dec, if area.dst { "dst" } else { "dsd" }.to_string())
+        } else if let Some((number, si, chapter)) = dvdv::locate(subtrack).filter(|_| is_iso(path) && dvdv::is_dvd_video(path)) {
+            let title = dvdv::open_title(path, number)?;
+            let coding = title.audio.get(si).ok_or_else(|| anyhow!("audio stream {si} missing"))?.coding;
+            let (from, len) = *title.songs().get(chapter.wrapping_sub(1)).ok_or_else(|| anyhow!("chapter {chapter} missing"))?;
+            range = Some((from, from + len));
+            let mut reader = dvdv::Reader::new(path, &title, si)?;
+            reader.until(from + len);
+            reader.jump(from)?;
+            let dec = match reader.lpcm()? {
+                Some(f) => {
+                    pcm_bits = Some(round_bits(f.bits as i32));
+                    raw_decoder(if f.bits == 16 { ff::codec::Id::PCM_S16BE } else { coding.decoder() }, f.rate, f.channels)?
+                }
+                None => raw_decoder(coding.decoder(), 0, 0)?,
+            };
+            (Source::Dvdv(Box::new(reader)), dec, coding.names().0.to_string())
         } else if crate::bluray::is_bluray(path) {
             let (playlist, si, chapter) = crate::bluray::locate(subtrack);
             let seeker = crate::bluray::Seeker::new(path, playlist)?;
@@ -502,6 +522,7 @@ impl Decoder {
                 bits = 24;
                 d.resampler = Some(Resampler::new(f, rate, 1.0, true)?);
             }
+            bits = pcm_bits.unwrap_or(bits);
             let ch = (*f).ch_layout.nb_channels as u32;
             let chmap = match layout {
                 Some((order, forced)) if order.len() == ch as usize => {
@@ -521,6 +542,10 @@ impl Decoder {
         d.pending = Some(d.produce());
         if let Some((from, to)) = range {
             d.set_range(from, to)?;
+            // A DVD's sound may begin a little before its picture: cut there too.
+            if from == 0.0 && matches!(d.src, Source::Dvdv(_)) {
+                d.seek(0.0)?;
+            }
         }
         Ok(d)
     }
@@ -635,6 +660,19 @@ impl Decoder {
                         self.eof_sent = true;
                     }
                 },
+                Source::Dvdv(reader) => match reader.next()? {
+                    Some(p) => {
+                        let mut packet = ff::Packet::copy(&p.data);
+                        packet.set_pts(p.pts);
+                        if refused(self.dec.send_packet(&packet)) {
+                            self.diag.damaged(self.pos);
+                        }
+                    }
+                    None => {
+                        let _ = self.dec.send_eof();
+                        self.eof_sent = true;
+                    }
+                },
                 Source::Sacd { reader, held, own_dst, .. } => {
                     let next = match held.take() {
                         Some(f) => Some(f),
@@ -673,6 +711,9 @@ impl Decoder {
         if self.resync || self.trim_to.is_some() {
             if let (Source::File { tb, start, .. }, Some(pts)) = (&self.src, self.frame.pts()) {
                 self.pos = (pts as f64 * tb - start).max(0.0);
+            }
+            if let (Source::Dvdv(_), Some(pts)) = (&self.src, self.frame.pts()) {
+                self.pos = pts as f64 / 90000.0;
             }
             self.resync = false;
         }
@@ -831,6 +872,11 @@ impl Decoder {
             Source::File { ictx, start, .. } => {
                 let ts = ((secs + *start) * ff::ffi::AV_TIME_BASE as f64) as i64;
                 ictx.seek(ts, ..ts + 1)?;
+                self.pos = secs;
+                self.resync = true;
+            }
+            Source::Dvdv(reader) => {
+                reader.jump(secs)?;
                 self.pos = secs;
                 self.resync = true;
             }
@@ -1046,6 +1092,8 @@ pub fn probe_disc(path: &str) -> Result<Vec<Track>> {
         probe_sacd(path)
     } else if crate::bluray::is_bluray(path) {
         probe_bluray(path)
+    } else if dvdv::is_dvd_video(path) {
+        probe_dvdv(path)
     } else {
         probe_dvda(path)
     }
@@ -1290,6 +1338,119 @@ fn sacd_tracks(path: &str, disc: &sacd::Disc, area: &sacd::Area, base: u32) -> V
             ..Default::default()
         })
         .collect()
+}
+
+/// A DVD-Video disc's songs: each chapter of each title worth listing. ISO Track Loading picks
+/// one multichannel format and, when wanted (or when there is no multichannel one), one stereo
+/// format, among the main titles (at least half as long as the longest of that kind); every main
+/// title with the format is listed, with the first of its streams in it.
+fn probe_dvdv(path: &str) -> Result<Vec<Track>> {
+    struct Version {
+        title: usize,
+        si: usize,
+        rate: u32,
+        bits: u8,
+        channels: u16,
+        kbps: u32,
+        format: crate::isoformat::Format,
+    }
+    let titles = dvdv::open_disc(path)?;
+    let mut versions: Vec<Version> = Vec::new();
+    let mut failed = None;
+    for (title, t) in titles.iter().enumerate() {
+        for (si, a) in t.audio.iter().enumerate() {
+            // What the disc says of a stream is often wrong: decode a frame.
+            let mut d = match Decoder::open_plain(path, dvdv::subtrack(t.number, si, 1), None) {
+                Ok(d) => d,
+                Err(e) => {
+                    failed.get_or_insert(e);
+                    continue;
+                }
+            };
+            d.diag = Diag::default();
+            let f = &d.fmt;
+            let bits = if a.coding == dvdv::Coding::Lpcm { f.bits } else { 0 };
+            let bit_rate = unsafe { (*d.dec.as_ptr()).bit_rate };
+            let kbps = if bits > 0 || bit_rate <= 0 { f.rate * bits as u32 * f.channels as u32 / 1000 } else { (bit_rate / 1000) as u32 };
+            let lfe = f.chmap.contains(&3) as u8;
+            let format = crate::isoformat::Format { codec: a.coding.names().1.to_string(), bits, rate: f.rate, main: f.channels as u8 - lfe, lfe };
+            versions.push(Version { title, si, rate: f.rate, bits, channels: f.channels, kbps, format });
+        }
+    }
+    if let (true, Some(e)) = (versions.is_empty(), failed) {
+        return Err(e);
+    }
+    let formats: Vec<crate::isoformat::Format> = versions.iter().map(|v| v.format.clone()).collect();
+    crate::isoformat::note(&formats);
+    let picked: Vec<usize> = {
+        let pick = |multi: bool| -> Vec<usize> {
+            let of_kind: Vec<usize> = (0..versions.len()).filter(|&i| formats[i].multichannel() == multi).collect();
+            let length = |i: usize| titles[versions[i].title].duration();
+            let longest = of_kind.iter().map(|&i| length(i)).fold(0.0, f64::max);
+            let main: Vec<usize> = of_kind.into_iter().filter(|&i| length(i) >= longest * 0.5).collect();
+            let fs: Vec<crate::isoformat::Format> = main.iter().map(|&i| formats[i].clone()).collect();
+            let Some(b) = crate::isoformat::best(&fs, multi) else { return Vec::new() };
+            let mut out: Vec<usize> = Vec::new();
+            for i in main.into_iter().filter(|&i| formats[i] == fs[b]) {
+                if !out.iter().any(|&k| versions[k].title == versions[i].title) {
+                    out.push(i);
+                }
+            }
+            out
+        };
+        let multi = pick(true);
+        let stereo = if crate::isoformat::wants_stereo(!multi.is_empty()) { pick(false) } else { Vec::new() };
+        let mut keep: Vec<usize> = multi.into_iter().chain(stereo).collect();
+        keep.sort();
+        keep
+    };
+    if crate::isoformat::reading_every() {
+        let version = |(i, v): (usize, &Version)| {
+            let t = &titles[v.title];
+            crate::isoformat::Version {
+                first: dvdv::subtrack(t.number, v.si, 1),
+                count: t.songs().len() as u32,
+                seconds: t.duration(),
+                format: v.format.clone(),
+                lang: t.audio[v.si].lang.clone(),
+                programme: t.number as usize,
+                picked: picked.contains(&i),
+            }
+        };
+        crate::isoformat::offer(versions.iter().enumerate().map(version).collect());
+    }
+    let chosen: Vec<&Version> = if crate::isoformat::listing_every() { versions.iter().collect() } else { picked.iter().map(|&i| &versions[i]).collect() };
+    let album = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let many = chosen.iter().any(|v| v.title != chosen[0].title);
+    // Songs are counted through the titles, each format by itself.
+    let mut counts: Vec<(&crate::isoformat::Format, usize)> = Vec::new();
+    let mut out = Vec::new();
+    for v in chosen {
+        let t = &titles[v.title];
+        for (i, (_, len)) in t.songs().iter().enumerate() {
+            let at = counts.iter().position(|c| *c.0 == v.format).unwrap_or_else(|| {
+                counts.push((&v.format, 0));
+                counts.len() - 1
+            });
+            counts[at].1 += 1;
+            out.push(Track {
+                subtrack: dvdv::subtrack(t.number, v.si, i + 1),
+                path: path.to_string(),
+                title: if many { format!("Title {} Track {}", t.number, i + 1) } else { format!("Track {}", i + 1) },
+                album: album.clone(),
+                track_no: counts[at].1.to_string(),
+                duration: *len,
+                codec: t.audio[v.si].coding.names().0.to_string(),
+                rate: v.rate,
+                bits: v.bits,
+                channels: v.channels,
+                bitrate: v.kbps,
+                size: (v.kbps as f64 * 125.0 * len) as u64,
+                ..Default::default()
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn probe_dvda(path: &str) -> Result<Vec<Track>> {

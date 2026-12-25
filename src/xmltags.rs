@@ -100,6 +100,7 @@ pub fn read(path: &str) -> Result<Release> {
     let kind = store.attribute("type").unwrap_or("").to_string();
     let format = match kind.as_str() {
         "DVDA" => "DVD-Audio",
+        "DVDV" => "DVD-Video",
         "SACD" => "SACD",
         "BD" => "Blu-ray",
         _ => "",
