@@ -102,6 +102,8 @@ These were part of earlier work on the Windows package. The original source does
   `barfoo.exe`, for shortcuts pinned to the taskbar.)
 - The installer registers barfoo under "Open with" for .flac .wav .mp3 .m4a .aac .ogg .opus .wv .ape .aif
   .aiff .dsf .dff .iso .cue .mka .wma .m3u .m3u8, adds Start menu and optional desktop shortcuts, and an uninstaller.
+- It removes each signed-in user's own "Open with" entry for `barfoo.exe`, which goes before the installer's and could
+  keep starting an older copy in another folder.
 - The installer's README has Discogs and XML file sections.
 
 ## How the current Windows build was made

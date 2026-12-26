@@ -83,6 +83,19 @@ Section "barfoo (required)" SecMain
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\barfoo" "NoModify" 1
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\barfoo" "NoRepair" 1
 
+  ; An "Open with" entry a user has for barfoo.exe goes before the one below, and Windows makes one when
+  ; barfoo.exe is picked by hand: it could go on starting an older copy in another folder. Every user
+  ; signed in gets this one instead (the installer may run as another user, the administrator).
+  StrCpy $0 0
+  ${Do}
+    EnumRegKey $1 HKU "" $0
+    ${If} $1 == ""
+      ${ExitDo}
+    ${EndIf}
+    DeleteRegKey HKU "$1\Software\Classes\Applications\barfoo.exe"
+    IntOp $0 $0 + 1
+  ${Loop}
+
   ; Listed under "Open with" for the audio types.
   WriteRegStr HKLM "Software\Classes\Applications\barfoo.exe" "FriendlyAppName" "barfoo"
   WriteRegStr HKLM "Software\Classes\Applications\barfoo.exe\DefaultIcon" "" "$INSTDIR\barfoo.exe,0"
