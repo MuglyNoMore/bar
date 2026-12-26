@@ -13,54 +13,9 @@
 //!   eax ebx ecx edx r12 r13 the newest bits of channels 0 to 5
 //!   rsi rdi rbp r11, ymm    scratch
 
-use super::{ChanWork, Work, AC_HISMAX, AC_QSTEP, GROUP, LAGS, NEAR, SPILL, WINDOW};
+use super::{ChanWork, ProbabilityTable as Table, Work, GROUP, LAGS, NEAR, SPILL, WINDOW};
 use std::arch::naked_asm;
 use std::mem::{align_of, offset_of, size_of};
-
-/// Cover every index, including |i16::MIN| / 8. Rounding the stride up
-/// to a cache line keeps consecutive channels' first lines in different sets.
-#[repr(C, align(64))]
-pub(super) struct Table([u64; TABLE_LEN]);
-
-const TABLE_LEN: usize = (i16::MIN.unsigned_abs() as usize >> AC_QSTEP) + 1;
-
-impl Table {
-    pub(super) fn new() -> Self {
-        Self([0; TABLE_LEN])
-    }
-
-    /// Each sample is +1 or -1. No filter can predict more than the sum of
-    /// its coefficient magnitudes. Use the largest bound across every segment
-    /// so a filter change alone never requires refilling the probability table.
-    pub(super) fn used(filters: &[[i16; LAGS]]) -> usize {
-        let max = filters.iter().map(|f| f.iter().map(|v| v.unsigned_abs() as usize).sum::<usize>()).max().unwrap_or(0);
-        AC_HISMAX.max((max >> AC_QSTEP) + 1)
-    }
-
-    pub(super) fn fill(&mut self, p: &[u64; AC_HISMAX], used: usize) {
-        self.0[..AC_HISMAX].copy_from_slice(p);
-        self.0[AC_HISMAX..used].fill(p[AC_HISMAX - 1]);
-    }
-}
-
-#[test]
-fn expanded_probabilities() {
-    let mut table = Table::new();
-    let mut filters = [[0; LAGS]; 2];
-    assert_eq!(Table::used(&filters), AC_HISMAX);
-    filters[1] = [-256; LAGS];
-    let used = Table::used(&filters);
-    assert_eq!(used, TABLE_LEN);
-    for last in [1, AC_HISMAX - 1] {
-        let p = std::array::from_fn(|i| ((i.min(last) + 1) as u64) << super::AC_TOP);
-        table.fill(&p, used);
-        for prediction in i16::MIN..=i16::MAX {
-            let magnitude = prediction.unsigned_abs() as usize;
-            let offset = magnitude & !7;
-            assert_eq!(table.0[offset / 8], p[(magnitude >> AC_QSTEP).min(AC_HISMAX - 1)]);
-        }
-    }
-}
 
 /// A channel's newest bits, as 32 bits and as the low byte.
 macro_rules! newest {

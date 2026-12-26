@@ -11,7 +11,7 @@
 //! lookup tables, and what the 112 before them come to is added up beforehand, four bits at a
 //! time (`Rows`), while the CPU waits for the arithmetic decoder. The loop is in assembly for
 //! x86-64 with AVX2, 64-bit ARM and 32-bit ARM with NEON, and in portable Rust.
-//! Where several frames are wanted, `DstFrames` does four or eight at once on x86 CPUs (`many`).
+//! Where several frames are wanted, `DstFrames` does four or eight at once on x86 CPUs or optionally four on ARM.
 //! `dstbench` in main.rs times them.
 
 #[cfg(target_arch = "aarch64")]
@@ -24,6 +24,10 @@ mod arm32;
 use arm32 as asm;
 #[cfg(target_arch = "x86_64")]
 mod many;
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+mod neon;
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+use neon as many;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 #[cfg(target_arch = "x86_64")]
@@ -336,11 +340,7 @@ impl DstDecoder {
 
     /// Decode one DST frame into `out` (`frame_bytes()` long).
     pub fn decode(&mut self, data: &[u8], out: &mut [u8]) -> Result<()> {
-        let tier = Tier::best();
-        // Asked for every frame, as threads move between cores.
-        #[cfg(target_arch = "aarch64")]
-        let tier = if tier == Tier::Neon && crate::flac::in_order() { Tier::NeonSmall } else { tier };
-        self.decode_with(data, out, tier)
+        self.decode_with(data, out, Tier::current())
     }
 
     /// `tier`: which copy of the bit loop to use. The CPU must be able to run it.
@@ -519,17 +519,12 @@ impl DstDecoder {
         Ok(Some(Start { a: ac.a, v: ac.v, valid: ac.valid, byte: ac.byte }))
     }
 
-    /// The rest of the frame that `begin` left in `padded`.
-    fn decode_bits(&mut self, start: Start, padded: &[u8], out: &mut [u8], tier: Tier) {
-        let ch_count = self.channels;
-        let total = self.frame_bytes();
-        let mut ac = Ac { a: start.a, v: start.v, valid: start.valid, data: padded, byte: start.byte };
-        let filters = self.filters;
+    fn prepare_tables(&mut self) {
         // What the bit loop reads for each filter. The newest sixteen bits go through two
         // lookup tables, eight coefficients each, indexed by those bits as a byte; each entry
         // comes from one already filled in. The older bits go through `Rows`. Coefficients past the
         // filter's order are zero.
-        for f in 0..filters {
+        for f in 0..self.filters {
             let coef = &self.coef[f];
             for (t, table) in self.near[f].iter_mut().enumerate() {
                 let c = &coef[t * 8..t * 8 + 8];
@@ -549,14 +544,31 @@ impl DstDecoder {
                 *v = (self.p_one[p][i.min(last)] as Word) << AC_TOP;
             }
         }
+    }
 
+    /// The rest of the frame that `begin` left in `padded`.
+    fn decode_bits(&mut self, start: Start, padded: &[u8], out: &mut [u8], tier: Tier) {
+        let ch_count = self.channels;
+        let total = self.frame_bytes();
+        let mut ac = Ac { a: start.a, v: start.v, valid: start.valid, data: padded, byte: start.byte };
+        let filters = self.filters;
+        self.prepare_tables();
         // Every channel's history starts as the idle pattern: 0, 1, 0, 1... back from the
         // newest bit.
         let work = &mut *self.work;
-        #[cfg(target_arch = "x86_64")]
-        let expanded = if tier == Tier::Avx2 && ch_count <= 2 {
-            work.tables.resize_with(ch_count, x86::Table::new);
-            Some(x86::Table::used(&self.coef[..filters]))
+        let expanded = if ch_count == 1 || (ch_count == 2 && (tier == Tier::Plain || cfg!(target_arch = "x86_64"))) {
+            work.tables.resize_with(ch_count, ProbabilityTable::<Word>::new);
+            Some(ProbabilityTable::<Word>::used(&self.coef[..filters]))
+        } else {
+            None
+        };
+        // The short Rust and ARM loops use one length for every channel.
+        // Keep it across segments, including changes in just one channel.
+        let short = self.pred_order[..filters].iter().all(|&n| n <= 32);
+        #[cfg(target_arch = "aarch64")]
+        let stereo = if tier != Tier::Plain && ch_count == 2 {
+            work.stereo.resize_with(2, ProbabilityTable::new);
+            Some(ProbabilityTable::<u32>::used(&self.coef[..filters]))
         } else {
             None
         };
@@ -606,14 +618,17 @@ impl DstDecoder {
                 let first = held[ch].0 == usize::MAX;
                 if first || held[ch].0 != f {
                     chan.near = self.near[f];
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        chan.far = match self.pred_order[f] {
+                    chan.far = if cfg!(target_arch = "x86_64") {
+                        match self.pred_order[f] {
                             1..=16 => 0,
                             17..=64 => 48,
                             _ => FAR as u8,
-                        };
-                    }
+                        }
+                    } else if short {
+                        16
+                    } else {
+                        FAR as u8
+                    };
                     #[cfg(target_arch = "aarch64")]
                     chan.arm.set_near(&self.near[f]);
                     work.rows[ch] = &raw const self.rows[f];
@@ -621,27 +636,31 @@ impl DstDecoder {
                 }
                 if first || held[ch].1 != table {
                     chan.p = table.map_or(HALF, |t| self.p_code[t]);
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        chan.fixed = chan.p.iter().all(|&p| p == chan.p[0]);
-                        if let Some(used) = expanded {
-                            work.tables[ch].fill(&chan.p, used);
-                        }
+                    chan.fixed = tier != Tier::Plain && chan.p.iter().all(|&p| p == chan.p[0]);
+                    if let Some(used) = expanded {
+                        work.tables[ch].fill(&chan.p, used);
                     }
                     #[cfg(target_arch = "aarch64")]
-                    chan.arm.set_p(&chan.p);
+                    {
+                        chan.arm.set_p(&chan.p);
+                        if let Some(used) = stereo {
+                            work.stereo[ch].fill(&chan.arm.p, used);
+                        }
+                    }
                 }
                 held[ch] = (f, table);
             }
             let rows: [&Rows; MAX_CHANNELS] = std::array::from_fn(|ch| &self.rows[if ch < ch_count { held[ch].0 } else { 0 }]);
-            // One copy of the loop per channel count.
+            // Select the short Rust loop outside the bit loop. For mono
+            // and stereo the full loop benchmarks better.
             macro_rules! go {
                 ($($n:literal)*) => {
                     match ch_count {
                         $($n => {
                             ac = match tier {
-                                Tier::Plain => stretch::<$n, false>(ac, work, &rows, out, start, end),
-                                _ => stretch::<$n, true>(ac, work, &rows, out, start, end),
+                                Tier::Plain if $n >= 3 && short => stretch::<$n, false, true>(ac, work, &rows, out, start, end),
+                                Tier::Plain => stretch::<$n, false, false>(ac, work, &rows, out, start, end),
+                                _ => stretch::<$n, true, false>(ac, work, &rows, out, start, end),
                             };
                         })*
                         _ => unreachable!(),
@@ -664,7 +683,7 @@ pub struct DstFrames {
 
 struct Worker {
     decoders: Vec<DstDecoder>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
     many: Option<many::Many>,
 }
 
@@ -704,22 +723,22 @@ impl DstFrames {
 
 impl Worker {
     fn new(channels: usize, frame_len: usize) -> Self {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
         let many = if Tier::best() == Tier::Plain { None } else { many::Many::new() };
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
         let count = if many.is_some() { many::LANES } else { 1 };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
         let count = 1;
         Worker {
             decoders: (0..count).map(|_| DstDecoder::new(channels, frame_len)).collect(),
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
             many,
         }
     }
 
     /// `decode` for no more than there are decoders.
     fn decode_some(&mut self, frames: &[impl AsRef<[u8]>], out: &mut [Result<Vec<u8>>]) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
         if let Some(many) = self.many.as_mut().filter(|_| frames.len() >= many::MINIMUM) {
             let channels = self.decoders[0].channels;
             let mut ready: Vec<many::Frame> = Vec::with_capacity(frames.len());
@@ -737,7 +756,7 @@ impl Worker {
                 many.decode(&mut ready);
             } else {
                 for (dst, start, bytes) in ready {
-                    dst.finish(start, bytes, Tier::best());
+                    dst.finish(start, bytes, Tier::current());
                 }
             }
             return;
@@ -781,15 +800,57 @@ struct ChanWork {
     /// Rust.
     last_group: u8,
     /// How many far sums the assembly adds before writing the last eight.
-    /// Rounded up to 0, 48 or 112 to match the three paths in `x86`.
-    #[cfg(target_arch = "x86_64")]
     far: u8,
     /// All predictions use the same probability for this stretch.
-    #[cfg(target_arch = "x86_64")]
     fixed: bool,
     /// The tables again, placed as the ARM version wants them.
     #[cfg(target_arch = "aarch64")]
     arm: arm::Tables,
+}
+
+/// Cover every index, including |i16::MIN| / 8. Rounding the stride up
+/// to a cache line keeps consecutive channels' first lines in different sets.
+#[repr(C, align(64))]
+struct ProbabilityTable<T = Word>([T; TABLE_LEN]);
+
+const TABLE_LEN: usize = (i16::MIN.unsigned_abs() as usize >> AC_QSTEP) + 1;
+
+impl<T: Copy + Default> ProbabilityTable<T> {
+    fn new() -> Self {
+        Self([T::default(); TABLE_LEN])
+    }
+
+    /// Each sample is +1 or -1. No filter can predict more than the sum of
+    /// its coefficient magnitudes. Use the largest bound across every segment
+    /// so a filter change alone never requires refilling the probability table.
+    fn used(filters: &[[i16; LAGS]]) -> usize {
+        let max = filters.iter().map(|f| f.iter().map(|v| v.unsigned_abs() as usize).sum::<usize>()).max().unwrap_or(0);
+        AC_HISMAX.max((max >> AC_QSTEP) + 1)
+    }
+
+    fn fill(&mut self, p: &[T; AC_HISMAX], used: usize) {
+        self.0[..AC_HISMAX].copy_from_slice(p);
+        self.0[AC_HISMAX..used].fill(p[AC_HISMAX - 1]);
+    }
+}
+
+#[test]
+fn expanded_probabilities() {
+    let mut table = ProbabilityTable::new();
+    let mut filters = [[0; LAGS]; 2];
+    assert_eq!(ProbabilityTable::<Word>::used(&filters), AC_HISMAX);
+    filters[1] = [-256; LAGS];
+    let used = ProbabilityTable::<Word>::used(&filters);
+    assert_eq!(used, TABLE_LEN);
+    for last in [1, AC_HISMAX - 1] {
+        let p = std::array::from_fn(|i| ((i.min(last) + 1) as Word) << AC_TOP);
+        table.fill(&p, used);
+        for prediction in i16::MIN..=i16::MAX {
+            let magnitude = prediction.unsigned_abs() as usize;
+            let offset = magnitude & !7;
+            assert_eq!(table.0[offset / 8], p[(magnitude >> AC_QSTEP).min(AC_HISMAX - 1)]);
+        }
+    }
 }
 
 /// What the bit loop works on. The fields up to `rows` and `most` are for the
@@ -819,12 +880,13 @@ struct Work {
     /// at least a group ahead; what lies past the window moves to its start.
     sums: [[i16; WINDOW + SPILL]; MAX_CHANNELS],
     ch: [ChanWork; MAX_CHANNELS],
-    /// Allocated only for single-frame mono and stereo assembly.
-    #[cfg(target_arch = "x86_64")]
-    tables: Vec<x86::Table>,
+    /// Allocated only for single-frame mono and stereo.
+    tables: Vec<ProbabilityTable>,
     /// Whether to run the assembly for small cores.
     #[cfg(target_arch = "aarch64")]
     small: bool,
+    #[cfg(target_arch = "aarch64")]
+    stereo: Vec<ProbabilityTable<u32>>,
 }
 
 impl Work {
@@ -834,9 +896,7 @@ impl Work {
             p: [0; AC_HISMAX],
             sums_current: false,
             last_group: 0,
-            #[cfg(target_arch = "x86_64")]
             far: 0,
-            #[cfg(target_arch = "x86_64")]
             fixed: false,
             #[cfg(target_arch = "aarch64")]
             arm: arm::Tables::new(),
@@ -855,10 +915,11 @@ impl Work {
             most: AC_HISMAX as u64 - 1,
             sums: [[0; WINDOW + SPILL]; MAX_CHANNELS],
             ch: [chan; MAX_CHANNELS],
-            #[cfg(target_arch = "x86_64")]
             tables: Vec::new(),
             #[cfg(target_arch = "aarch64")]
             small: false,
+            #[cfg(target_arch = "aarch64")]
+            stereo: Vec::new(),
         }
     }
 }
@@ -998,6 +1059,14 @@ enum Tier {
 }
 
 impl Tier {
+    fn current() -> Self {
+        let tier = Tier::best();
+        // Asked for every frame, as threads move between cores.
+        #[cfg(target_arch = "aarch64")]
+        let tier = if tier == Tier::Neon && crate::flac::in_order() { Tier::NeonSmall } else { tier };
+        tier
+    }
+
     /// The tiers this CPU can run, best first.
     fn available() -> Vec<Tier> {
         let mut tiers = Vec::new();
@@ -1024,15 +1093,29 @@ impl Tier {
     }
 }
 
+/// The last eight sums have had nothing added yet. Overwrite stale data there.
+#[inline(always)]
+fn add_row<const F: usize>(sums: &mut [i16; REACH], row: &[i16; LAGS]) {
+    for (sum, add) in sums[..F].iter_mut().zip(&row[..F]) {
+        *sum = sum.wrapping_add(*add);
+    }
+    sums[F..F + 8].copy_from_slice(&row[F..F + 8]);
+}
+
 /// Decode bits `start..end` of every channel into `out`, a byte for each eight bits.
 /// `ASM`: leave whole groups to the assembly, which this CPU must be able to run.
-#[inline(always)]
-fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, rows: &[&Rows; MAX_CHANNELS], out: &mut [u8], start: usize, end: usize) -> Ac<'a> {
+/// `SHORT`: all filters in this frame have at most 32 taps.
+#[inline(never)]
+fn stretch<'a, const N: usize, const ASM: bool, const SHORT: bool>(ac: Ac<'a>, work: &mut Work, rows: &[&Rows; MAX_CHANNELS], out: &mut [u8], start: usize, end: usize) -> Ac<'a> {
     let mut at = work.at as usize;
     assert!(end.div_ceil(8) * N <= out.len() && at <= WINDOW);
     const { assert!(WINDOW % 8 == 0 && WINDOW % GROUP == 0 && 8 % GROUP == 0) };
     // Bit numbers and window steps agree on where groups and bytes end.
     assert!(at % 8 == start % 8);
+    // Check the table count once, before the loop. ARM mono also runs
+    // entirely here, even when the assembly tier was selected.
+    let expanded = N == 1 || (!ASM && N == 2);
+    assert!(!expanded || work.tables.len() >= N);
     // Everything the bit loop changes at every bit is a local, so that it stays in registers.
     let mut ac = ac;
     let mut near: [u32; N] = work.near[..N].try_into().unwrap();
@@ -1053,17 +1136,13 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
             const { assert!(NEAR - 2 * GROUP + REACH <= SPILL) };
             let sums: &mut [i16; REACH] = unsafe { &mut *work.sums[$ch].as_mut_ptr().add($first + NEAR - GROUP).cast() };
             // Match the assembly's last store when Rust finishes a short stretch.
-            #[cfg(target_arch = "x86_64")]
-            let far = if ASM { work.ch[$ch].far as usize } else { FAR };
-            #[cfg(not(target_arch = "x86_64"))]
-            let far = FAR;
-            let reach = far + (REACH - FAR);
-            let (sums, new) = sums[..reach].split_at_mut(far);
-            for (sum, add) in sums.iter_mut().zip(&row[..far]) {
-                *sum = sum.wrapping_add(*add);
+            let far = if ASM { work.ch[$ch].far as usize } else if SHORT { 16 } else { FAR };
+            match far {
+                0 => add_row::<0>(sums, row),
+                16 => add_row::<16>(sums, row),
+                48 => add_row::<48>(sums, row),
+                _ => add_row::<FAR>(sums, row),
             }
-            // The last have had nothing added yet: what is there is left over.
-            new.copy_from_slice(&row[far..reach]);
         };
     }
     let mut bit_nr = start;
@@ -1089,11 +1168,12 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
                 let chan = &mut work.ch[$ch];
                 let h = near[$ch];
                 let predict = work.sums[$ch][at].wrapping_add(chan.near[1][(h >> 8) as u8 as usize]).wrapping_add(chan.near[0][h as u8 as usize]);
-                let idx = (predict.unsigned_abs() as u32 >> AC_QSTEP).min(AC_HISMAX as u32 - 1);
+                let idx = predict.unsigned_abs() as usize >> AC_QSTEP;
+                let p = if expanded { work.tables[$ch].0[idx] } else { chan.p[idx.min(AC_HISMAX - 1)] };
                 // The decoded bit is 1 when the prediction was right. Only it waits for the
                 // arithmetic decoder; the prediction is put in place before.
                 let predicted = (h << 1) | (predict as u16 >> 15) as u32;
-                near[$ch] = predicted ^ ac.bit(chan.p[idx as usize]);
+                near[$ch] = predicted ^ ac.bit(p);
                 if $last {
                     chan.last_group = near[$ch] as u8;
                     if bit_nr % 8 == 7 {
@@ -1388,18 +1468,21 @@ pub(crate) mod tests {
 
     /// Mix short and full filters in a single batch. Reuse the decoders while
     /// switching between constant probabilities, one varying lane, and all varying.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
     #[test]
     fn filter_lengths_and_constant_tables() {
         let mut random = Random(0xf039_db29_33b2_81c7);
         for channels in 1..=MAX_CHANNELS {
             let mut one = DstDecoder::new(channels, 300);
             let mut together = [DstFrames::new(channels, 300), DstFrames::new(channels, 300)];
+            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            use_neon_batch(&mut together[1]);
+            #[cfg(target_arch = "x86_64")]
             if let Some(many) = &mut together[1].workers[0].many {
                 many.wide = false;
             }
             let orders = [1, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 15, 2];
-            for (offset, varying) in [(0, 8), (8, 0), (0, 1), (8, 8)] {
+            for (offset, varying) in [(0, 8), (8, 0), (0, 1), (8, 8), (16, 0), (16, 8)] {
                 let mut frames = Vec::new();
                 let mut expected = Vec::new();
                 for lane in 0..many::LANES {
@@ -1412,7 +1495,9 @@ pub(crate) mod tests {
                         w.put(((lane + ch) % 2) as u32, 1);
                     }
                     for ch in 0..channels {
-                        let order = orders[(offset + lane + ch) % orders.len()];
+                        // A whole frame of short filters exercises the ARM short loop
+                        // both with and without fixed probabilities.
+                        let order = if offset == 16 { 32 } else { orders[(offset + lane + ch) % orders.len()] };
                         w.put(order - 1, SIZE_CODEDPREDORDER);
                         w.put(0, 1);
                         for _ in 0..order {
@@ -1434,8 +1519,10 @@ pub(crate) mod tests {
                     let mut want = vec![0; one.frame_bytes()];
                     one.decode_with(&w.bytes, &mut want, Tier::Plain).unwrap();
                     let mut got = vec![0; one.frame_bytes()];
-                    one.decode(&w.bytes, &mut got).unwrap();
-                    assert!(got == want, "single frame, {channels} channels, lane {lane}");
+                    for tier in Tier::available() {
+                        one.decode_with(&w.bytes, &mut got, tier).unwrap();
+                        assert!(got == want, "{tier:?}, {channels} channels, lane {lane}");
+                    }
                     expected.push(want);
                     frames.push(w.bytes);
                 }
@@ -1450,12 +1537,15 @@ pub(crate) mod tests {
 
     /// Switching only the probability table must leave the filter's sums valid
     /// even when a short filter reuses the previous frame's storage.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
     #[test]
     fn probability_change_with_short_filter() {
         let mut random = Random(0xe27b_9ea6_1704_b64d);
         let mut one = DstDecoder::new(1, 256);
         let mut together = [DstFrames::new(1, 256), DstFrames::new(1, 256)];
+        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        use_neon_batch(&mut together[1]);
+        #[cfg(target_arch = "x86_64")]
         if let Some(many) = &mut together[1].workers[0].many {
             many.wide = false;
         }
@@ -1563,6 +1653,14 @@ pub(crate) mod tests {
         assert_eq!(sums, GOLDEN_SEGMENTED, "{sums:#018x?}");
     }
 
+    /// Always exercise NEON batches in tests, even when playback uses single frames.
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    fn use_neon_batch(batch: &mut DstFrames) {
+        let worker = &mut batch.workers[0];
+        worker.many = Some(neon::Many);
+        worker.decoders.resize_with(neon::LANES, || DstDecoder::new(batch.channels, batch.frame_len));
+    }
+
     /// Frames decoded several at a time come out as they do one by one, whatever they are: in
     /// segments or not, cut short, too long, plain DSD or nonsense.
     #[test]
@@ -1572,6 +1670,8 @@ pub(crate) mod tests {
             let frame_len = 1200;
             let mut one = DstDecoder::new(channels, frame_len);
             let mut together = [DstFrames::new(channels, frame_len), DstFrames::new(channels, frame_len)];
+            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            use_neon_batch(&mut together[1]);
             #[cfg(target_arch = "x86_64")]
             if let Some(many) = &mut together[1].workers[0].many {
                 many.wide = false;

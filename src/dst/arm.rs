@@ -14,12 +14,13 @@
 //!   x14, x17                groups left; where the next finished bytes go
 //!   w20 to w25              the newest bits of channels 0 to 5
 //!   x26 to x30, x19         their `Tables::near1`
-//!   w15, w16                the size of the largest prediction `p` tells apart; 128
+//!   x15, x16                stereo probabilities or their table addresses
+//!                           (other layouts use the clamp limit and table offset)
 //!   w4                      the probability for the bit that comes next
 //!   x1 to x3, x5, x6        scratch: the prediction's, the decoder's
 //!   x7, x8, v0 to v7        scratch: the sums'
 
-use super::{ChanWork, Work, AC_HISMAX, AC_TOP, GROUP, LAGS, NEAR, SPILL, WINDOW};
+use super::{ChanWork, ProbabilityTable, Work, AC_HISMAX, AC_TOP, GROUP, LAGS, NEAR, SPILL, WINDOW};
 use std::arch::naked_asm;
 use std::mem::{offset_of, size_of};
 
@@ -32,7 +33,7 @@ use std::mem::{offset_of, size_of};
 pub(super) struct Tables {
     near0: [i16; 256],
     near1: [i16; 256],
-    p: [u32; AC_HISMAX],
+    pub(super) p: [u32; AC_HISMAX],
 }
 
 impl Tables {
@@ -90,6 +91,14 @@ macro_rules! row {
     };
 }
 
+// In stereo x15 and x16 point straight at the expanded probability tables.
+// A fixed table still has a separate value for each channel.
+macro_rules! probability {
+    (0) => { "15" };
+    (1) => { "16" };
+    ($n:tt) => { "0" }; // Never assembled for more than two channels.
+}
+
 /// A bit of a channel; `$n` and `$k` are the channel and the step of the group of the bit after
 /// it. The strings are the additions, in five parts.
 macro_rules! bit {
@@ -127,15 +136,28 @@ macro_rules! bit {
             "adc ", newest!($n), ", ", newest!($n), ", ", newest!($n), "\n",
             $s3,
             "lsl x9, x9, x6\n",
-            "cneg w3, w3, hs\n",
+            ".if !{fixed}\ncneg w3, w3, hs\n.endif\n",
             "lsl x10, x10, x6\n",
             // and its size gives the probability that it is wrong.
+            ".if {fixed}\n",
+            "sub x11, x11, x6\n",
+            ".if {stereo}\n",
+            "mov w4, w", probability!($n), "\n",
+            ".else\n",
+            "ldr w4, [", tables!($n), ", #512]\n",
+            ".endif\n",
+            ".elseif {stereo}\n",
+            "sub x11, x11, x6\n",
+            "lsr w3, w3, #3\n",
+            "ldr w4, [x", probability!($n), ", w3, uxtw #2]\n",
+            ".else\n",
             "cmp w3, w15\n",
             "sub x11, x11, x6\n",
             "csel w3, w3, w15, lo\n",
             "orr w3, w16, w3, lsr #3\n",
-            $s4,
             "ldr w4, [", tables!($n), ", w3, uxtw #2]\n",
+            ".endif\n",
+            $s4,
         )
     };
 }
@@ -159,10 +181,10 @@ macro_rules! part {
     (bit $c:tt $n:tt $k:tt {add2 $s:tt}) => { part!(add $c $n $k "") };
     (add $c:tt $n:tt $k:tt $start:expr) => {
         bit!($c, $n, $k, $start,
-            "ldp q0, q1, [x7], #32\nldp q4, q5, [x8]\n",
-            "ldp q2, q3, [x7], #32\nldp q6, q7, [x8, #32]\n",
-            "add v0.8h, v0.8h, v4.8h\nadd v1.8h, v1.8h, v5.8h\nadd v2.8h, v2.8h, v6.8h\nadd v3.8h, v3.8h, v7.8h\n",
-            "stp q0, q1, [x8], #64\nstp q2, q3, [x8, #-32]\n"
+            ".if !{short}\nldp q0, q1, [x7], #32\nldp q4, q5, [x8]\n.endif\n",
+            ".if !{short}\nldp q2, q3, [x7], #32\nldp q6, q7, [x8, #32]\n.endif\n",
+            ".if !{short}\nadd v0.8h, v0.8h, v4.8h\nadd v1.8h, v1.8h, v5.8h\nadd v2.8h, v2.8h, v6.8h\nadd v3.8h, v3.8h, v7.8h\n.endif\n",
+            ".if !{short}\nstp q0, q1, [x8], #64\nstp q2, q3, [x8, #-32]\n.endif\n"
         )
     };
     // Nothing has been added to the last eight sums yet.
@@ -180,7 +202,7 @@ macro_rules! part {
 macro_rules! groups {
     ($name:ident, $n:literal: ($($c:tt)*) $([$($part:tt)*])*) => {
         #[unsafe(naked)]
-        unsafe extern "C" fn $name(work: *mut Work) {
+        unsafe extern "C" fn $name<const SHORT: bool, const FIXED: bool>(work: *mut Work, stereo: *const ProbabilityTable<u32>) {
             naked_asm!(
                 concat!(
                     "stp x29, x30, [sp, #-96]!\n",
@@ -196,6 +218,7 @@ macro_rules! groups {
                     "ldr x13, [x0, #{at}]\n",
                     "ldr x14, [x0, #{groups}]\n",
                     "add x13, x0, x13, lsl #1\n",
+                    ".if {stereo}\nmov x7, x1\n.endif\n",
                     "mov w15, #504\n",
                     "mov w16, #128\n",
                     "mov w2, #{size}\n",
@@ -224,6 +247,16 @@ macro_rules! groups {
                     "csel w3, w3, w15, lo\n",
                     "orr w3, w16, w3, lsr #3\n",
                     "ldr w4, [x26, w3, uxtw #2]\n",
+                    ".if {stereo} && {fixed}\n",
+                    "mov w15, w4\n",
+                    "ldr w16, [x27, #512]\n",
+                    ".elseif {stereo}\n",
+                    // x1 was scratch during the first prediction. Recover the
+                    // argument saved in x7 before starting the loop.
+                    "mov x15, x7\n",
+                    "add x16, x7, #({stride} >> 12), lsl #12\n",
+                    "add x16, x16, #({stride} & 0xfff)\n",
+                    ".endif\n",
                     ".p2align 5\n",
                     "2:\n",
                     $(part!($($part)*),)*
@@ -258,6 +291,10 @@ macro_rules! groups {
                     "ldp x29, x30, [sp], #96\n",
                     "ret\n",
                 ),
+                stride = const size_of::<ProbabilityTable<u32>>(),
+                short = const SHORT as u8,
+                fixed = const FIXED as u8,
+                stereo = const ($n == 2) as u8,
                 a = const offset_of!(Work, a),
                 valid = const offset_of!(Work, valid),
                 next = const offset_of!(Work, next),
@@ -334,6 +371,7 @@ pub(super) const MARGIN: usize = 32;
 /// window. `work.next` is at or before `work.last`, both are in one buffer, and that has
 /// `MARGIN` bytes from `last` on. `work.valid` is below 64. `work.out` has room for `N` bytes
 /// for every group that ends a byte. `work.rows` are those of the channels' filters.
+/// For stereo, `work.stereo` holds both expanded probability tables.
 pub(super) unsafe fn decode_groups<const N: usize>(work: &mut Work) {
     // The numbers written into the code above.
     const {
@@ -344,18 +382,32 @@ pub(super) unsafe fn decode_groups<const N: usize>(work: &mut Work) {
     };
     debug_assert!(work.groups > 0 && work.at as usize % GROUP == 0 && work.at as usize + work.groups as usize * GROUP <= WINDOW);
     debug_assert!(work.valid < 64 && work.next <= work.last);
-    // Safety: as the caller promises.
+    let short = work.ch[0].far == 16;
+    let fixed = work.ch[..N].iter().all(|c| c.fixed);
+    assert!(N != 2 || work.stereo.len() == 2);
+    macro_rules! run {
+        ($groups:ident) => {{
+            let tables = work.stereo.as_ptr();
+            match (short, fixed) {
+                (true, true) => $groups::<true, true>(work, tables),
+                (true, false) => $groups::<true, false>(work, tables),
+                (false, true) => $groups::<false, true>(work, tables),
+                (false, false) => $groups::<false, false>(work, tables),
+            }
+        }};
+    }
+    // Keep the A55 schedule for the full, varying case.
     unsafe {
         match N {
-            2 => groups_2(work),
-            3 if work.small => small::groups_3(work),
-            4 if work.small => small::groups_4(work),
-            5 if work.small => small::groups_5(work),
-            6 if work.small => small::groups_6(work),
-            3 => groups_3(work),
-            4 => groups_4(work),
-            5 => groups_5(work),
-            6 => groups_6(work),
+            2 => run!(groups_2),
+            3 if work.small && !short && !fixed => small::groups_3(work),
+            4 if work.small && !short && !fixed => small::groups_4(work),
+            5 if work.small && !short && !fixed => small::groups_5(work),
+            6 if work.small && !short && !fixed => small::groups_6(work),
+            3 => run!(groups_3),
+            4 => run!(groups_4),
+            5 => run!(groups_5),
+            6 => run!(groups_6),
             _ => unreachable!(),
         }
     }

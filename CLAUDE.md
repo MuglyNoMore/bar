@@ -270,17 +270,23 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 | Part | Rust, all processors | x86-64 | ARM |
 |---|---|---|---|
 | Bit loop | Newest 16 bits from tables, the rest summed ahead from `Rows` | Assembly, AVX2: adds a row every fourth bit | Assembly, 32-bit multiplications; an order of its own for small cores from 3 channels on ([small.rs](src/dst/arm/small.rs)) |
-| Several frames | One by one | Four in one AVX2 vector, eight in two or one AVX-512 vector (two halves for mono) ([many.rs](src/dst/many.rs)) | One by one |
+| Several frames | One by one | Four in one AVX2 vector, eight in two or one AVX-512 vector (two halves for mono) ([many.rs](src/dst/many.rs)) | Single frames by default, four with `BARFOO_DST=neon4` ([neon.rs](src/dst/neon.rs)) |
 
 - A change of filter replays the last 128 bits from the output, leaving the newest four for the bit loop. No separate sample history.
+- Portable Rust expands the probability tables for mono and stereo. From three channels up it uses a shorter loop
+  when every filter in the frame has at most 32 taps.
+- Both ARM assembly loops skip the unused sums for frames with at most 32 taps throughout. They use fixed probabilities
+  when each channel has a constant table for the current stretch. ARM64 also expands varying stereo probabilities.
+- Four-frame NEON is experimental. It needs four coded frames with valid headers per batch. With fewer it reuses the
+  parsed headers for single-frame decoding. Enabling it replaces the usual ARM playback thread splitting.
 - On x86-64 the bit loop rounds filter lengths up to 16, 64 or 128 taps and skips the rest. Batches also have 32- and 96-tap paths.
   Mono batches update all 128 taps and keep that length across probability changes.
-- Three or four coded frames use four lanes. With three frames and more than two channels, use them only for filters up to 32 taps
+- On x86-64, three or four coded frames use four lanes. With three frames and more than two channels, use them only for filters up to 32 taps
   throughout. Five through eight frames use eight lanes, with the same short-filter restriction for five on AVX2 with four or more channels.
-- In batches, `add_rows` advances the predictions in place. Each vector reads eight sums ahead of where it writes.
+- In x86-64 batches, `add_rows` advances the predictions in place. Each vector reads eight sums ahead of where it writes.
 - For one frame of mono or stereo, x86-64 assembly keeps constant probabilities in registers and indexes varying ones directly by
   prediction magnitude. The sum of absolute filter coefficients bounds how far to repeat the last probability.
-- In batches, each channel skips lookups when all its lanes have constant tables. The other lookups read two 32-bit entries
+- In x86-64 batches, each channel skips lookups when all its lanes have constant tables. The other lookups read two 32-bit entries
   at once and the multiplication uses only the first.
 - Ported from libdstdec. `DstFrames` is what playback, the converter and the DSF stream use.
 - `cargo test dst::` compares all versions with fixed checksums. `barfoo dstbench <sacd.iso> [frames] [stereo|multi]` times real frames;
