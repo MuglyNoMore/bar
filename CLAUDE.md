@@ -270,14 +270,17 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 | Part | Rust, all processors | x86-64 | ARM |
 |---|---|---|---|
 | Bit loop | Newest 16 bits from tables, the rest summed ahead from `Rows` | Assembly, AVX2: adds a row every fourth bit | Assembly, 32-bit multiplications; an order of its own for small cores from 3 channels on ([small.rs](src/dst/arm/small.rs)) |
-| Several frames | One by one | Eight at once, in two AVX2 vectors or one AVX-512 vector (two halves for mono) ([many.rs](src/dst/many.rs)) | One by one |
+| Several frames | One by one | Four in one AVX2 vector, eight in two or one AVX-512 vector (two halves for mono) ([many.rs](src/dst/many.rs)) | One by one |
 
 - A change of filter replays the last 128 bits from the output, leaving the newest four for the bit loop. No separate sample history.
-- On x86-64 the bit loop rounds filter lengths up to 16, 64 or 128 taps and skips the rest. Eight frames at once also have 32- and 96-tap paths.
+- On x86-64 the bit loop rounds filter lengths up to 16, 64 or 128 taps and skips the rest. Batches also have 32- and 96-tap paths.
   Mono batches update all 128 taps and keep that length across probability changes.
-- In eight-frame batches, `add_rows` advances the predictions in place. Each vector reads eight sums ahead of where it writes.
-- Mono and stereo assembly keep constant probabilities in registers. For eight frames, each channel skips lookups when all its lanes have
-  constant tables. The other lookups read two 32-bit entries at once and the multiplication uses only the first.
+- Three or four coded frames use four lanes. With three frames and more than two channels, use them only for filters up to 32 taps
+  throughout. Five through eight frames use eight lanes, with the same short-filter restriction for five on AVX2 with four or more channels.
+- In batches, `add_rows` advances the predictions in place. Each vector reads eight sums ahead of where it writes.
+- Mono and stereo assembly keep constant probabilities in registers.
+- In batches, each channel skips lookups when all its lanes have constant tables. The other lookups read two 32-bit entries
+  at once and the multiplication uses only the first.
 - Ported from libdstdec. `DstFrames` is what playback, the converter and the DSF stream use.
 - `cargo test dst::` compares all versions with fixed checksums. `barfoo dstbench <sacd.iso> [frames] [stereo|multi]` times real frames;
   its MD5 must not change.

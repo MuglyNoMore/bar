@@ -11,7 +11,7 @@
 //! lookup tables, and what the 112 before them come to is added up beforehand, four bits at a
 //! time (`Rows`), while the CPU waits for the arithmetic decoder. The loop is in assembly for
 //! x86-64 with AVX2, 64-bit ARM and 32-bit ARM with NEON, and in portable Rust.
-//! Where several frames are wanted, `DstFrames` does eight at once on x86 CPUs (`many`).
+//! Where several frames are wanted, `DstFrames` does four or eight at once on x86 CPUs (`many`).
 //! `dstbench` in main.rs times them.
 
 #[cfg(target_arch = "aarch64")]
@@ -710,8 +710,8 @@ impl Worker {
     /// `decode` for no more than there are decoders.
     fn decode_some(&mut self, frames: &[impl AsRef<[u8]>], out: &mut [Result<Vec<u8>>]) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(many) = self.many.as_mut().filter(|m| frames.len() >= m.minimum(self.decoders[0].channels)) {
-            let minimum = many.minimum(self.decoders[0].channels);
+        if let Some(many) = self.many.as_mut().filter(|_| frames.len() >= many::MINIMUM) {
+            let channels = self.decoders[0].channels;
             let mut ready: Vec<many::Frame> = Vec::with_capacity(frames.len());
             for ((dst, frame), out) in self.decoders.iter_mut().zip(frames).zip(out) {
                 let start = out.as_mut().map_or(Ok(None), |bytes| dst.begin(frame.as_ref(), bytes));
@@ -723,7 +723,7 @@ impl Worker {
             }
             // Plain DSD and failed headers need no arithmetic decoding. If too few
             // frames remain, use the single-frame loop with the headers already read.
-            if ready.len() >= minimum {
+            if many.worthwhile(channels, &ready) {
                 many.decode(&mut ready);
             } else {
                 for (dst, start, bytes) in ready {
@@ -1466,8 +1466,62 @@ pub(crate) mod tests {
             let mut expected = vec![0; 256];
             one.decode_with(&w.bytes, &mut expected, Tier::Plain).unwrap();
             for batch in &mut together {
-                for got in batch.decode(&[&w.bytes; many::LANES]) {
-                    assert!(got.unwrap() == expected, "order {order}");
+                let frames = [&w.bytes; many::LANES];
+                for count in [many::LANES, 4] {
+                    for got in batch.decode(&frames[..count]) {
+                        assert!(got.unwrap() == expected, "order {order}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A partial batch can cross the break-even point in either direction
+    /// when a filter changes or a header turns out to contain no coded data.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn partial_batches() {
+        let mut random = Random(0x728c_47fb_6913_80aa);
+        for channels in 1..=MAX_CHANNELS {
+            let mut one = DstDecoder::new(channels, 256);
+            let n = many::MINIMUM;
+            let mut frames = Vec::new();
+            for lane in 0..=n {
+                let mut w = Writer::default();
+                w.put(0b111111, 6); // One filter and one probability table, shared.
+                w.put(0, channels as u32);
+                let order = if lane == n { 33 } else { 32 };
+                w.put(order - 1, SIZE_CODEDPREDORDER);
+                w.put(0, 1);
+                for _ in 0..order {
+                    w.put(random.next() as u32, SIZE_PREDCOEF);
+                }
+                w.put(1, AC_HISBITS);
+                w.put(0, 1);
+                w.put(0, AC_BITS - 1);
+                w.put(127, AC_BITS - 1);
+                w.put(0, 1);
+                w.bytes.extend((0..one.frame_bytes()).map(|_| random.next() as u8));
+                frames.push(w.bytes);
+            }
+            frames.insert(1, vec![0; one.frame_bytes() + 1]);
+            frames.insert(2, vec![0xff]);
+            for wide in [true, false] {
+                let mut batch = DstFrames::new(channels, 256);
+                let Some(many) = &mut batch.workers[0].many else { return };
+                many.wide &= wide;
+                // Three short filters, two, three with a longer filter, then all four.
+                for group in [&frames[..n + 2], &frames[1..n + 2], &frames[1..], &frames[..]] {
+                    for (frame, got) in group.iter().zip(batch.decode(group)) {
+                        let mut expected = vec![0; one.frame_bytes()];
+                        let result = one.decode_with(frame, &mut expected, Tier::Plain);
+                        if frame.len() == 1 {
+                            assert_eq!(result.unwrap_err().to_string(), got.unwrap_err().to_string());
+                        } else {
+                            result.unwrap();
+                            assert!(got.unwrap() == expected, "{channels} channels");
+                        }
+                    }
                 }
             }
         }

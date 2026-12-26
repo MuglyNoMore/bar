@@ -1,7 +1,7 @@
-//! Eight frames at once, for x86-64 CPUs with AVX2.
+//! Four or eight frames at once, for x86-64 CPUs with AVX2.
 //!
 //! Each bit of a frame waits for the one before it to come out of the arithmetic decoder, but
-//! frames don't depend on each other. So the decoders of eight frames sit side by side in
+//! frames don't depend on each other. So the decoders of several frames sit side by side in
 //! vectors, a lane each, and every instruction does its work for all of them.
 //!
 //! The prediction is made as in `stretch`, a group of bits at a time, but with groups of eight:
@@ -11,26 +11,32 @@
 //! bit is added to the predictions that are left of it by multiplying: those are few, and the
 //! same for all lanes.
 //!
-//! The arithmetic decoders fit in one AVX-512 vector. With two AVX2 vectors the numbers
-//! are one place lower than in `Ac`, since AVX2 only compares signed ones.
+//! Four frames fit in one AVX2 vector. Eight use two, or one AVX-512 vector.
+//! With 256-bit vectors the numbers are one place lower than in `Ac`, since
+//! AVX2 only compares signed ones.
 
 use super::{DstDecoder, Start, AC_HISMAX, AC_QSTEP, LAGS, MAX_CHANNELS, PADDING};
 use std::arch::x86_64::*;
 
-/// How many frames.
+/// Maximum number of frames.
 pub(super) const LANES: usize = 8;
+/// Below this point even the four-lane loop has too little work.
+pub(super) const MINIMUM: usize = 3;
 /// Bits in a group: a byte.
 const GROUP: usize = 8;
-/// The lanes of the 16-bit vectors that are in the first and the second 64-bit vector. In this
-/// order it takes the fewest instructions to go from the one kind to the other.
-const ORDER: [[usize; 4]; 2] = [[0, 1, 4, 5], [2, 3, 6, 7]];
+/// Map the 16-bit lanes to the two vectors of 64-bit numbers. With four
+/// active lanes only the first vector is used. With eight, interleaving
+/// the pairs saves a shuffle when narrowing the comparison results.
+const fn order(n: usize) -> [[usize; 4]; 2] {
+    if n == 4 { [[0, 1, 2, 3], [4, 5, 6, 7]] } else { [[0, 1, 4, 5], [2, 3, 6, 7]] }
+}
 /// The interval's highest bit with signed comparisons.
 const TOP: u32 = 62;
 
 /// For mono the next prediction immediately needs the bit just decoded. Keeping
 /// the two halves separate is faster there, even when AVX-512 is available.
-const fn full_width(wide: bool, channels: usize) -> bool {
-    wide && channels > 1
+const fn full_width(wide: bool, channels: usize, lanes: usize) -> bool {
+    wide && channels > 1 && lanes == LANES
 }
 
 /// What four bits, the newest lowest, add to the predictions from the next bit's on. Each row is
@@ -120,14 +126,16 @@ impl Many {
         })
     }
 
-    /// Break-even batch size. The single-frame loop can overlap more of the
-    /// predictions as the channel count grows.
-    pub(super) fn minimum(&self, channels: usize) -> usize {
-        match channels {
-            1 | 2 => 4,
-            3 => 5,
-            _ if self.wide => 5,
-            _ => 6,
+    /// Examine the filters only for partial batches near the break-even point.
+    /// Three multichannel frames leave one lane idle. Five leave three idle,
+    /// which matters most with two AVX2 vectors and many channels.
+    pub(super) fn worthwhile(&self, channels: usize, frames: &[Frame]) -> bool {
+        let short = || frames.iter().all(|(dst, _, _)| dst.last_orders().iter().all(|&order| order <= 32));
+        match frames.len() {
+            n if n < MINIMUM => false,
+            3 if channels > 2 => short(),
+            5 if !self.wide && channels >= 4 => short(),
+            _ => true,
         }
     }
 
@@ -138,7 +146,8 @@ impl Many {
         assert!((1..=LANES).contains(&frames.len()) && (1..=MAX_CHANNELS).contains(&channels));
         self.spare.resize(total, 0);
         let mut lanes = Lanes { a: [0; LANES], v: [0; LANES], valid: [0; LANES], next: [0; LANES], last: [0; LANES], out: [self.spare.as_mut_ptr(); LANES] };
-        let down = u32::from(!full_width(self.wide, channels));
+        let active = if frames.len() <= 4 { 4 } else { LANES };
+        let down = u32::from(!full_width(self.wide, channels, active));
         let rows = &mut self.rows[..frames.len()];
         for lane in 0..LANES {
             // Lanes left over do the first frame again and share its filter rows.
@@ -173,9 +182,11 @@ impl Many {
             ($($n:literal)*) => {
                 // Safety: `new` has found the features. Every `out` has room for the frame, and
                 // every `next` is in a buffer with eight bytes from `last` on.
-                match channels {
-                    $($n if self.wide => unsafe { run_avx512::<$n>(&mut self.work, rows, &decoders, lanes) },
-                      $n => unsafe { run_avx2::<$n>(&mut self.work, rows, &decoders, lanes) },)*
+                match (channels, active, self.wide) {
+                    $(($n, 4, true) => unsafe { run_avx512::<$n, 4>(&mut self.work, rows, &decoders, lanes) },
+                      ($n, 4, false) => unsafe { run_avx2::<$n, 4>(&mut self.work, rows, &decoders, lanes) },
+                      ($n, LANES, true) => unsafe { run_avx512::<$n, LANES>(&mut self.work, rows, &decoders, lanes) },
+                      ($n, LANES, false) => unsafe { run_avx2::<$n, LANES>(&mut self.work, rows, &decoders, lanes) },)*
                     _ => unreachable!(),
                 }
             };
@@ -245,11 +256,11 @@ impl Work {
 // Nothing below has a closure with vector instructions in it: the compiler doesn't always put
 // those in place, and one call for every bit halves the speed.
 
-/// Two vectors of the lanes' numbers, in `ORDER`.
+/// Pack the numbers in the same order as the probability loads.
 macro_rules! in_order {
-    ($x:expr) => {{
+    ($x:expr, $n:expr) => {{
         let x: &[i64; LANES] = $x;
-        let [[a, b, c, d], [e, f, g, h]] = ORDER;
+        let [[a, b, c, d], [e, f, g, h]] = order($n);
         [_mm256_setr_epi64x(x[a], x[b], x[c], x[d]), _mm256_setr_epi64x(x[e], x[f], x[g], x[h])]
     }};
 }
@@ -262,7 +273,7 @@ macro_rules! from_four {
     }};
 }
 
-/// The arithmetic decoders, in `ORDER`: as in `Ac`, and the addresses of the code's next byte
+/// The arithmetic decoders, in `order`: as in `Ac`, and the addresses of the code's next byte
 /// and of the last place to read eight from.
 struct State {
     a: [__m256i; 2],
@@ -288,8 +299,8 @@ struct Group<const C: usize> {
 /// # Safety
 /// As for `run`.
 #[target_feature(enable = "avx2")]
-unsafe fn run_avx2<const C: usize>(work: &mut Work, rows: &[Vec<Rows>], decoders: &[&DstDecoder; LANES], lanes: Lanes) {
-    unsafe { run::<C, false>(work, rows, decoders, lanes) };
+unsafe fn run_avx2<const C: usize, const N: usize>(work: &mut Work, rows: &[Vec<Rows>], decoders: &[&DstDecoder; LANES], lanes: Lanes) {
+    unsafe { run::<C, false, N>(work, rows, decoders, lanes) };
 }
 
 /// `run` for CPUs with AVX-512.
@@ -297,16 +308,23 @@ unsafe fn run_avx2<const C: usize>(work: &mut Work, rows: &[Vec<Rows>], decoders
 /// # Safety
 /// As for `run`.
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512cd,avx512vl")]
-unsafe fn run_avx512<const C: usize>(work: &mut Work, rows: &[Vec<Rows>], decoders: &[&DstDecoder; LANES], lanes: Lanes) {
-    unsafe { run::<C, true>(work, rows, decoders, lanes) };
+unsafe fn run_avx512<const C: usize, const N: usize>(work: &mut Work, rows: &[Vec<Rows>], decoders: &[&DstDecoder; LANES], lanes: Lanes) {
+    unsafe { run::<C, true, N>(work, rows, decoders, lanes) };
 }
 
 /// # Safety
 /// The CPU has AVX2 and, with `WIDE`, the parts of AVX-512 that `Many::new` asks for.
 /// Every lane's `out` has room for a frame, and its `next` is in a buffer with eight bytes from `last` on. The decoders have `C` channels.
 #[inline(always)]
-unsafe fn run<const C: usize, const WIDE: bool>(work: &mut Work, rows: &[Vec<Rows>], decoders: &[&DstDecoder; LANES], lanes: Lanes) {
-    let mut s = State { a: in_order!(&lanes.a), v: in_order!(&lanes.v), valid: in_order!(&lanes.valid), next: in_order!(&lanes.next), last: in_order!(&lanes.last) };
+unsafe fn run<const C: usize, const WIDE: bool, const N: usize>(work: &mut Work, rows: &[Vec<Rows>], decoders: &[&DstDecoder; LANES], lanes: Lanes) {
+    const { assert!(N == 4 || N == LANES) };
+    let mut s = State {
+        a: in_order!(&lanes.a, N),
+        v: in_order!(&lanes.v, N),
+        valid: in_order!(&lanes.valid, N),
+        next: in_order!(&lanes.next, N),
+        last: in_order!(&lanes.last, N),
+    };
     let even = work.even[..C].iter().flatten().max().unwrap().div_ceil(GROUP);
     work.last = [[0xaa; LANES]; MAX_CHANNELS];
     let mut change = 0;
@@ -318,11 +336,11 @@ unsafe fn run<const C: usize, const WIDE: bool>(work: &mut Work, rows: &[Vec<Row
             // In mono the very next bit needs this prediction. Select the
             // constant-table loop here to keep the test out of each bit.
             if byte < even {
-                group::<C, true, WIDE, false>(work, &mut s, &lanes.out, byte);
+                group::<C, true, WIDE, false, N>(work, &mut s, &lanes.out, byte);
             } else if C == 1 && work.constant[0] {
-                group::<C, false, WIDE, true>(work, &mut s, &lanes.out, byte);
+                group::<C, false, WIDE, true, N>(work, &mut s, &lanes.out, byte);
             } else {
-                group::<C, false, WIDE, false>(work, &mut s, &lanes.out, byte);
+                group::<C, false, WIDE, false, N>(work, &mut s, &lanes.out, byte);
             }
         }
     }
@@ -335,12 +353,12 @@ unsafe fn run<const C: usize, const WIDE: bool>(work: &mut Work, rows: &[Vec<Row
 /// # Safety
 /// As for `run`, with `byte` below the frame's length.
 #[inline(always)]
-unsafe fn group<const C: usize, const EVEN: bool, const WIDE: bool, const FIXED: bool>(work: &mut Work, s: &mut State, out: &[*mut u8; LANES], byte: usize) {
+unsafe fn group<const C: usize, const EVEN: bool, const WIDE: bool, const FIXED: bool, const N: usize>(work: &mut Work, s: &mut State, out: &[*mut u8; LANES], byte: usize) {
     let zero = _mm_setzero_si128();
     let mut g = Group::<C> { byte, predictions: [[zero; GROUP]; C], bits: [zero; C], rows: [[[std::ptr::null(); 2]; LANES]; C] };
     for ch in 0..C {
         let mut lanes = [zero; LANES];
-        for lane in 0..LANES {
+        for lane in 0..N {
             let bits = work.last[ch][lane] as usize;
             // Safety: the rows are as `set_tables` left them, and the predictions
             // inside the sums. The older bits' row is due four places further on.
@@ -355,19 +373,19 @@ unsafe fn group<const C: usize, const EVEN: bool, const WIDE: bool, const FIXED:
         g.predictions[ch] = transpose(lanes);
     }
     unsafe {
-        step::<C, EVEN, 0, WIDE, FIXED>(work, s, &mut g);
-        step::<C, EVEN, 1, WIDE, FIXED>(work, s, &mut g);
-        step::<C, EVEN, 2, WIDE, FIXED>(work, s, &mut g);
-        step::<C, EVEN, 3, WIDE, FIXED>(work, s, &mut g);
-        step::<C, EVEN, 4, WIDE, FIXED>(work, s, &mut g);
-        step::<C, EVEN, 5, WIDE, FIXED>(work, s, &mut g);
-        step::<C, EVEN, 6, WIDE, FIXED>(work, s, &mut g);
-        step::<C, EVEN, 7, WIDE, FIXED>(work, s, &mut g);
+        step::<C, EVEN, 0, WIDE, FIXED, N>(work, s, &mut g);
+        step::<C, EVEN, 1, WIDE, FIXED, N>(work, s, &mut g);
+        step::<C, EVEN, 2, WIDE, FIXED, N>(work, s, &mut g);
+        step::<C, EVEN, 3, WIDE, FIXED, N>(work, s, &mut g);
+        step::<C, EVEN, 4, WIDE, FIXED, N>(work, s, &mut g);
+        step::<C, EVEN, 5, WIDE, FIXED, N>(work, s, &mut g);
+        step::<C, EVEN, 6, WIDE, FIXED, N>(work, s, &mut g);
+        step::<C, EVEN, 7, WIDE, FIXED, N>(work, s, &mut g);
     }
     for ch in 0..C {
         let bits: [u16; LANES] = unsafe { std::mem::transmute(_mm_and_si128(g.bits[ch], _mm_set1_epi16(0xff))) };
         work.last[ch] = bits;
-        for lane in 0..LANES {
+        for lane in 0..N {
             // Safety: the byte is in the frame.
             unsafe { *out[lane].add(byte * C + ch) = bits[lane] as u8 };
         }
@@ -379,10 +397,10 @@ unsafe fn group<const C: usize, const EVEN: bool, const WIDE: bool, const FIXED:
 /// # Safety
 /// As for `group`.
 #[inline(always)]
-unsafe fn step<const C: usize, const EVEN: bool, const K: usize, const WIDE: bool, const FIXED: bool>(work: &mut Work, s: &mut State, g: &mut Group<C>) {
+unsafe fn step<const C: usize, const EVEN: bool, const K: usize, const WIDE: bool, const FIXED: bool, const N: usize>(work: &mut Work, s: &mut State, g: &mut Group<C>) {
     for ch in 0..C {
         if (K * C + ch) % 6 == 0 {
-            unsafe { refill::<C, WIDE>(s) };
+            unsafe { refill::<C, WIDE, N>(s) };
         }
         let prediction = g.predictions[ch][K];
         let size = _mm_srli_epi16(_mm_abs_epi16(prediction), AC_QSTEP as i32);
@@ -390,18 +408,18 @@ unsafe fn step<const C: usize, const EVEN: bool, const K: usize, const WIDE: boo
         let tables = &work.p[ch];
         let p = if EVEN {
             let mut p = [128 << 24; LANES];
-            for lane in 0..LANES {
+            for lane in 0..N {
                 if g.byte * GROUP + K >= work.even[ch][lane] {
                     p[lane] = tables[lane][index[lane] as usize] as i64;
                 }
             }
-            in_order!(&p)
+            in_order!(&p, N)
         } else if FIXED || (C > 1 && work.constant[ch]) {
-            in_order!(&work.fixed[ch])
+            in_order!(&work.fixed[ch], N)
         } else {
             macro_rules! p {
                 ($half:literal, $i:literal) => {{
-                    let lane = ORDER[$half][$i];
+                    let lane = order(N)[$half][$i];
                     tables[lane].as_ptr().add(index[lane] as usize).cast::<f64>()
                 }};
             }
@@ -415,10 +433,10 @@ unsafe fn step<const C: usize, const EVEN: bool, const K: usize, const WIDE: boo
                 ]
             }
         };
-        let right = if full_width(WIDE, C) {
+        let right = if full_width(WIDE, C, N) {
             unsafe { bit_512(s, p) }
         } else {
-            unsafe { bit_256::<WIDE>(s, p) }
+            unsafe { bit_256::<WIDE, N>(s, p) }
         };
         // All ones for a 1. The sign says what was predicted, a 0 if negative, and that holds where
         // `right` is all ones.
@@ -436,7 +454,11 @@ unsafe fn step<const C: usize, const EVEN: bool, const K: usize, const WIDE: boo
             // rebuilds the sums, so shorter filters can leave the tail alone.
             // The lanes are independent. Updating them in reverse order is
             // faster in the AVX2 mono loop on Zen 4.
-            let lane = if C == 1 && !WIDE { LANES - 1 - K } else { K };
+            // Four lanes advance one lane every other bit.
+            if N == 4 && K % 2 == 1 {
+                continue;
+            }
+            let lane = if N == 4 { K / 2 } else if C == 1 && !WIDE { LANES - 1 - K } else { K };
             let sums = &mut work.sums[ch][lane];
             let rows = g.rows[ch][lane];
             // Mono is faster without the length test. Keep the same extent
@@ -461,16 +483,16 @@ unsafe fn step<const C: usize, const EVEN: bool, const K: usize, const WIDE: boo
 /// # Safety
 /// `next` is in a buffer with eight bytes from `last` on.
 #[inline(always)]
-unsafe fn refill<const C: usize, const WIDE: bool>(s: &mut State) {
+unsafe fn refill<const C: usize, const WIDE: bool, const N: usize>(s: &mut State) {
     let swap = _mm256_broadcastsi128_si256(_mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8));
-    for i in 0..2 {
+    for i in 0..N / 4 {
         let past = _mm256_cmpgt_epi64(s.next[i], s.last[i]);
         let from: [i64; 4] = unsafe { std::mem::transmute(_mm256_blendv_epi8(s.next[i], s.last[i], past)) };
         let from = [from[0] as usize as *const f64, from[1] as usize as _, from[2] as usize as _, from[3] as usize as _];
         // Safety: there are eight bytes from each.
         let code = unsafe { from_four!(from[0], from[1], from[2], from[3]) };
         let code = _mm256_shuffle_epi8(code, swap);
-        let code = if full_width(WIDE, C) { code } else { _mm256_srli_epi64(code, 1) };
+        let code = if full_width(WIDE, C, N) { code } else { _mm256_srli_epi64(code, 1) };
         s.v[i] = _mm256_or_si256(s.v[i], _mm256_srlv_epi64(code, s.valid[i]));
         let bytes = _mm256_srli_epi64(_mm256_sub_epi64(_mm256_set1_epi64x(63), s.valid[i]), 3);
         s.next[i] = _mm256_add_epi64(s.next[i], bytes);
@@ -485,7 +507,7 @@ unsafe fn refill<const C: usize, const WIDE: bool>(s: &mut State) {
 /// The CPU has the AVX-512 features checked in `Many::new`.
 #[inline(always)]
 unsafe fn bit_512(s: &mut State, p: [__m256i; 2]) -> __m128i {
-    // State and the table loads are in two halves. Joining them keeps the lanes in ORDER.
+    // State and the table loads are in two halves. Joining them keeps the lanes in the same order.
     unsafe {
         let a: __m512i = std::mem::transmute(s.a);
         let v: __m512i = std::mem::transmute(s.v);
@@ -504,16 +526,16 @@ unsafe fn bit_512(s: &mut State, p: [__m256i; 2]) -> __m128i {
         s.a = std::mem::transmute(_mm512_sllv_epi64(a, shift));
         s.v = std::mem::transmute(_mm512_sllv_epi64(v, shift));
         s.valid = std::mem::transmute(_mm512_sub_epi64(valid, shift));
-        // Undo ORDER by swapping the middle pairs of 16-bit lanes.
+        // Undo the interleaving by swapping the middle pairs of 16-bit lanes.
         _mm_shuffle_epi32::<0xd8>(_mm_movm_epi16(one))
     }
 }
 
-/// As above, in two halves with signed comparisons.
+/// As above, in one or two 256-bit vectors with signed comparisons.
 #[inline(always)]
-unsafe fn bit_256<const WIDE: bool>(s: &mut State, p: [__m256i; 2]) -> __m128i {
+unsafe fn bit_256<const WIDE: bool, const N: usize>(s: &mut State, p: [__m256i; 2]) -> __m128i {
     let mut ones = [_mm256_setzero_si256(); 2];
-    for i in 0..2 {
+    for i in 0..N / 4 {
         let a = s.a[i];
         // The interval's top four bits, rounded up by the fifth, as bits 27 to 30 of
         // a 32-bit number. Times the probability that is the split.
@@ -540,7 +562,10 @@ unsafe fn bit_256<const WIDE: bool>(s: &mut State, p: [__m256i; 2]) -> __m128i {
         ones[i] = one;
     }
     let ones = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(ones[0]), _mm256_castsi256_ps(ones[1]), 0x88));
-    _mm_packs_epi32(_mm256_castsi256_si128(ones), _mm256_extracti128_si256(ones, 1))
+    let bits = _mm_packs_epi32(_mm256_castsi256_si128(ones), _mm256_extracti128_si256(ones, 1));
+    // With one vector the middle pair came from the unused second
+    // vector. Move lanes 2 and 3 down beside 0 and 1.
+    if N == 4 { _mm_shuffle_epi32::<0xd8>(bits) } else { bits }
 }
 
 /// Add the last group's rows and advance the sums by one byte of DSD.
