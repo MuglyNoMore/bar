@@ -20,6 +20,7 @@ mod actions;
 mod artview;
 mod changes;
 mod channels;
+mod handover;
 mod search;
 mod dialogs;
 mod isoload;
@@ -1796,9 +1797,13 @@ fn context_model(read_only: bool) -> gio::Menu {
     menu
 }
 
-fn build(app: &gtk::Application) {
+/// `only`: there is certainly no other barfoo window, whose playlists these would be too.
+fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
     gtk::Window::set_default_icon_name(APP_ID);
     let db = Db::open().expect("open playlist database");
+    if only {
+        db.window_opens();
+    }
     let win = gtk::ApplicationWindow::builder()
         .application(app)
         .title("barfoo")
@@ -2028,15 +2033,7 @@ fn build(app: &gtk::Application) {
     }
     for (id, name) in lists {
         let tracks = ui.db.borrow().tracks(id).unwrap_or_default();
-        // "Open with" on Windows: the launcher puts the file in as a row before barfoo starts. A
-        // playlist file gives way to what it names.
-        let (lists, tracks): (Vec<Track>, Vec<Track>) = tracks.into_iter().partition(|t| crate::m3u::is_m3u(&t.path));
         ui.add_tab(id, &name, tracks);
-        if !lists.is_empty() {
-            let _ = ui.db.borrow_mut().remove_tracks(&lists.iter().map(|t| t.id).collect::<Vec<_>>());
-            let paths = lists.into_iter().map(|t| PathBuf::from(t.path)).collect();
-            ui.scans.borrow_mut().push(crate::scan::spawn(paths, id, ui.scan_tx.clone(), Some(ui.offer_tx.clone())));
-        }
     }
 
     let action = |name: &str, accel: &[&str], f: Box<dyn Fn(&Rc<Ui>)>| {
@@ -2252,6 +2249,9 @@ fn build(app: &gtk::Application) {
                 Ok(done) => eprintln!("barfoo: database: {done}"),
                 Err(e) => eprintln!("barfoo: database housekeeping: {e:#}"),
             }
+            if only {
+                db.window_closes();
+            }
             glib::Propagation::Proceed
         });
         // Also every few seconds, so a run stopped from the terminal keeps its place.
@@ -2280,6 +2280,7 @@ fn build(app: &gtk::Application) {
     ui.fill_details();
     win.present();
     ui.resume();
+    ui
 }
 
 const APP_ID: &str = "org.barfoo.Player";
@@ -2324,17 +2325,79 @@ fn install_desktop_entry() {
     }
 }
 
-pub fn run() {
+/// Start the window with these files and folders added ("Open with"). When barfoo is running already,
+/// they go to that one, and its window comes forward.
+pub fn run(files: &[PathBuf]) {
     #[cfg(windows)]
     leave_console();
+    #[cfg(windows)]
+    let (first, flags) = {
+        use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+        // The program just started may come to the front: pass that on to the one running.
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        match handover::begin(&crate::config::data_dir(), files, Duration::from_secs(30)) {
+            Ok(Some(first)) => (Some(first), gio::ApplicationFlags::NON_UNIQUE),
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("barfoo: can't tell whether barfoo is open already: {e}");
+                (None, gio::ApplicationFlags::NON_UNIQUE)
+            }
+        }
+    };
+    #[cfg(windows)]
+    let only = first.is_some();
+    // Elsewhere GTK sees to it that there is one.
+    #[cfg(not(windows))]
+    let (only, flags) = (true, gio::ApplicationFlags::empty());
     #[cfg(not(windows))]
     install_desktop_entry();
-    let app = gtk::Application::builder().application_id(APP_ID).build();
+    let app = gtk::Application::builder().application_id(APP_ID).flags(flags | gio::ApplicationFlags::HANDLES_OPEN).build();
     // Launching barfoo again activates the running copy: bring its window forward rather than
     // building a second one (which also tried to open the remote-control port twice).
-    app.connect_activate(|app| match app.windows().first() {
-        Some(w) => w.present(),
-        None => build(app),
+    let shown: Rc<RefCell<std::rc::Weak<Ui>>> = Rc::default();
+    let show = {
+        let shown = shown.clone();
+        move |app: &gtk::Application| -> Rc<Ui> {
+            let running = shown.borrow().upgrade().filter(|_| !app.windows().is_empty());
+            match running {
+                Some(ui) => {
+                    ui.win.present();
+                    ui
+                }
+                None => {
+                    let ui = build(app, only);
+                    shown.replace(Rc::downgrade(&ui));
+                    ui
+                }
+            }
+        }
+    };
+    let s = show.clone();
+    app.connect_activate(move |app| {
+        s(app);
     });
-    app.run_with_args::<&str>(&[]);
+    app.connect_open(move |app, files, _| {
+        show(app).add_paths(files.iter().filter_map(|f| f.path()).collect());
+    });
+    // Windows: with the files of the others that are being opened just now.
+    #[cfg(windows)]
+    let files: &[PathBuf] = {
+        let mut arriving = handover::Arriving::new(files);
+        let shown = shown.clone();
+        glib::timeout_add_local(Duration::from_millis(100), move || {
+            // Closing: left for the next barfoo.
+            let Some(ui) = shown.borrow().upgrade().filter(|ui| ui.win.is_visible()) else { return glib::ControlFlow::Continue };
+            if let Some(files) = first.as_ref().and_then(|f| f.take()) {
+                ui.win.present();
+                arriving.add(files);
+            }
+            if let Some(files) = arriving.ready() {
+                ui.add_paths(files);
+            }
+            glib::ControlFlow::Continue
+        });
+        &[]
+    };
+    let args: Vec<String> = std::iter::once("barfoo".to_string()).chain(files.iter().map(|f| f.to_string_lossy().into_owned())).collect();
+    app.run_with_args(&args);
 }

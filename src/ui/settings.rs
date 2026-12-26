@@ -255,6 +255,11 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
         add.connect_clicked(move |_| f.add(&w));
     }
     root.append(&add);
+    root.append(&heading("Playlists"));
+    let empty = gtk::CheckButton::with_label("Empty the playlists when barfoo closes");
+    empty.set_tooltip_text(Some("The playlists themselves stay, and no music file is touched"));
+    empty.set_active(ui.db.borrow().empties_on_close());
+    root.append(&empty);
     root.append(&heading("Remembered files"));
     root.append(&note("barfoo remembers what it read from each file you add, on this PC only, so adding it again is quick. Files that have changed are read again, and Refresh playlist always reads them."));
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -421,6 +426,7 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
             let s = Settings { library: folders.folders.borrow().clone(), device: dev, ..config::settings() };
             match config::save(&s) {
                 Ok(()) => {
+                    ui.db.borrow().set_empties_on_close(empty.is_active());
                     iso.save(&ui);
                     w.close();
                 }

@@ -64,6 +64,16 @@ and between the original Windows package and the current `barfoo-setup.exe`.
   The engine applies the trims in the ReplayGain stage in one rounding (`engine::scale`), so at 0 dB
   samples are untouched and playback stays bit-perfect. Settings are kept in `channels.gain`. Not
   applied to bitstream passthrough, DLNA or phone output (the button is greyed there).
+- **No separate launcher on Windows.** What `barfoo.exe`, the launcher, did is in barfoo itself, so `barfoo.exe` is
+  now the player:
+  - Files and folders can be named on the command line (`barfoo <paths...>`), and "Open with" uses that. They are added
+    to the current playlist the same way as with Add file(s), disc images and playlist files included.
+  - If barfoo is open already, the new one gives it the files and ends (`src/ui/handover.rs`: a locked file says who is
+    first, notes in `%LOCALAPPDATA%\barfoo\open` carry the names). GTK's own way needs D-Bus: under Wine it opened a
+    second window on the same playlists. Files opened together are added in order of name.
+  - Settings > Library > **Empty the playlists when barfoo closes** (`ui.empty_on_close`): on by default on Windows, off
+    elsewhere. Until it is set, a `keep-playlist` file beside the program still turns it off. After a crash the
+    playlists are emptied at the next start (`Db::window_opens`).
 - **Remembers files it has read.** New `src/filecache.rs`: adding a file or disc again takes its details from
   `filecache.db` (beside `barfoo.db`, so emptying the playlists leaves it alone) while its size, date and time of
   last change, and those of its tag XML, cue sheet or Blu-ray folder, are the same. Refreshing and everything
@@ -86,16 +96,12 @@ and between the original Windows package and the current `barfoo-setup.exe`.
 
 These were part of earlier work on the Windows package. The original source does not contain them.
 
-- **`barfoo.exe` is a small launcher.** It starts `barfoo-app.exe` without a terminal window and empties
-  the playlists when barfoo closes (playlists themselves and settings stay). An empty file named
-  `keep-playlist` beside `barfoo.exe` keeps the playlists between runs. For "Open with" it puts the file
-  in the first playlist before barfoo starts, and for disc images (.iso, .cue) it opens the Add file(s)
-  window and enters the name. **Its source code is not in this repository**: only the compiled exe
-  exists, carried over unchanged from the earlier installer.
-- **`barfoo-app.exe`** is the program without a console window (Windows GUI subsystem).
-  **`barfoo-cli.exe`** is the console build, for commands such as `isoformats`.
+- **`barfoo.exe`** is the program without a console window (Windows GUI subsystem). **`barfoo-cli.exe`** is the
+  same build as a console program, for commands such as `isoformats`. (Up to setup12, `barfoo.exe` was a launcher whose
+  source was lost, and the player was `barfoo-app.exe`. When upgrading, the installer keeps that name as a copy of
+  `barfoo.exe`, for shortcuts pinned to the taskbar.)
 - The installer registers barfoo under "Open with" for .flac .wav .mp3 .m4a .aac .ogg .opus .wv .ape .aif
-  .aiff .dsf .dff .iso .mka .wma .m3u .m3u8, adds Start menu and optional desktop shortcuts, and an uninstaller.
+  .aiff .dsf .dff .iso .cue .mka .wma .m3u .m3u8, adds Start menu and optional desktop shortcuts, and an uninstaller.
 - The installer's README has Discogs and XML file sections.
 
 ## How the current Windows build was made
@@ -104,7 +110,8 @@ These were part of earlier work on the Windows package. The original source does
   other DLLs from the earlier installer, instead of Visual Studio as `windows/build.ps1` does.
 - If rustup can't fetch the target's standard library, `-Zbuild-std=std,panic_unwind` with the `library` folder
   of rust-lang/rust at the compiler's tag builds it (`RUSTC_BOOTSTRAP=1`).
-- The icon comes from `windows/barfoo.rc`. `barfoo-app.exe` is the same build with its PE subsystem set to GUI.
+- The icon comes from `windows/barfoo.rc`. `barfoo-cli.exe` is the build
+  as it comes; `barfoo.exe` is the same file with its PE subsystem set to GUI (2 instead of 3).
 - The installer is built with `makensis -DSTAGE=<folder with the files> windows/barfoo.nsi`, where the folder
   holds the exes, DLLs, `share`, `licenses`, `README.txt` and the phone app. `barfoo.ico` must sit one
   folder above it.

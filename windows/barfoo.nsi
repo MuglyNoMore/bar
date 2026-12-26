@@ -30,7 +30,10 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 
 !define MUI_ICON "${STAGE}\..\barfoo.ico"
 !define MUI_UNICON "${STAGE}\..\barfoo.ico"
-!define MUI_FINISHPAGE_RUN "$INSTDIR\barfoo.exe"
+; Through Explorer, so barfoo runs with the user's own rights, not the installer's: files can then be
+; dragged onto it, and "Open with" reaches it.
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION StartBarfoo
 !define MUI_FINISHPAGE_RUN_TEXT "Start barfoo"
 
 !insertmacro MUI_PAGE_WELCOME
@@ -50,6 +53,10 @@ Function .onInit
   SetRegView 64
 FunctionEnd
 
+Function StartBarfoo
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\barfoo.exe"'
+FunctionEnd
+
 Function un.onInit
   SetRegView 64
 FunctionEnd
@@ -59,6 +66,12 @@ Section "barfoo (required)" SecMain
   SetShellVarContext all
   SetOutPath "$INSTDIR"
   File /r "${STAGE}\*.*"
+  ; Earlier versions had the player in barfoo-app.exe, started by barfoo.exe. The taskbar may have it
+  ; pinned, so where there was one it stays, as a copy. (Not a link: an older installer run later writes
+  ; different files to the two names.)
+  ${If} ${FileExists} "$INSTDIR\barfoo-app.exe"
+    CopyFiles /SILENT "$INSTDIR\barfoo.exe" "$INSTDIR\barfoo-app.exe"
+  ${EndIf}
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   WriteRegStr HKLM "Software\barfoo" "InstallDir" "$INSTDIR"
@@ -72,7 +85,7 @@ Section "barfoo (required)" SecMain
 
   ; Listed under "Open with" for the audio types.
   WriteRegStr HKLM "Software\Classes\Applications\barfoo.exe" "FriendlyAppName" "barfoo"
-  WriteRegStr HKLM "Software\Classes\Applications\barfoo.exe\DefaultIcon" "" "$INSTDIR\barfoo-app.exe,0"
+  WriteRegStr HKLM "Software\Classes\Applications\barfoo.exe\DefaultIcon" "" "$INSTDIR\barfoo.exe,0"
   WriteRegStr HKLM "Software\Classes\Applications\barfoo.exe\shell\open\command" "" '"$INSTDIR\barfoo.exe" "%1"'
   !macro TYPE ext
     WriteRegStr HKLM "Software\Classes\Applications\barfoo.exe\SupportedTypes" "${ext}" ""
@@ -91,6 +104,7 @@ Section "barfoo (required)" SecMain
   !insertmacro TYPE ".dsf"
   !insertmacro TYPE ".dff"
   !insertmacro TYPE ".iso"
+  !insertmacro TYPE ".cue"
   !insertmacro TYPE ".mka"
   !insertmacro TYPE ".wma"
   !insertmacro TYPE ".m3u"
@@ -98,13 +112,13 @@ Section "barfoo (required)" SecMain
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
   CreateDirectory "$SMPROGRAMS\barfoo"
-  CreateShortcut "$SMPROGRAMS\barfoo\barfoo.lnk" "$INSTDIR\barfoo.exe" "" "$INSTDIR\barfoo-app.exe" 0
+  CreateShortcut "$SMPROGRAMS\barfoo\barfoo.lnk" "$INSTDIR\barfoo.exe" "" "$INSTDIR\barfoo.exe" 0
   CreateShortcut "$SMPROGRAMS\barfoo\Uninstall barfoo.lnk" "$INSTDIR\Uninstall.exe"
 SectionEnd
 
 Section "Desktop shortcut" SecDesktop
   SetShellVarContext all
-  CreateShortcut "$DESKTOP\barfoo.lnk" "$INSTDIR\barfoo.exe" "" "$INSTDIR\barfoo-app.exe" 0
+  CreateShortcut "$DESKTOP\barfoo.lnk" "$INSTDIR\barfoo.exe" "" "$INSTDIR\barfoo.exe" 0
 SectionEnd
 
 Section "Uninstall"
