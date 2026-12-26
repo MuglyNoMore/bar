@@ -1003,13 +1003,15 @@ impl Stream {
 /// its music, not only those ISO Track Loading would add, so each entry finds its own.
 #[cfg(feature = "gui")]
 pub fn probe_every(path: &str) -> Result<Vec<Track>> {
+    // It was changed, or a refresh was asked for: adding it later reads it afresh too.
+    crate::filecache::forget(path);
     crate::isoformat::every(|| probe(path))
 }
 
 /// `probe_every`, with what the disc's versions are: for asking which ones to add.
 pub fn probe_versions(path: &str) -> Result<(Vec<Track>, Vec<crate::isoformat::Version>)> {
     crate::isoformat::take_offer();
-    let tracks = probe_every(path)?;
+    let tracks = crate::isoformat::every(|| probe(path))?;
     Ok((tracks, crate::isoformat::take_offer()))
 }
 

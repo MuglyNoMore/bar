@@ -255,6 +255,31 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
         add.connect_clicked(move |_| f.add(&w));
     }
     root.append(&add);
+    root.append(&heading("Remembered files"));
+    root.append(&note("barfoo remembers what it read from each file you add, on this PC only, so adding it again is quick. Files that have changed are read again, and Refresh playlist always reads them."));
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let forget = gtk::Button::with_label("Forget them");
+    let status = note("");
+    status.set_hexpand(true);
+    let remembered = |n: usize| match n {
+        0 => "Nothing remembered.".to_string(),
+        1 => "1 file or disc remembered.".to_string(),
+        n => format!("{n} files and discs remembered."),
+    };
+    let n = crate::filecache::count();
+    status.set_text(&remembered(n));
+    forget.set_sensitive(n > 0);
+    row.append(&forget);
+    row.append(&status);
+    root.append(&row);
+    forget.connect_clicked(move |b| {
+        if crate::filecache::clear() {
+            status.set_text(&remembered(0));
+            b.set_sensitive(false);
+        } else {
+            status.set_text("They could not be removed just now. Try again in a moment.");
+        }
+    });
 
     let iso = super::isoload::Tab::new();
     tabs.append_page(&iso.root, Some(&gtk::Label::new(Some("ISO Track Loading"))));

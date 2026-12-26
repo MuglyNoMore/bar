@@ -243,8 +243,18 @@ pub fn counts() -> BTreeMap<String, usize> {
     COUNTS.lock().unwrap().clone()
 }
 
+thread_local! {
+    static NOTED: std::cell::RefCell<Vec<Format>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The formats noted on this thread since the last call.
+pub fn take_noted() -> Vec<Format> {
+    NOTED.with(|n| std::mem::take(&mut *n.borrow_mut()))
+}
+
 /// Formats a disc offers: remembered (and saved, when new) so the lists can show them.
 pub fn note(formats: &[Format]) {
+    NOTED.with(|n| n.borrow_mut().extend_from_slice(formats));
     let mut counts = COUNTS.lock().unwrap();
     for f in formats {
         *counts.entry(f.label()).or_default() += 1;

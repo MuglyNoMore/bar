@@ -64,6 +64,18 @@ and between the original Windows package and the current `barfoo-setup.exe`.
   The engine applies the trims in the ReplayGain stage in one rounding (`engine::scale`), so at 0 dB
   samples are untouched and playback stays bit-perfect. Settings are kept in `channels.gain`. Not
   applied to bitstream passthrough, DLNA or phone output (the button is greyed there).
+- **Remembers files it has read.** New `src/filecache.rs`: adding a file or disc again takes its details from
+  `filecache.db` (beside `barfoo.db`, so emptying the playlists leaves it alone) while its size, date and time of
+  last change, and those of its tag XML, cue sheet or Blu-ray folder, are the same. Refreshing and everything
+  after a tag edit read the file itself. Failures aren't remembered. Settings > Library > Remembered files shows
+  how many there are and can forget them. Raise `VERSION` there whenever probing gives something new.
+- **Loads at speed from the start.** New `src/readers.rs`: adding and refreshing begin with 8 files at once on an
+  SSD, 2 on a hard drive and 4 on a network or unknown drive (Windows is asked which it is), then half as
+  many again each second while that helps. It used to begin with 2 and add one every 4 seconds.
+- **Faster sorting.** `sort::sort` works out each track's sort key once; `sort::compare` still defines the order and
+  a test checks that they agree for every column. The new order is saved in the background
+  (`db::OrderSaver`), which finishes before barfoo closes. Tracks being added go in a few at a time, so the
+  window stays responsive.
 - **Fix:** `src/main.rs` had `mod musicbrainz;` ungated since the Discogs change, and `mod discogs;`
   gated in its place. Both are behind the `gui` feature again, as `musicbrainz` was originally.
 - **`windows/barfoo.nsi`**: the NSIS script for the Windows 11 installer (see below).
@@ -90,6 +102,8 @@ These were part of earlier work on the Windows package. The original source does
 
 - Cross-compiled on Linux with MinGW (target `x86_64-pc-windows-gnu`) against the FFmpeg 9.0.2, GTK 4 and
   other DLLs from the earlier installer, instead of Visual Studio as `windows/build.ps1` does.
+- If rustup can't fetch the target's standard library, `-Zbuild-std=std,panic_unwind` with the `library` folder
+  of rust-lang/rust at the compiler's tag builds it (`RUSTC_BOOTSTRAP=1`).
 - The icon comes from `windows/barfoo.rc`. `barfoo-app.exe` is the same build with its PE subsystem set to GUI.
 - The installer is built with `makensis -DSTAGE=<folder with the files> windows/barfoo.nsi`, where the folder
   holds the exes, DLLs, `share`, `licenses`, `README.txt` and the phone app. `barfoo.ico` must sit one
