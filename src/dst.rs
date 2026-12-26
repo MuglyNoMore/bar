@@ -553,6 +553,13 @@ impl DstDecoder {
         // Every channel's history starts as the idle pattern: 0, 1, 0, 1... back from the
         // newest bit.
         let work = &mut *self.work;
+        #[cfg(target_arch = "x86_64")]
+        let expanded = if tier == Tier::Avx2 && ch_count <= 2 {
+            work.tables.resize_with(ch_count, x86::Table::new);
+            Some(x86::Table::used(&self.coef[..filters]))
+        } else {
+            None
+        };
         work.at = 0;
         #[cfg(target_arch = "aarch64")]
         {
@@ -617,6 +624,9 @@ impl DstDecoder {
                     #[cfg(target_arch = "x86_64")]
                     {
                         chan.fixed = chan.p.iter().all(|&p| p == chan.p[0]);
+                        if let Some(used) = expanded {
+                            work.tables[ch].fill(&chan.p, used);
+                        }
                     }
                     #[cfg(target_arch = "aarch64")]
                     chan.arm.set_p(&chan.p);
@@ -809,6 +819,9 @@ struct Work {
     /// at least a group ahead; what lies past the window moves to its start.
     sums: [[i16; WINDOW + SPILL]; MAX_CHANNELS],
     ch: [ChanWork; MAX_CHANNELS],
+    /// Allocated only for single-frame mono and stereo assembly.
+    #[cfg(target_arch = "x86_64")]
+    tables: Vec<x86::Table>,
     /// Whether to run the assembly for small cores.
     #[cfg(target_arch = "aarch64")]
     small: bool,
@@ -842,6 +855,8 @@ impl Work {
             most: AC_HISMAX as u64 - 1,
             sums: [[0; WINDOW + SPILL]; MAX_CHANNELS],
             ch: [chan; MAX_CHANNELS],
+            #[cfg(target_arch = "x86_64")]
+            tables: Vec::new(),
             #[cfg(target_arch = "aarch64")]
             small: false,
         }
@@ -1465,6 +1480,9 @@ pub(crate) mod tests {
             w.bytes.extend((0..256).map(|_| random.next() as u8));
             let mut expected = vec![0; 256];
             one.decode_with(&w.bytes, &mut expected, Tier::Plain).unwrap();
+            let mut actual = vec![0; 256];
+            one.decode(&w.bytes, &mut actual).unwrap();
+            assert_eq!(actual, expected);
             for batch in &mut together {
                 let frames = [&w.bytes; many::LANES];
                 for count in [many::LANES, 4] {

@@ -13,9 +13,54 @@
 //!   eax ebx ecx edx r12 r13 the newest bits of channels 0 to 5
 //!   rsi rdi rbp r11, ymm    scratch
 
-use super::{ChanWork, Work, GROUP, LAGS, NEAR, SPILL, WINDOW};
+use super::{ChanWork, Work, AC_HISMAX, AC_QSTEP, GROUP, LAGS, NEAR, SPILL, WINDOW};
 use std::arch::naked_asm;
 use std::mem::{align_of, offset_of, size_of};
+
+/// Cover every index, including |i16::MIN| / 8. Rounding the stride up
+/// to a cache line keeps consecutive channels' first lines in different sets.
+#[repr(C, align(64))]
+pub(super) struct Table([u64; TABLE_LEN]);
+
+const TABLE_LEN: usize = (i16::MIN.unsigned_abs() as usize >> AC_QSTEP) + 1;
+
+impl Table {
+    pub(super) fn new() -> Self {
+        Self([0; TABLE_LEN])
+    }
+
+    /// Each sample is +1 or -1. No filter can predict more than the sum of
+    /// its coefficient magnitudes. Use the largest bound across every segment
+    /// so a filter change alone never requires refilling the probability table.
+    pub(super) fn used(filters: &[[i16; LAGS]]) -> usize {
+        let max = filters.iter().map(|f| f.iter().map(|v| v.unsigned_abs() as usize).sum::<usize>()).max().unwrap_or(0);
+        AC_HISMAX.max((max >> AC_QSTEP) + 1)
+    }
+
+    pub(super) fn fill(&mut self, p: &[u64; AC_HISMAX], used: usize) {
+        self.0[..AC_HISMAX].copy_from_slice(p);
+        self.0[AC_HISMAX..used].fill(p[AC_HISMAX - 1]);
+    }
+}
+
+#[test]
+fn expanded_probabilities() {
+    let mut table = Table::new();
+    let mut filters = [[0; LAGS]; 2];
+    assert_eq!(Table::used(&filters), AC_HISMAX);
+    filters[1] = [-256; LAGS];
+    let used = Table::used(&filters);
+    assert_eq!(used, TABLE_LEN);
+    for last in [1, AC_HISMAX - 1] {
+        let p = std::array::from_fn(|i| ((i.min(last) + 1) as u64) << super::AC_TOP);
+        table.fill(&p, used);
+        for prediction in i16::MIN..=i16::MAX {
+            let magnitude = prediction.unsigned_abs() as usize;
+            let offset = magnitude & !7;
+            assert_eq!(table.0[offset / 8], p[(magnitude >> AC_QSTEP).min(AC_HISMAX - 1)]);
+        }
+    }
+}
 
 /// A channel's newest bits, as 32 bits and as the low byte.
 macro_rules! newest {
@@ -102,11 +147,14 @@ macro_rules! part {
             "add si, si\n",
             "adc ", newest!($c), ", ", newest!($c), "\n",
             "mov esi, edi\n",
+            // With one or two channels the lookup is on the critical path.
+            // The index is |prediction| / 8 and each entry is eight bytes.
+            // The high half of esi is still zero from the movzx above.
+            ".if {channels} <= 2\n",
+            "and esi, -8\n",
+            ".else\n",
             "shr esi, 3\n",
             "cmp edi, 504\n",
-            ".if {channels} <= 2\n",
-            "cmovae esi, r12d\n",
-            ".else\n",
             "cmovae esi, dword ptr [r15 + {most}]\n",
             ".endif\n",
             ".endif\n",
@@ -122,6 +170,8 @@ macro_rules! part {
             ".else\n",
             "imul rbp, r13\n",
             ".endif\n",
+            ".elseif {channels} <= 2\n",
+            "imul rbp, qword ptr [r12 + rsi + ", $c, "*{stride}]\n",
             ".else\n",
             "imul rbp, qword ptr [r15 + rsi*8 + ", of!($c, "p"), "]\n",
             ".endif\n",
@@ -173,7 +223,7 @@ macro_rules! part {
 macro_rules! groups {
     ($name:ident, $n:literal: ($($c:tt)*) $([$($part:tt)*])*) => {
         #[unsafe(naked)]
-        unsafe extern "sysv64" fn $name<const FIXED: bool>(work: *mut Work) {
+        unsafe extern "sysv64" fn $name<const FIXED: bool>(work: *mut Work, tables: *const Table) {
             naked_asm!(
                 concat!(
                     "push rbx\npush rbp\npush r12\npush r13\npush r14\npush r15\n",
@@ -183,15 +233,15 @@ macro_rules! groups {
                     "mov r10, qword ptr [r15 + {valid}]\n",
                     "mov r14, qword ptr [r15 + {at}]\n",
                     $("mov ", newest!($c), ", dword ptr [r15 + {newest} + 4*", $c, "]\n",)*
-                    // Mono and stereo keep either the constant probabilities
-                    // or the last table index in spare registers for the stretch.
+                    // Mono and stereo keep the expanded table base or the
+                    // constant probabilities in spare registers.
                     ".if {fixed}\n",
                     "mov r12, [r15 + ", of!(0, "p"), "]\n",
                     ".if {channels} == 2\n",
                     "mov r13, [r15 + ", of!(1, "p"), "]\n",
                     ".endif\n",
                     ".elseif {channels} <= 2\n",
-                    "mov r12d, dword ptr [r15 + {most}]\n",
+                    "mov r12, rsi\n",
                     ".endif\n",
                     ".p2align 5\n",
                     "2:\n",
@@ -226,6 +276,7 @@ macro_rules! groups {
                 groups = const offset_of!(Work, groups),
                 newest = const offset_of!(Work, near),
                 most = const offset_of!(Work, most),
+                stride = const size_of::<Table>(),
                 rows = const offset_of!(Work, rows),
                 ch = const offset_of!(Work, ch),
                 size = const size_of::<ChanWork>(),
@@ -290,6 +341,7 @@ pub(super) const MARGIN: usize = 8;
 /// inside the window. `work.last` points at eight readable bytes, `work.next` at or after the
 /// code's first byte in the same buffer, and `work.valid` is below 64. `work.out` has room for
 /// `N` bytes for every group that ends a byte. `work.rows` points to the channels' filters.
+/// For mono and stereo, `work.tables` has an expanded probability table per channel.
 /// Each active channel's `far` is 0, 48 or 112, so the last load is aligned and in the row.
 pub(super) unsafe fn decode_groups<const N: usize>(work: &mut Work) {
     // The numbers written into the code above.
@@ -300,17 +352,19 @@ pub(super) unsafe fn decode_groups<const N: usize>(work: &mut Work) {
     debug_assert!(work.groups > 0 && work.at as usize % GROUP == 0 && work.at as usize + work.groups as usize * GROUP <= super::WINDOW);
     debug_assert!(work.valid < 64);
     debug_assert!(work.ch[..N].iter().all(|ch| matches!(ch.far, 0 | 48 | 112)));
+    debug_assert!(N > 2 || work.tables.len() >= N);
+    let tables = work.tables.as_ptr();
     // Safety: as the caller promises.
     unsafe {
         match N {
-            1 if work.ch[0].fixed => groups_1::<true>(work),
-            1 => groups_1::<false>(work),
-            2 if work.ch[0].fixed && work.ch[1].fixed => groups_2::<true>(work),
-            2 => groups_2::<false>(work),
-            3 => groups_3::<false>(work),
-            4 => groups_4::<false>(work),
-            5 => groups_5::<false>(work),
-            6 => groups_6::<false>(work),
+            1 if work.ch[0].fixed => groups_1::<true>(work, tables),
+            1 => groups_1::<false>(work, tables),
+            2 if work.ch[0].fixed && work.ch[1].fixed => groups_2::<true>(work, tables),
+            2 => groups_2::<false>(work, tables),
+            3 => groups_3::<false>(work, tables),
+            4 => groups_4::<false>(work, tables),
+            5 => groups_5::<false>(work, tables),
+            6 => groups_6::<false>(work, tables),
             _ => unreachable!(),
         }
     }

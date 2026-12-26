@@ -278,7 +278,8 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 - Three or four coded frames use four lanes. With three frames and more than two channels, use them only for filters up to 32 taps
   throughout. Five through eight frames use eight lanes, with the same short-filter restriction for five on AVX2 with four or more channels.
 - In batches, `add_rows` advances the predictions in place. Each vector reads eight sums ahead of where it writes.
-- Mono and stereo assembly keep constant probabilities in registers.
+- For one frame of mono or stereo, x86-64 assembly keeps constant probabilities in registers and indexes varying ones directly by
+  prediction magnitude. The sum of absolute filter coefficients bounds how far to repeat the last probability.
 - In batches, each channel skips lookups when all its lanes have constant tables. The other lookups read two 32-bit entries
   at once and the multiplication uses only the first.
 - Ported from libdstdec. `DstFrames` is what playback, the converter and the DSF stream use.
