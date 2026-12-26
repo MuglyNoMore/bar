@@ -24,7 +24,7 @@ pub enum Key {
 }
 
 /// Compare text the way people expect: ignoring case, numbers by value ("2" before "10").
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(test, windows)), allow(dead_code))]
 pub fn natural(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
     loop {
