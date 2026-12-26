@@ -28,6 +28,7 @@ barfoo's own code covers what FFmpeg doesn't:
 | SACD ISO | TOC, areas, disc text, DSD/DST frame extraction ([src/sacd.rs](src/sacd.rs)) | DSD to PCM |
 | DST | Own decoder ported from libdstdec, the default ([src/dst.rs](src/dst.rs)) | Its `dst` decoder exists but isn't used by default |
 | DVD-Audio ISO | ISO 9660, ATS title tables, AOB demux ([src/dvda.rs](src/dvda.rs)) | MLP / PCM decoding |
+| DVD-Video ISO | IFO titles, chapters and streams; VOB demux; LPCM unpacking ([src/dvdv.rs](src/dvdv.rs)) | AC-3 / DTS / MPEG parsing and decoding |
 | Blu-ray | Playlists, chapters, streams via libbluray ([src/bluray.rs](src/bluray.rs)) | Demux through `bluray:` and decode |
 | Native DSD over DLNA | DSF packaging on the fly, 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
 | Cue sheets | Parser ([src/cue.rs](src/cue.rs)) | Decodes the underlying file |

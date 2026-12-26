@@ -22,6 +22,9 @@
 //! barfoo's subtrack numbers as track ids. Tags typed for one audio stream's track show on the
 //! same chapter of the disc's other streams and mixes too.
 //!
+//! DVD-Video discs use type "DVDV", the MD5 of VIDEO_TS.IFO as the store id and barfoo's subtrack
+//! numbers as track ids. Tags are shared between a title's audio streams.
+//!
 //! Audio files barfoo can't write tags into (DTS, WAV, AC3, TrueHD...) use the same layout too,
 //! in one "barfoo.xml" per folder: a store of type "FILE" per audio file, its id the file's
 //! name, so an album of one file per track has one XML, not one per track. Track id 0 is the
@@ -38,6 +41,7 @@ use std::path::{Path, PathBuf};
 enum Kind {
     Sacd,
     Dvda,
+    Dvdv,
     Bluray,
     File,
 }
@@ -47,6 +51,7 @@ impl Kind {
         match self {
             Kind::Sacd => "SACD",
             Kind::Dvda => "DVDA",
+            Kind::Dvdv => "DVDV",
             Kind::Bluray => "BD",
             Kind::File => "FILE",
         }
@@ -55,6 +60,7 @@ impl Kind {
         match self {
             Kind::Sacd => "SACD metabase file",
             Kind::Dvda => "DVD-Audio metabase file",
+            Kind::Dvdv => "DVD-Video metabase file",
             Kind::Bluray => "Blu-ray metabase file",
             Kind::File => "barfoo tag file",
         }
@@ -90,7 +96,7 @@ pub struct Metabase {
     /// SACD: tracks in the stereo and multichannel areas (0 when the area is missing).
     areas: (u32, u32),
     /// Blu-ray: for each listed playlist, its streams' track-id bases (subtrack less chapter),
-    /// grouped with the playlists holding the same songs.
+    /// grouped with the playlists holding the same songs. DVD-Video: the same for each title.
     bd_links: Vec<Vec<u32>>,
 }
 
@@ -169,6 +175,10 @@ fn identify(path: &str) -> Result<Identity> {
         let disc = img.disc()?;
         let count = |a: &Option<crate::sacd::Area>| a.as_ref().map(|a| a.tracks.len() as u32).unwrap_or(0);
         (Kind::Sacd, hex_md5(&toc), (count(&disc.stereo), count(&disc.multi)))
+    } else if crate::dvdv::is_dvd_video(path) {
+        let id = hex_md5(&crate::dvdv::video_ts_ifo(path)?);
+        bd_links = crate::dvdv::open_disc(path)?.iter().map(|t| (0..t.audio.len()).map(|si| crate::dvdv::subtrack(t.number, si, 0)).collect()).collect();
+        (Kind::Dvdv, id, (0, 0))
     } else {
         (Kind::Dvda, hex_md5(&crate::dvda::audio_ts_ifo(path)?), (0, 0))
     };
@@ -251,7 +261,7 @@ impl Metabase {
     /// The same track in the other area, when both areas hold the same tracks (the plugin's
     /// "linked tags": titles typed for the stereo track show on the multichannel one too).
     fn linked_ids(&self, id: u32) -> Vec<u32> {
-        if self.kind == Kind::Bluray {
+        if matches!(self.kind, Kind::Bluray | Kind::Dvdv) {
             let (base, chapter) = (id - id % 100, id % 100);
             return self.bd_links.iter().find(|g| g.contains(&base)).into_iter().flatten().filter(|b| **b != base).map(|b| b + chapter).collect();
         }
@@ -416,7 +426,7 @@ impl Metabase {
     }
 }
 
-/// What kind of disc an image (or Blu-ray folder) is - "SACD", "DVDA" or "BD" - and, for an SACD,
+/// What kind of disc an image (or Blu-ray folder) is - "SACD", "DVDA", "DVDV" or "BD" - and, for an SACD,
 /// how many tracks its stereo area has. None for anything else. Reads no XML.
 #[cfg(feature = "gui")]
 pub fn disc_kind(path: &str) -> Option<(&'static str, u32)> {
@@ -430,7 +440,7 @@ pub fn disc_kind(path: &str) -> Option<(&'static str, u32)> {
         let disc = img.disc().ok()?;
         return Some(("SACD", disc.stereo.as_ref().map(|a| a.tracks.len() as u32).unwrap_or(0)));
     }
-    Some(("DVDA", 0))
+    Some((if crate::dvdv::is_dvd_video(path) { "DVDV" } else { "DVDA" }, 0))
 }
 
 /// The number a metabase XML uses for a disc track (as `Metabase::track_id` does).
