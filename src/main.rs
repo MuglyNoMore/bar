@@ -13,6 +13,8 @@ mod dvda;
 mod dvdv;
 mod engine;
 mod errlog;
+mod filecache;
+mod readers;
 mod isoformat;
 mod m3u;
 mod xmllist;
