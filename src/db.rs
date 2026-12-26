@@ -5,6 +5,10 @@ use crate::track::Track;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 
+const EMPTY_ON_CLOSE: &str = "ui.empty_on_close";
+/// "1" while a window is open.
+const WINDOW_OPEN: &str = "ui.window_open";
+
 pub struct Db {
     conn: Connection,
 }
@@ -257,6 +261,56 @@ impl Db {
         Ok(())
     }
 
+    /// Are the playlists emptied when the window closes? Chosen in Settings; until then yes on Windows
+    /// (unless there is a file named keep-playlist beside the program, which the launcher that used to
+    /// do this went by) and no elsewhere.
+    pub fn empties_on_close(&self) -> bool {
+        match self.setting(EMPTY_ON_CLOSE).as_deref() {
+            Some(v) => v == "1",
+            None => cfg!(windows) && !std::env::current_exe().is_ok_and(|p| p.with_file_name("keep-playlist").exists()),
+        }
+    }
+
+    pub fn set_empties_on_close(&self, on: bool) {
+        self.set_setting(EMPTY_ON_CLOSE, if on { "1" } else { "0" });
+    }
+
+    /// Take every track out of every playlist, and forget what was playing and how far down each was
+    /// scrolled: track ids begin again from 1, so another track would answer to it.
+    pub fn empty_all(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "BEGIN;
+             DELETE FROM tracks;
+             DELETE FROM settings WHERE key='ui.resume' OR key LIKE 'ui.scroll.%';
+             COMMIT;",
+        )?;
+        let _ = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        Ok(())
+    }
+
+    /// The window opens. If the last one never got to close (a crash, Windows shutting down), the
+    /// emptying it owes is done now.
+    pub fn window_opens(&self) {
+        if self.setting(WINDOW_OPEN).as_deref() == Some("1") && self.empties_on_close() {
+            if let Err(e) = self.empty_all() {
+                eprintln!("barfoo: the playlists weren't emptied: {e:#}");
+            }
+        }
+        self.set_setting(WINDOW_OPEN, "1");
+    }
+
+    /// The window closes, after `housekeeping` (which keeps the pictures of what is in the playlists).
+    pub fn window_closes(&self) {
+        if self.empties_on_close() {
+            if let Err(e) = self.empty_all() {
+                // Still marked as open: next time, then.
+                eprintln!("barfoo: the playlists weren't emptied: {e:#}");
+                return;
+            }
+        }
+        self.set_setting(WINDOW_OPEN, "0");
+    }
+
     /// Save a playlist's row order (track ids, top to bottom).
     pub fn set_order(&mut self, ids: &[i64]) -> Result<()> {
         let tx = self.conn.transaction()?;
@@ -341,6 +395,48 @@ impl OrderSaver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emptied_when_the_window_closes() {
+        let file = std::env::temp_dir().join(format!("barfoo-empty-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut db = Db::open_at(&file).unwrap();
+        assert_eq!(db.empties_on_close(), cfg!(windows));
+        let lists = [db.create_playlist("x").unwrap(), db.create_playlist("y").unwrap()];
+        let fill = |db: &mut Db| {
+            for p in lists {
+                db.add_tracks(p, &mut [Track { path: "a".into(), ..Default::default() }]).unwrap();
+            }
+            db.set_setting("ui.resume", "1:0:1:5.0:0");
+            db.set_setting("ui.scroll.1", "90");
+            db.set_setting("ui.width", "1200");
+        };
+        let left = |db: &Db| lists.iter().map(|p| db.tracks(*p).unwrap().len()).sum::<usize>();
+        db.set_empties_on_close(true);
+        db.window_opens();
+        fill(&mut db);
+        db.window_closes();
+        assert_eq!((left(&db), db.playlists().unwrap().len()), (0, 2));
+        assert_eq!((db.setting("ui.resume"), db.setting("ui.scroll.1"), db.setting("ui.width")), (None, None, Some("1200".into())));
+        // What came in without a window (the daemon) stays when one opens.
+        fill(&mut db);
+        db.window_opens();
+        assert_eq!(left(&db), 2);
+        // That window never closed.
+        db.window_opens();
+        assert_eq!(left(&db), 0);
+        // Kept when that is what's wanted, crash or not.
+        db.set_empties_on_close(false);
+        fill(&mut db);
+        db.window_closes();
+        db.window_opens();
+        db.window_opens();
+        assert_eq!((left(&db), db.setting("ui.resume").is_some()), (2, true));
+        drop(db);
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+        }
+    }
 
     #[test]
     fn orders_are_saved_behind() {
