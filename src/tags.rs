@@ -270,6 +270,8 @@ fn write_flac(path: &str, changes: &Fields) -> Result<()> {
         }
     }
     cmd.arg(path);
+    // The file's date is kept, so what is remembered of it could look current.
+    crate::filecache::forget(path);
     let out = cmd.output().context("run metaflac")?;
     if !out.status.success() {
         bail!("metaflac: {}", String::from_utf8_lossy(&out.stderr).trim());
@@ -492,6 +494,7 @@ fn remux(path: &str, extra: &[&str], keep_tags: bool) -> Result<()> {
 }
 
 fn metaflac(path: &str, args: &[&str]) -> Result<()> {
+    crate::filecache::forget(path);
     let out = crate::config::tool("metaflac").arg("--preserve-modtime").args(args).arg(path).output().context("run metaflac")?;
     if !out.status.success() {
         bail!("metaflac: {}", String::from_utf8_lossy(&out.stderr).trim());

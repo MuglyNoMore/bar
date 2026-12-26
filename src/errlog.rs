@@ -66,8 +66,18 @@ pub fn source(path: &str, subtrack: u32) -> String {
     format!("{path} · {which}")
 }
 
+thread_local! {
+    static HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many problems this thread has reported.
+pub fn reported_here() -> usize {
+    HERE.with(|h| h.get())
+}
+
 /// Record a problem with `source` (see `source`).
 pub fn report(source: &str, what: &str) {
+    HERE.with(|h| h.set(h.get() + 1));
     eprintln!("barfoo: {source}: {what}");
     let line = format!("{}  {source}\n    {what}\n", now());
     let path = log_path();

@@ -1,6 +1,7 @@
 //! Expand files and folders into probed tracks on background threads.
 
 use crate::isoformat::Version;
+use crate::readers::MAX as MAX_READERS;
 use crate::track::Track;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -52,12 +53,12 @@ fn expand_counted(paths: &[PathBuf], found: &AtomicUsize) -> Vec<String> {
         }
     }
     // An album file covered by a cue sheet is added through the sheet, not also whole.
-    let covered: Vec<PathBuf> = files
+    let covered: std::collections::HashSet<PathBuf> = files
         .iter()
         .filter(|f| f.to_ascii_lowercase().ends_with(".cue"))
         .flat_map(|f| crate::cue::referenced_files(f))
         .collect();
-    files.retain(|f| !covered.iter().any(|c| c == Path::new(f)));
+    files.retain(|f| !covered.contains(Path::new(f)));
     files
 }
 
@@ -102,19 +103,17 @@ fn open_playlists(paths: &[PathBuf], depth: usize, out: &mut Vec<PathBuf>) {
 pub struct Progress {
     /// Audio files found so far while the folders are listed.
     pub found: AtomicUsize,
-    /// Files to read (set once listing is done), and files read.
+    /// Files to read (set once listing is done), and files done.
     pub total: AtomicUsize,
     pub read: AtomicUsize,
+    /// Of those done, the ones not remembered from before (`filecache`).
+    pub fresh: AtomicUsize,
     /// Files read at once just now, and files read per second (f64 bits; 0 until measured).
     pub active: AtomicUsize,
     pub rate: AtomicU64,
     pub listed: AtomicBool,
     pub finished: AtomicBool,
 }
-
-/// Most files read at once. How many really are is tuned as the add goes: more while that
-/// makes it faster, fewer once it stops helping (a network share and a local disk differ).
-const MAX_READERS: usize = 24;
 
 /// A disc with more than one version of its music, waiting to hear which to add.
 pub struct Offer {
@@ -186,7 +185,7 @@ pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(
         let files = expand_counted(&paths, &p.found);
         let n = files.len();
         p.total.store(n, Ordering::Relaxed);
-        p.active.store(2, Ordering::Relaxed);
+        p.active.store(crate::readers::start(files.iter().map(String::as_str)), Ordering::Relaxed);
         p.listed.store(true, Ordering::Relaxed);
         let next = AtomicUsize::new(0);
         let results: Mutex<std::collections::BTreeMap<usize, (Vec<Track>, Vec<Version>)>> = Mutex::default();
@@ -211,9 +210,12 @@ pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(
                         return;
                     }
                     let disc = files[i].to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(&files[i]);
-                    let read = if asking && disc { crate::decode::probe_versions(&files[i]) } else { crate::decode::probe(&files[i]).map(|t| (t, Vec::new())) };
+                    let (read, fresh) = crate::filecache::probe(&files[i], asking);
+                    if fresh {
+                        p.fresh.fetch_add(1, Ordering::Relaxed);
+                    }
                     let tracks = match read {
-                        Ok(t) => t,
+                        Ok(r) => (r.tracks, r.versions),
                         Err(e) => {
                             // A disc image that can't be read (copy protection, damage) is
                             // reported rather than left out without a word.
@@ -228,15 +230,14 @@ pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(
                     p.read.fetch_add(1, Ordering::Relaxed);
                 });
             }
-            // Hand over what is ready, in order, and tune the number of readers: files per
-            // second over each 4-second window, compared with the one before.
+            // Hand over what is ready, in order, and tune the number of readers.
             let (mut delivered, mut last_send) = (0usize, std::time::Instant::now());
             let mut pending: Vec<Track> = Vec::new();
             // The choice to repeat for the discs still to come.
             let mut same: Option<Vec<Version>> = None;
-            let (mut window, mut last_rate, mut step) = ((std::time::Instant::now(), 0usize), 0.0f64, 1i32);
+            let mut tuner = crate::readers::Tuner::new();
             while delivered < n {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(if n < 50 { 20 } else { 100 }));
                 loop {
                     let Some((tracks, versions)) = results.lock().unwrap().remove(&delivered) else { break };
                     let tracks = match (&ask, &same) {
@@ -261,26 +262,21 @@ pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(
                     };
                     pending.extend(tracks);
                     delivered += 1;
-                    window.1 += 1;
                 }
                 if !pending.is_empty() && (pending.len() >= 256 || last_send.elapsed().as_millis() >= 500 || delivered == n) {
-                    if tx.send((tag, std::mem::take(&mut pending))).is_err() {
-                        stop.store(true, Ordering::Relaxed);
-                        return;
+                    // In small batches: remembered files come by the thousand.
+                    while !pending.is_empty() {
+                        let rest = pending.split_off(pending.len().min(500));
+                        if tx.send((tag, std::mem::replace(&mut pending, rest))).is_err() {
+                            stop.store(true, Ordering::Relaxed);
+                            return;
+                        }
                     }
                     last_send = std::time::Instant::now();
                 }
-                let secs = window.0.elapsed().as_secs_f64();
-                if secs >= 4.0 {
-                    let rate = window.1 as f64 / secs;
-                    if last_rate > 0.0 && rate < last_rate * 0.97 {
-                        step = -step;
-                    }
-                    let now = p.active.load(Ordering::Relaxed) as i32;
-                    p.active.store((now + step).clamp(1, MAX_READERS as i32) as usize, Ordering::Relaxed);
+                crate::filecache::flush();
+                if let Some(rate) = tuner.update(p.fresh.load(Ordering::Relaxed), &p.active) {
                     p.rate.store(rate.to_bits(), Ordering::Relaxed);
-                    last_rate = rate;
-                    window = (std::time::Instant::now(), 0);
                 }
             }
             if !pending.is_empty() {

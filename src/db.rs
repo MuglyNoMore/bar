@@ -11,7 +11,11 @@ pub struct Db {
 
 impl Db {
     pub fn open() -> Result<Self> {
-        let conn = Connection::open(crate::config::data_dir().join("barfoo.db"))?;
+        Self::open_at(&crate::config::data_dir().join("barfoo.db"))
+    }
+
+    fn open_at(file: &std::path::Path) -> Result<Self> {
+        let conn = Connection::open(file)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -118,6 +122,7 @@ impl Db {
                      genre, composer, comment, bitrate, size, track_gain, track_peak, album_gain, album_peak)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
             )?;
+            let mut place = tx.prepare("UPDATE tracks SET pos=id WHERE id=?1")?;
             for t in tracks.iter_mut() {
                 st.execute(params![
                     playlist, t.path, t.title, t.artist, t.album, t.track_no, t.year, t.duration, t.codec, t.rate,
@@ -125,7 +130,7 @@ impl Db {
                     t.genre, t.composer, t.comment, t.bitrate, t.size as i64, t.track_gain, t.track_peak, t.album_gain, t.album_peak
                 ])?;
                 t.id = tx.last_insert_rowid();
-                tx.execute("UPDATE tracks SET pos=id WHERE id=?1", [t.id])?;
+                place.execute([t.id])?;
             }
         }
         tx.commit()?;
@@ -263,5 +268,112 @@ impl Db {
         }
         tx.commit()?;
         Ok(())
+    }
+}
+
+/// Saves playlists' row orders (`Db::set_order`) on a thread of its own, one after another, so sorting
+/// a long playlist doesn't hold up the window.
+pub struct OrderSaver {
+    shared: std::sync::Arc<Shared>,
+    thread: std::cell::RefCell<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    /// Orders waiting, one per playlist (a newer one replaces it), and whether barfoo is closing.
+    waiting: std::sync::Mutex<(Vec<(i64, Vec<i64>)>, bool)>,
+    news: std::sync::Condvar,
+}
+
+impl OrderSaver {
+    pub fn new() -> Self {
+        Self::with(Db::open)
+    }
+
+    fn with(open: impl Fn() -> Result<Db> + Send + 'static) -> Self {
+        let shared = std::sync::Arc::new(Shared::default());
+        let s = shared.clone();
+        let work = move || {
+            let mut db: Option<Db> = None;
+            loop {
+                let (playlist, ids) = {
+                    let mut w = s.waiting.lock().unwrap();
+                    loop {
+                        if !w.0.is_empty() {
+                            break w.0.remove(0);
+                        }
+                        if w.1 {
+                            return;
+                        }
+                        w = s.news.wait(w).unwrap();
+                    }
+                };
+                let r = match &mut db {
+                    Some(d) => d.set_order(&ids),
+                    None => open().and_then(|d| db.insert(d).set_order(&ids)),
+                };
+                if let Err(e) = r {
+                    eprintln!("barfoo: the order of playlist {playlist} wasn't saved: {e:#}");
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("save order".into()).spawn(work).ok();
+        OrderSaver { shared, thread: std::cell::RefCell::new(thread) }
+    }
+
+    pub fn save(&self, playlist: i64, ids: Vec<i64>) {
+        let mut w = self.shared.waiting.lock().unwrap();
+        w.0.retain(|(p, _)| *p != playlist);
+        w.0.push((playlist, ids));
+        self.shared.news.notify_one();
+    }
+
+    /// Wait until everything is saved (barfoo is closing).
+    pub fn finish(&self) {
+        self.shared.waiting.lock().unwrap().1 = true;
+        self.shared.news.notify_one();
+        if let Some(t) = self.thread.borrow_mut().take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orders_are_saved_behind() {
+        let file = std::env::temp_dir().join(format!("barfoo-order-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut db = Db::open_at(&file).unwrap();
+        let p = db.create_playlist("x").unwrap();
+        let q = db.create_playlist("y").unwrap();
+        let mut a: Vec<Track> = (0..3000).map(|i| Track { path: i.to_string(), ..Default::default() }).collect();
+        let mut b = a.clone();
+        db.add_tracks(p, &mut a).unwrap();
+        db.add_tracks(q, &mut b).unwrap();
+        let f = file.clone();
+        let saver = OrderSaver::with(move || Db::open_at(&f));
+        let mut ids: Vec<i64> = a.iter().map(|t| t.id).collect();
+        for turn in 0..7 {
+            ids.rotate_left(turn * 100 + 1);
+            saver.save(p, ids.clone());
+            // The window goes on using the database meanwhile.
+            db.set_setting("k", &turn.to_string());
+        }
+        let back: Vec<i64> = b.iter().rev().map(|t| t.id).collect();
+        saver.save(q, back.clone());
+        // Rows added after a sort go to the end.
+        let mut late = vec![Track { path: "late".into(), ..Default::default() }];
+        db.add_tracks(p, &mut late).unwrap();
+        ids.push(late[0].id);
+        saver.finish();
+        let order = |p| db.tracks(p).unwrap().iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!((order(p), order(q)), (ids, back));
+        drop(db);
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+        }
     }
 }

@@ -76,6 +76,8 @@ struct Ui {
     seek: gtk::Scale,
     tabs: RefCell<Vec<Tab>>,
     db: RefCell<Db>,
+    /// Saves sorted orders in the background.
+    order: crate::db::OrderSaver,
     player: Player,
     scan_tx: Sender<(i64, Vec<Track>)>,
     scan_rx: Receiver<(i64, Vec<Track>)>,
@@ -541,10 +543,10 @@ impl Ui {
         let total = paths.len();
         let queue = Arc::new(std::sync::Mutex::new(paths));
         let (tx, rx) = channel::<(String, Vec<Track>)>();
-        // Up to MAX readers; only the first `active` work. The number is tuned as it goes:
-        // more while that makes it faster, fewer when it stops helping.
-        const MAX: usize = 24;
-        let active = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        // Up to MAX readers; only the first `active` work. The number is tuned as it goes.
+        use crate::readers::MAX;
+        let begin = crate::readers::start(queue.lock().unwrap().iter().map(String::as_str));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(begin));
         for n in 0..MAX {
             let (queue, tx, active) = (queue.clone(), tx.clone(), active.clone());
             std::thread::spawn(move || loop {
@@ -565,10 +567,7 @@ impl Ui {
         drop(tx);
         let weak = Rc::downgrade(self);
         let mut done = 0usize;
-        // Tuning: files per second over each 4-second window, compared with the last one.
-        let mut window = (std::time::Instant::now(), 0usize);
-        let mut last_rate = 0.0f64;
-        let mut step: i32 = 1;
+        let mut tuner = crate::readers::Tuner::new();
         let mut rate_shown = 0.0f64;
         glib::timeout_add_local(Duration::from_millis(700), move || {
             let Some(ui) = weak.upgrade() else { return glib::ControlFlow::Break };
@@ -578,7 +577,6 @@ impl Ui {
                 match rx.try_recv() {
                     Ok((p, fresh)) => {
                         done += 1;
-                        window.1 += 1;
                         batch.insert(p, fresh);
                         if batch.len() >= 5000 {
                             break;
@@ -602,19 +600,8 @@ impl Ui {
                 }
                 return glib::ControlFlow::Break;
             }
-            let secs = window.0.elapsed().as_secs_f64();
-            if secs >= 4.0 {
-                let rate = window.1 as f64 / secs;
-                let n = active.load(std::sync::atomic::Ordering::Relaxed) as i32;
-                // Hill-climb: keep going the same way while it helps, turn round when it doesn't.
-                if last_rate > 0.0 && rate < last_rate * 0.97 {
-                    step = -step;
-                }
-                let next = (n + step).clamp(1, MAX as i32);
-                active.store(next as usize, std::sync::atomic::Ordering::Relaxed);
-                last_rate = rate;
+            if let Some(rate) = tuner.update(done, &active) {
                 rate_shown = rate;
-                window = (std::time::Instant::now(), 0);
             }
             let n = active.load(std::sync::atomic::Ordering::Relaxed);
             let speed = if rate_shown > 0.0 { format!(" · {rate_shown:.0} files/s") } else { String::new() };
@@ -1187,10 +1174,7 @@ impl Ui {
         };
         let mut chosen: Vec<Arc<Track>> = places.iter().map(|&i| rows[i].clone()).collect();
         match how {
-            Sorting::By(key, descending) => chosen.sort_by(|a, b| {
-                let o = crate::sort::compare(key, a, b);
-                if descending { o.reverse() } else { o }
-            }),
+            Sorting::By(key, descending) => crate::sort::sort(key, descending, &mut chosen),
             Sorting::Randomize => crate::sort::shuffle(&mut chosen),
             Sorting::Reverse => chosen.reverse(),
         }
@@ -1199,7 +1183,7 @@ impl Ui {
         }
         let items: Vec<glib::BoxedAnyObject> = rows.iter().cloned().map(glib::BoxedAnyObject::new).collect();
         tab.store.splice(0, n, &items);
-        let _ = self.db.borrow_mut().set_order(&rows.iter().map(|t| t.id).collect::<Vec<_>>());
+        self.order.save(playlist, rows.iter().map(|t| t.id).collect());
         if self.playing.get().is_some_and(|(p, _)| p == playlist) {
             self.sync_queue(tab);
         }
@@ -1574,7 +1558,10 @@ impl Ui {
             let _ = req.reply.send(self.remote(req.call));
         }
         self.show_progress();
-        while let Ok((playlist, mut tracks)) = self.scan_rx.try_recv() {
+        // Not all at once when there are thousands: the window has to stay responsive.
+        let until = std::time::Instant::now() + Duration::from_millis(25);
+        while std::time::Instant::now() < until {
+            let Ok((playlist, mut tracks)) = self.scan_rx.try_recv() else { break };
             self.changed();
             let tabs = self.tabs.borrow();
             let Some(tab) = tabs.iter().find(|t| t.id == playlist) else { continue };
@@ -1978,6 +1965,7 @@ fn build(app: &gtk::Application) {
         seek: seek.clone(),
         tabs: RefCell::new(Vec::new()),
         db: RefCell::new(db),
+        order: crate::db::OrderSaver::new(),
         player,
         scan_tx,
         scan_rx,
@@ -2259,6 +2247,7 @@ fn build(app: &gtk::Application) {
             }
             // The window goes first; the database is tidied after.
             w.set_visible(false);
+            u.order.finish();
             match db.housekeeping() {
                 Ok(done) => eprintln!("barfoo: database: {done}"),
                 Err(e) => eprintln!("barfoo: database housekeeping: {e:#}"),

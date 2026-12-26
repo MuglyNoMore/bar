@@ -24,6 +24,7 @@ pub enum Key {
 }
 
 /// Compare text the way people expect: ignoring case, numbers by value ("2" before "10").
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn natural(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
     loop {
@@ -85,6 +86,7 @@ pub fn disc_part(t: &Track) -> u32 {
 }
 
 /// Album, then its format, then disc and track.
+#[cfg_attr(not(test), allow(dead_code))]
 fn album_order(a: &Track, b: &Track) -> Ordering {
     natural(&a.album, &b.album)
         .then_with(|| natural(&a.codec, &b.codec))
@@ -98,8 +100,9 @@ fn album_order(a: &Track, b: &Track) -> Ordering {
         .then_with(|| natural(&a.path, &b.path))
 }
 
-/// The order for a sort key. Ties fall back to album order, so a column sort keeps albums
+/// The order for a sort key, as `sort` gives it. Ties fall back to album order, so a column sort keeps albums
 /// together and in track order.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compare(key: Key, a: &Track, b: &Track) -> Ordering {
     let first = match key {
         Key::Artist => natural(&a.artist, &b.artist),
@@ -121,6 +124,97 @@ pub fn compare(key: Key, a: &Track, b: &Track) -> Ordering {
     first.then_with(|| album_order(a, b))
 }
 
+/// `natural`'s order as bytes to compare: text in lower case, a run of digits as its length without
+/// leading zeros and then the digits, and an end lower than anything else.
+fn push_text(s: &str, out: &mut Vec<u8>) {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let from = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            let digits = s[from..i].trim_start_matches('0');
+            out.push(b'0');
+            out.extend_from_slice(&(digits.len() as u32).to_be_bytes());
+            out.extend_from_slice(digits.as_bytes());
+        } else if b[i].is_ascii() {
+            out.push(b[i].to_ascii_lowercase());
+            i += 1;
+        } else {
+            let c = s[i..].chars().next().unwrap();
+            let mut lower = c.to_lowercase();
+            let mut buf = [0; 4];
+            out.extend_from_slice(lower.next().unwrap_or(c).encode_utf8(&mut buf).as_bytes());
+            // Only 'İ' becomes two characters: it goes after every 'i'.
+            if lower.next().is_some() {
+                out.push(0xff);
+            }
+            i += c.len_utf8();
+        }
+    }
+    out.push(0);
+}
+
+fn push_number(n: u32, out: &mut Vec<u8>) {
+    out.extend_from_slice(&n.to_be_bytes());
+}
+
+/// The order `compare` gives, worked out once per track instead of at every comparison.
+fn bytes(key: Key, t: &Track) -> Vec<u8> {
+    let mut k = Vec::with_capacity(256);
+    let out = &mut k;
+    match key {
+        Key::Artist => push_text(&t.artist, out),
+        Key::ArtistYearAlbumDiscTrack => [album_artist(t), &t.year, &t.path].iter().for_each(|s| push_text(s, out)),
+        Key::Album => [&t.album, &t.artist].iter().for_each(|s| push_text(s, out)),
+        Key::TrackNumber => push_number(track_number(t), out),
+        Key::Title => push_text(&t.display_title(), out),
+        Key::Path => {
+            push_text(&t.path, out);
+            push_number(t.subtrack, out);
+        }
+        Key::Year => [&t.year, &t.artist].iter().for_each(|s| push_text(s, out)),
+        Key::Column(id) => match crate::columns::number(id, t) {
+            Some(n) => {
+                out.push(0);
+                // -0 is 0; then bits that sort as the numbers do, below zero too.
+                let b = (n + 0.0).to_bits();
+                out.extend_from_slice(&(if b >> 63 == 1 { !b } else { b | 1 << 63 }).to_be_bytes());
+            }
+            None => {
+                out.push(1);
+                push_text(&crate::columns::text(id, t), out);
+            }
+        },
+    }
+    // Then `album_order`.
+    push_text(&t.album, out);
+    push_text(&t.codec, out);
+    push_number(t.bits as u32, out);
+    push_number(t.rate, out);
+    push_number(t.channels as u32, out);
+    push_number(disc_part(t), out);
+    push_number(disc_number(t), out);
+    push_number(track_number(t), out);
+    push_number(t.subtrack, out);
+    push_text(&t.path, out);
+    k
+}
+
+/// Sort tracks in `compare`'s order (which defines it), or the other way round. Tracks that tie
+/// stay as they are.
+pub fn sort<T: AsRef<Track>>(key: Key, descending: bool, tracks: &mut Vec<T>) {
+    let mut keyed: Vec<(Vec<u8>, T)> = tracks.drain(..).map(|t| (bytes(key, t.as_ref()), t)).collect();
+    if descending {
+        keyed.sort_by(|a, b| b.0.cmp(&a.0));
+    } else {
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    tracks.extend(keyed.into_iter().map(|(_, t)| t));
+}
+
 /// A shuffled order for Randomize.
 pub fn shuffle<T>(items: &mut [T]) {
     let mut s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1;
@@ -138,6 +232,54 @@ mod tests {
 
     fn t(album: &str, n: &str, codec: &str, rate: u32, ch: u16) -> Track {
         Track { album: album.into(), track_no: n.into(), codec: codec.into(), rate, channels: ch, artist: "A".into(), ..Default::default() }
+    }
+
+    /// `sort` gives exactly what `compare` does, whatever is in the tags.
+    #[test]
+    fn same_as_compare() {
+        let words = [
+            "", "a", "A", "Abba", "ABBA", "abba 2", "Abba 10", "abba 02", "a1b", "a01b", "a1", "1a", "0", "00", "007", "7", "10", "99999999999999999999999", "Émile", "émile", "Zoë", "zoe",
+            "İzel", "iz", "i", "İ", "j", "ß", "ẞ", "ΟΔΟΣ", "οδος", "Björk", "björk 3", "日本", "日本 2", "🎵", " x", "!", "~", "a/b", "a:b", "a b", "3/12", "12", "x9", "x10", "-6.54 dB", "+1.2 dB", "-10 dB", "0.98",
+            "1973", "1973-05-01", "D:\\Music\\1.flac", "D:\\Music\\1\\x.flac", "/d.iso", "/D.ISO", "/b/BDMV/index.bdmv", "٣", "é", "é1",
+        ];
+        let mut s = 0x9e3779b97f4a7c15u64;
+        let mut pick = |n: usize| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % n as u64) as usize
+        };
+        let v: Vec<std::sync::Arc<Track>> = (0..1500)
+            .map(|i| {
+                let mut w = || words[pick(words.len())].to_string();
+                let mut t = Track {
+                    id: i, path: w(), title: w(), artist: w(), album: w(), track_no: w(), year: w(), album_artist: w(), disc: w(), codec: w(), genre: w(), composer: w(), comment: w(),
+                    track_gain: w(), track_peak: w(), album_gain: w(), album_peak: w(), ..Default::default()
+                };
+                t.duration = [0.0, 0.5, 200.25, 1e9][pick(4)];
+                t.rate = [0, 44100, 96000, 2822400][pick(4)];
+                t.bits = [0, 1, 16, 24][pick(4)];
+                t.channels = [1, 2, 6][pick(3)];
+                t.subtrack = [0, 1, 2, 101, 102, 201, 1001][pick(7)];
+                t.bitrate = [0, 320, 900][pick(3)];
+                t.size = [0, 5, 1 << 40][pick(3)];
+                std::sync::Arc::new(t)
+            })
+            .collect();
+        let mut keys = vec![Key::Artist, Key::ArtistYearAlbumDiscTrack, Key::Album, Key::TrackNumber, Key::Title, Key::Path, Key::Year];
+        keys.extend(crate::columns::ALL.iter().map(|c| Key::Column(c.id)));
+        for key in keys {
+            for descending in [false, true] {
+                let mut want = v.clone();
+                want.sort_by(|a, b| {
+                    let o = compare(key, a, b);
+                    if descending { o.reverse() } else { o }
+                });
+                let mut got = v.clone();
+                sort(key, descending, &mut got);
+                assert!(got.iter().zip(&want).all(|(a, b)| a.id == b.id), "{key:?} {descending}");
+            }
+        }
     }
 
     #[test]
