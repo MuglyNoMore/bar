@@ -5,6 +5,14 @@ from multiprocessing import Pool
 # What can't go together, by measurement on a Cortex-A55: l loads, L loads into a lane, h shifts by a register,
 # m multiplications, M those that add too, s stores, P stores of two registers, v whole vectors, S stores of them
 CLASH = {p for a, b in (l.split() for l in ('l lL', 'L L', 'h hMP', 'm mMS', 'M MPS', 'P PsS', 's sS', 'S S', 'v vLS', 'L S')) for q in b for p in (a+q, q+a)}
+# A Cortex-A510 starts three, one of them a multiplication, one a store or a pair, and two loads of one register
+SLOTS = 2
+def core(name):
+    global SLOTS, CLASH
+    if name == 'a510': SLOTS = 3; CLASH = {p for a, b in (l.split() for l in ('l PsS', 'L lLPsS', 'V lPs', 'm mM', 'M mM', 'P PsS', 's sS', 'S S')) for q in b for p in (a+q, q+a)}
+def own(a55, a510):
+    """The source with the loops of the core that `core` was called for."""
+    return a510 if SLOTS == 3 else a55
 class Op:
     """An instruction: what it reads and writes, by name, `t_x` being a register to be found (`t_V` a vector) and `x+1` one
     that is wanted a cycle early; the cycles to its result; its kind, as in CLASH, or i, or x or y for a cycle to itself.
@@ -45,7 +53,7 @@ def schedule(ops, pred, pool, prio, rnd, noise, limit, window):
     line = sorted(range(n), key=lambda i: -pr[i]); front = 0; done = [False]*n
     ready = {i: 0 for i in range(n) if not left[i]}; tm = {}; order = []; t = 0
     while len(order) < n:
-        slots, used = 2, []
+        slots, used = SLOTS, []
         while slots > 0:
             best = None
             for i, at in ready.items():
@@ -90,15 +98,15 @@ def cyclic(ops, order, tail=(), rounds=6):
         for o, inst in zip(seq, names):
             g = lambda v: inst.get(v, v)
             rs.append(([(g(v), v in o.early) for v in o.r], [g(v) for v in o.w], [g(v) for v in o.pw], o.lat, o.pipe))
-    ready = {}; t = 0; slots = 2; used = []; marks = []
+    ready = {}; t = 0; slots = SLOTS; used = []; marks = []
     for _ in range(rounds):
         for r, w, pw, lat, p in rs:
             at = t
             for v, e in r:
                 x = ready.get(v, 0) + e
                 if x > at: at = x
-            if at > t: t = at; slots = 2; used = []
-            while slots < (2 if p in 'xy' else 1) or any(p + q in CLASH for q in used): t += 1; slots = 2; used = []
+            if at > t: t = at; slots = SLOTS; used = []
+            while slots < (2 if p in 'xy' else 1) or any(p + q in CLASH for q in used): t += 1; slots = SLOTS; used = []
             for v in w: ready[v] = t + lat
             for v in pw: ready[v] = max(ready.get(v, 0), t + lat)
             used.append(p)

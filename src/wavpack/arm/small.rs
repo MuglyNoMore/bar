@@ -7,10 +7,11 @@
 //! without limits. The sign of the residual times the prediction, which can be 0, says which way the weight
 //! moves.
 use super::super::{predict::Pass, wave::reach};
+use crate::flac::{core_lately, Core};
 use std::arch::naked_asm;
 
 #[repr(C)]
-struct State {
+pub(super) struct State {
     delta: i32,
     weights: [i32; 2],
     /// How many bytes back a delay goes.
@@ -28,19 +29,25 @@ pub(crate) fn undo(pass: &mut Pass, frames: &mut [[i32; 2]], n: usize) {
     pass.process::<false>(&mut frames[..HEAD], n, 0);
     let term = pass.term();
     let done = HEAD + (frames.len() - HEAD) / 2 * 2;
-    let run: Run = match (term, n) {
-        (17, 2) => twice_2,
-        (18, 2) => thrice_2,
-        (1, 2) => last_2,
-        (-1, _) => right_2,
-        (-2, _) => left_2,
-        (-3, _) => crossed_2,
-        (_, 2) => far_2,
-        (17, _) => twice_1,
-        (18, _) => thrice_1,
-        (1, _) => last_1,
-        _ => far_1,
-    };
+    macro_rules! pick {
+        ($at:ident) => {
+            match (term, n) {
+                (17, 2) => $at::twice_2,
+                (18, 2) => $at::thrice_2,
+                (1, 2) => $at::last_2,
+                (-1, _) => $at::right_2,
+                (-2, _) => $at::left_2,
+                (-3, _) => $at::crossed_2,
+                (_, 2) => $at::far_2,
+                (17, _) => $at::twice_1,
+                (18, _) => $at::thrice_1,
+                (1, _) => $at::last_1,
+                _ => $at::far_1,
+            }
+        };
+    }
+    let run: Run = if matches!(core_lately(), Core::A510 | Core::A715) { pick!(a510) } else { pick!(self) };
+
     let mut s = State { delta: pass.delta(), weights: pass.weights(), back: 8 * reach(term) as u32 };
     let base = frames.as_mut_ptr();
     // SAFETY: that many frames are there, an even number, and eight before them.
@@ -60,7 +67,7 @@ pub(crate) fn undo(pass: &mut Pass, frames: &mut [[i32; 2]], n: usize) {
 macro_rules! run {
     ($name:ident: $($line:literal)*) => {
         #[unsafe(naked)]
-        unsafe extern "C" fn $name(from: *mut [i32; 2], to: *const [i32; 2], s: *mut State) {
+        pub(super) unsafe extern "C" fn $name(from: *mut [i32; 2], to: *const [i32; 2], s: *mut State) {
             naked_asm!(
                 "str x2, [sp, #-16]!",
                 "ldp w3, w4, [x2, #4]",
@@ -85,6 +92,8 @@ macro_rules! run {
         }
     };
 }
+
+mod a510;
 
 // The order of the instructions was found by a program, to leave the least time unused on a Cortex-A55, by
 // the times they take there.

@@ -1,5 +1,5 @@
 """FLAC's Rice codes: src/flac/rice64.rs."""
-import re, race, source
+import re, race, sched, source
 from sched import Op
 import os
 SRC = os.path.dirname(os.path.abspath(__file__)) + '/../../src/'
@@ -53,7 +53,7 @@ class Loop:
         for t in texts: kept = re.search(r'mov (x\d+), x3', t).group(1); full.append('\n'.join(head + [t] + [l.replace('<SAVE>', kept) for l in tail]))
         r = race.race(full, [], [], CODES.replace('K)', f'{s.k})').replace(',K', f',{s.k}').replace('<<K', f'<<{s.k}'), '', f'FN(o,4096l,bits,0l,{s.k}l,(long)(sizeof bits-64)*8)')
         return [(a/4096, b/4096) for a, b in r]
-    def present(s): return '\n'.join(source.literals(re.search(r'reader! \{ %s, .*?:\n(.*?)\n\}' % s.name, open(SRC + 'flac/rice64.rs').read(), re.S).group(1)))
+    def present(s): return '\n'.join(source.literals(re.search(r'reader! \{ %s, .*?:\n(.*?)\n\}' % s.name, open(SRC + sched.own('flac/rice64.rs', 'flac/rice64_a510.rs')).read(), re.S).group(1)))
     def rust(s, lines):
         kept = next(m.group(1) for m in (re.match(r'mov (x\d+), x3', l) for l in lines) if m)
         return f'reader! {{ {s.name}, {s.group}, {2*s.group}, {8*s.group}, "{kept}":\n' + ''.join(f'    "{l}"\n' for l in lines) + '}\n'

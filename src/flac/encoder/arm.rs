@@ -21,6 +21,7 @@ use super::super::fixed;
 use super::super::lpc::{self, FormState, SignalForms, MAX_LPC_ORDER};
 use super::super::md5;
 use super::frame::{self, Arrangement, Kernels};
+use super::sve;
 
 /// Puts the NEON kernels into `kernels`.
 pub fn install(kernels: &mut Kernels, max_lpc_order: u32) {
@@ -31,6 +32,7 @@ pub fn install(kernels: &mut Kernels, max_lpc_order: u32) {
     kernels.fixed_compute_best_predictor_wide = fixed_compute_best_predictor_wide;
     kernels.lpc_compute_residual_from_qlp_coefficients = residual;
     kernels.lpc_compute_residual_from_qlp_coefficients_16bit = residual;
+    kernels.lpc_compute_residual_from_qlp_coefficients_64bit = residual_wide;
     kernels.lpc_compute_lp_coefficients_four = Some(lpc::compute_lp_coefficients_of_four);
     kernels.precompute_partition_info_sums = precompute_partition_info_sums;
     kernels.set_partitioned_rice = Some(set_partitioned_rice);
@@ -156,6 +158,24 @@ fn residual_halves<const ORDER: usize>(halves: &[i16], data: &[i32], c: &[i32; M
             vst1q_s32(to.add(4), vsubq_s32(vld1q_s32(from.add(4)), vshlq_s32(high, right)));
         }
     }
+}
+
+/// [`lpc::compute_residual_from_qlp_coefficients_wide`].
+#[allow(clippy::too_many_arguments)]
+fn residual_wide(
+    signal: &[i32],
+    at: usize,
+    data_len: u32,
+    qlp_coeff: &[i32; MAX_LPC_ORDER],
+    order: u32,
+    lp_quantization: i32,
+    residual: &mut [i32],
+    forms: &mut SignalForms,
+) {
+    if sve::wanted(order) && sve::residual(signal, at, data_len, qlp_coeff, order, lp_quantization, residual, forms) {
+        return;
+    }
+    lpc::compute_residual_from_qlp_coefficients_wide_inline(signal, at, data_len, qlp_coeff, order, lp_quantization, residual)
 }
 
 /// [`lpc::compute_residual_from_qlp_coefficients`].
@@ -982,6 +1002,33 @@ mod tests {
                         residual(&signal, order, len as u32, &c, order as u32, shift, &mut a, &mut forms);
                         lpc::compute_residual_from_qlp_coefficients_inline(&signal, order, len as u32, &c, order as u32, shift, &mut b);
                         assert_eq!(a, b, "order {order}, {len} samples of {bits} bits");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_residuals_match_the_portable_ones() {
+        if !std::arch::is_aarch64_feature_detected!("sve") {
+            return;
+        }
+        let mut rng = Rng(0x2345_6789_abcd);
+        for order in 1..=12 {
+            for len in [0, 1, 7, 8, 9, 16, 100, 511, 520, 1031, 4096 - order] {
+                for bits in [8, 16, 24, 25, 31, 32] {
+                    let signal: Vec<i32> = (0..order + len).map(|_| rng.sample(bits)).collect();
+                    let c: [i32; MAX_LPC_ORDER] = std::array::from_fn(|_| rng.sample(15));
+                    let shift = (rng.next() % 16) as i32;
+                    let (mut a, mut b) = (vec![0; len], vec![0; len]);
+                    lpc::compute_residual_from_qlp_coefficients_wide_inline(&signal, order, len as u32, &c, order as u32, shift, &mut b);
+                    let mut forms = SignalForms::default();
+                    // Twice, the second time from the layout made for the first.
+                    for _ in 0..2 {
+                        a.fill(0);
+                        let done = super::super::sve::residual(&signal, order, len as u32, &c, order as u32, shift, &mut a, &mut forms);
+                        assert!(done || bits == 32);
+                        assert!(!done || a == b, "order {order}, {len} samples of {bits} bits");
                     }
                 }
             }

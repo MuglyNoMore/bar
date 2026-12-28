@@ -1,6 +1,6 @@
 """WavPack's word reader: `word!` in src/wavpack/arm.rs. What it does is taken from its lines below, one after the other,
 each result getting a register of its own."""
-import re, race, source
+import re, race, sched, source
 from sched import Op
 import os
 SRC = os.path.dirname(os.path.abspath(__file__)) + '/../../src/'
@@ -148,7 +148,7 @@ class Loop:
         r = race.race([fill(t, 0) + '\n' + fill(t, 1) for t in texts], BEFORE, AFTER, STATE, SETUP, 'used=((unsigned long(*)())fs[i])(&st,o,bits,0,39000l,med,sh)')
         return [(a/1024, b/1024) for a, b in r]
     def present(s):
-        t = open(SRC + 'wavpack/arm.rs').read(); t = t[t.index('macro_rules! word {'):]
+        t = open(SRC + sched.own('wavpack/arm.rs', 'wavpack/arm/word_a510.rs')).read(); t = t[re.search(r'macro_rules! word(_a510)? \{', t).start():]
         return '\n'.join(source.unquoted(t[t.index('concat!(')+8:t.index('\n        )\n')], NAMES))
     def rust(s, lines): return ''.join('            ' + source.quoted(l, NAMES) + '\n' for l in lines)
 LOOPS = {'word': Loop()}

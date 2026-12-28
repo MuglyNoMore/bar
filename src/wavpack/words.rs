@@ -719,7 +719,7 @@ pub(super) mod tests {
             super::super::x86::INTEL.set(None);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        come_back();
+        crate::flac::on_all_cores(come_back);
     }
     fn come_back() {
         let mut x = 1u32;

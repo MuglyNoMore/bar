@@ -1,15 +1,16 @@
 """DST's bit loop, two bits and half of a channel's sums: src/dst/arm/small.rs."""
-import re, race, source
+import re, race, sched, source
 from sched import Op
 import os
 SRC = os.path.dirname(os.path.abspath(__file__)) + '/../../src/'
 # {H0} {N0} {N1}: the newest bits of the first bit's channel, the second one's, the one's after that; {T0} {T1}: tables of the
 # second one's and the one's after; {K0} {K1} their sums; {S*}: the additions' channel. x7 x8 its row and sums, x14 x17 8 further, x0 16
 def make(kind):
+    whole=sched.SLOTS==3 # a Cortex-A510 loads sixteen bytes faster at once
     ops=[]; o=lambda *a: ops.append(Op(*a))
     if kind[0]=='a':
         o('ubfx w7, {SN}, #{SB}, #4','ha hb hc','x7',2); o('ldr x8, [sp, #{SR}]','','x8',3,'l'); o('add x7, x8, x7, lsl #8','x8 x7+1','x7')
-        o('add x8, x13, #{SL}','x13','x8'); o('add x8, x8, #{SH}, lsl #12','x8','x8',1); lane=16 if kind[1]=='o' else 8; o(f'add x14, x7, #{lane}','x7','x14'); o(f'add x17, x8, #{lane}','x8','x17')
+        o('add x8, x13, #{SL}','x13','x8'); o('add x8, x8, #{SH}, lsl #12','x8','x8',1); lane=16 if kind[1]=='o' else 8; whole or (o(f'add x14, x7, #{lane}','x7','x14'), o(f'add x17, x8, #{lane}','x8','x17'))
         o('ldr <r:x>, [x12]','x12','t_r',3,'l'); o('eor <s:x>, x11, #63','x11','t_s'); o('add x12, x12, <s:x>, lsr #3','x12 t_s+1','x12')
         o('rev <r:x>, <r:x>','t_r','t_r'); o('lsr <r:x>, <r:x>, x11','t_r x11','t_r',1,'h'); o('orr x11, x11, #56','x11','x11'); o('orr x10, x10, <r:x>','x10 t_r','x10')
     for i in range(2):
@@ -36,6 +37,11 @@ def make(kind):
     for q,p in (P[:cut] if kind[0]=='a' else P[cut:]):
         j=q if kind[0]=='a' else q-cut; r=f'v{j}' if j<8 else f'v{j+16}'; s=f'v{16+j}'; n=8*where[q]; R,Z=r[1:],s[1:]
         if p=='cc': o(f'ldr q{R}, [x7, #{n}]','x7',r,3,'l'); o(f'str q{R}, [x8, #{n}]',f'x8 {r}','',1,'S'); continue
+        A=lambda x,b,v: f'{"ldur" if n%16 else "ldr"} q{x}, [{b}, #{n}]'
+        if whole and p in '23':
+            o(A(R,'x7',r),'x7',r,3,'V')
+            o(A(Z,'x8',s) if p=='2' else f'ldr d{Z}, [x8, #{n}]','x8',s,3,'V')
+            o(f'add {r}.8h, {r}.8h, {s}.8h',f'{r} {s}',r,3,'v'); o(f'{"stur" if n%16 else "str"} q{R}, [x8, #{n}]',f'x8 {r}','',1,'S'); continue
         o(f'ldr d{R}, [x7, #{n}]','x7',r,3,'l')
         if p=='c': o(f'str d{R}, [x8, #{n}]',f'x8 {r}','',1,'S'); continue
         if p in '23': o(f'ld1 {{{{{r}.d}}}}[1], [x14], x0',f'x14 {r} x0',f'{r} x14',3,'L')
@@ -66,7 +72,7 @@ class Loop:
             'for(int i=0;i<4096;i++)tab[i]=0x20000000;for(int i=0;i<8192;i++)code[i]=i*77', 'FN(sums,rows,code,(char*)tab+4096)')
         return [(a/512, b/512) for a, b in r]
     def present(s):
-        t = open(SRC + 'dst/arm/small.rs').read(); t = t[t.index(f'    ({s.name} $s:tt'):]
+        t = open(SRC + sched.own('dst/arm/small.rs', 'dst/arm/small/a510.rs')).read(); t = t[t.index(f'    ({s.name} $s:tt'):]
         return '\n'.join(source.unquoted(t[t.index('concat!(')+8:t.index('\n        )\n')], NAMES))
     def rust(s, lines): return ''.join('            ' + source.quoted(l, NAMES) + '\n' for l in lines)
 LOOPS = {n.replace(' ', '_'): Loop(n, k) for n, k in (('even begin', 'ae'), ('even end', 'be'), ('odd begin', 'ao'), ('odd end', 'bo'))}

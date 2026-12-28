@@ -1,5 +1,5 @@
 """WavPack's predictors: src/wavpack/arm/small.rs."""
-import re, race, source
+import re, race, sched, source
 from sched import Op
 import os
 SRC = os.path.dirname(os.path.abspath(__file__)) + '/../../src/'
@@ -59,7 +59,7 @@ class Loop:
         r = race.race(texts, BEFORE, after, 'static int fr[4400];struct S{int d,w[2],b;};', 'for(int i=0;i<4400;i++)fr[i]=(i*7919%4001)-2000;struct S s={2,{300,200},24}', 'FN(fr+32,fr+32+4096,&s)')
         return [(a/2048/s.n, b/2048/s.n) for a, b in r]
     def present(s):
-        t = open(SRC + 'wavpack/arm/small.rs').read()
+        t = open(SRC + sched.own('wavpack/arm/small.rs', 'wavpack/arm/small/a510.rs')).read()
         return '\n'.join(source.literals(re.search(r'run! \{ %s_%d:\n(.*?)\n\}' % (NAMES[s.term], s.n), t, re.S).group(1))[:-1 if s.more else None])
     def rust(s, lines): return ''.join(f'    "{l}"\n' for l in lines + s.more)
 LOOPS = {f'{NAMES[t]}_{n}': Loop(t, n) for t, n in ((17,2),(18,2),(1,2),(2,2),(-1,2),(-2,2),(-3,2),(17,1),(18,1),(1,1),(2,1))}

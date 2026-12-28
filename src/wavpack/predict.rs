@@ -123,7 +123,7 @@ impl Pass {
             return;
         }
         #[cfg(target_arch = "aarch64")]
-        if frames.len() >= 64 && passes.len() > 1 && super::arm::available() {
+        if frames.len() >= 64 && super::arm::all_in_one(passes.len(), ENCODE) {
             // SAFETY: the lengths and weights are in range.
             unsafe { super::arm::passes::<ENCODE>(passes, frames, n) };
             return;
@@ -140,6 +140,22 @@ impl Pass {
             return;
         }
         let _ = (steady, md5);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // As much as stays in the first cache, there and back.
+            const PART: usize = 1024;
+            let (mut one, mut other) = ([[0; 2]; PART], [[0; 2]; PART]);
+            let (mut from, mut to) = (&mut one, &mut other);
+            for part in frames.chunks_mut(PART) {
+                from[..part.len()].copy_from_slice(part);
+                for p in passes.iter_mut() {
+                    p.apart::<false, true>(&from[..part.len()], &mut to[..part.len()], n);
+                    std::mem::swap(&mut from, &mut to);
+                }
+                part.copy_from_slice(&from[..part.len()]);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for p in passes {
             p.process::<ENCODE>(frames, n, 0);
         }
@@ -225,13 +241,19 @@ impl Pass {
             return sums;
         }
         let still = STORE && !SUM && self.delta == 0 && self.w.iter().all(|w| w.unsigned_abs() < 1 << 20);
+        // How many more frames are done by assembly.
+        #[cfg(target_arch = "aarch64")]
+        let done = if SUM || still { 0 } else { super::arm::ahead(self, data, out, n) - 8 };
+        #[cfg(not(target_arch = "aarch64"))]
+        let done = 0;
+        let (left, out) = (&data[done..], if STORE { &mut out[done..] } else { out });
         macro_rules! each {
             ($($term:pat => $as:literal)*) => {
                 match (self.term, n) {
-                    $(($term, 1) if still => self.still::<1, $as>(data, out),
-                      ($term, _) if still => self.still::<2, $as>(data, out),
-                      ($term, 1) => self.rest::<SUM, STORE, 1, $as>(data, out, &mut sums),
-                      ($term, _) => self.rest::<SUM, STORE, 2, $as>(data, out, &mut sums),)*
+                    $(($term, 1) if still => self.still::<1, $as>(left, out),
+                      ($term, _) if still => self.still::<2, $as>(left, out),
+                      ($term, 1) => self.rest::<SUM, STORE, 1, $as>(left, out, &mut sums),
+                      ($term, _) => self.rest::<SUM, STORE, 2, $as>(left, out, &mut sums),)*
                     _ => unreachable!("validated predictor term"),
                 }
             };
@@ -694,6 +716,9 @@ mod tests {
     /// samples from silence to 31 bits.
     #[test]
     fn vectors_do_as_the_loops_do() {
+        crate::flac::on_all_cores(as_the_loops_do);
+    }
+    fn as_the_loops_do() {
         let mut x = 7u32;
         let mut next = || {
             x = x.wrapping_mul(1664525).wrapping_add(1013904223);

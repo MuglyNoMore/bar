@@ -46,7 +46,14 @@ pub use md5::{update_all, Md5, ABREAST};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use md5::groups as md5_groups;
 #[cfg(target_arch = "aarch64")]
-pub(crate) use cores::{in_order, in_order_lately};
+pub(crate) use cores::{core, core_lately, in_order, Core};
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(crate) use cores::on_all_cores;
+/// On ARM runs a test with the code for each kind of core, all of which any can run.
+#[cfg(all(test, not(target_arch = "aarch64")))]
+pub(crate) fn on_all_cores(test: impl Fn()) {
+    test()
+}
 #[cfg(target_arch = "x86_64")]
 pub(crate) use cores::slow_vpmulld;
 #[cfg(target_arch = "aarch64")]

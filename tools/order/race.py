@@ -18,6 +18,12 @@ def run(files):
     with tempfile.TemporaryDirectory() as d:
         for name, text in files.items(): open(f'{d}/{name}', 'w').write(text)
         subprocess.run([CC, '-static', '-O1', '-w', *(f'{d}/{f}' for f in files), '-o', d + '/race'], check=True)
+        if HOST == 'adb':
+            there = f'/data/local/tmp/race-{os.getpid()}'
+            subprocess.run(['adb', 'push', d + '/race', there], check=True, capture_output=True)
+            outs = [subprocess.run(['adb', 'shell', f'taskset {1 << int(c):x} {there}'], check=True, capture_output=True, text=True).stdout for c in (SMALL, LARGE)]
+            subprocess.run(['adb', 'shell', 'rm ' + there], check=True)
+            return outs
         there = f'd=$(mktemp -d) && cat >$d/race && chmod +x $d/race && (taskset -c {SMALL} $d/race >$d/a & taskset -c {LARGE} $d/race >$d/b & wait); cat $d/a; echo =; cat $d/b; rm -r $d'
         out = subprocess.run(['ssh', '-C', HOST, there], check=True, stdin=open(d + '/race', 'rb'), capture_output=True).stdout.decode()
     return out.split('=\n')

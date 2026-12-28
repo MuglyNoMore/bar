@@ -37,17 +37,25 @@ Write what is the case, without dates or history. Figures are for one thread.
     own MLP decoder is wrong there in one of `random_streams_as_ffmpeg`'s streams.
 - One thread per track in the converter, which runs a track per thread. Playback and streaming may use more (see Playback threads).
 - No closures with vector instructions in a hot loop unless timed: whether they are inlined changes with unrelated code.
-- On ARM ask `in_order` ([src/flac/cores.rs](src/flac/cores.rs)) which kind of core the thread is on, now and then. What suits one
-  kind slows the other. Phones change their clock: compare cycles there, not times.
+- On ARM ask `core` ([src/flac/cores.rs](src/flac/cores.rs)) which kind of core the thread is on, now and then: `A55`, `A510`, `A715`, `X3` or `Large` for
+  all others, as the A76. What suits one kind slows another; `in_order` is true for the first two. Tests of code that differs run in `on_all_cores`. Phones change their clock: compare cycles there, not times.
 - What a Cortex-A55 does, measured, for assembly there:
   - Loads of 16 bytes and of register pairs hold up what comes next. Use 8-byte loads, `ld1` for a vector's upper half, and single loads.
   - A store across a multiple of 16 bytes costs 2.5 cycles instead of 1.
   - A loaded value takes 3 cycles to arithmetic, 2 to an address. Shifts by a constant take 2, by a register 1.
   - `madd`, shifts by a register and stores of pairs can't start together, nor can two whole-vector instructions, `ld1` or vector stores.
-  - Tables and models foretell a loop's time only roughly. The orders in the `small.rs` files, `rice64.rs` and WavPack's `word!` are the best
-    of thousands that ran on one: changing a line by hand easily costs 10%.
+  - Tables and models foretell a loop's time only roughly. The orders in the `small.rs` files, `ahead.rs`, `rice64.rs` and WavPack's `word!` are the best
+    of thousands that ran on one, those in files with `a510` in their names on an A510: changing a line by hand easily costs 10%.
     [tools/order](tools/order/README.md) finds them: change what a loop does there.
-- Asking `in_order` takes a microsecond: once a frame or batch (`in_order_lately` where that is too often), never for each partition.
+- What a Cortex-A510 does, measured:
+  - It starts three simple instructions a cycle, one of them a multiplication. A vector load and one of a general register can't start together.
+  - Whole vectors load as fast as halves, two a cycle, but across a multiple of 32 bytes cost 2 more. `ld1` into a vector's upper half takes 4 cycles.
+  - Vector stores that aren't aligned to 16 bytes cost 4 to 5 cycles.
+  - Vector arithmetic takes 3 cycles, sums of products 4. It does two whole vectors a cycle, but one `sqrdmlah`; `sadalp` and `sabal` take two or more.
+  - Code for the A55 suits it better than that for large cores.
+- On an A715, X3 or A510 SVE's `sdot` of 16 bits into 64 does four times what a `fmla` of `f64` does. Loading a pair that was
+  only just stored costs an A715 30 cycles.
+- Asking `core` takes a microsecond: once a frame or batch (`core_lately` where that is too often), never for each partition.
 - Intel's processors have code of their own where `slow_vpmulld` ([src/flac/cores.rs](src/flac/cores.rs)) says so. What a Broadwell (AVX2, no AVX-512) does, measured:
   - `vpmulld` takes 10 cycles and two steps, `vpmaddwd` and `vpmuldq` 5 and one. Shifts of 32-bit lanes by a vector (`vpsllvd` and the like) are three
     steps, of 64-bit lanes one. Variable blends take the one port for shuffles twice.
@@ -100,77 +108,77 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 | | Clips | Zen 4 | Zen 2 | Broadwell | X3 | A715 | A76 | A510 | A55 | A76, 32-bit | A55, 32-bit |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | 16/44.1 1.0 | 3 | 3.4 | 3.2 | 2.6 | 1.6 | 1.7 | 1.7 | 1.5 | 1.9 | 1.3 | 1.4 |
-| 16/44.1 2.0 | 5 | 3.5 | 3.2 | 2.1 | 2.7 | 2.2 | 2.1 | 2.3 | 3.1 | 1.6 | 2.5 |
+| 16/44.1 2.0 | 5 | 3.5 | 3.2 | 2.1 | 2.7 | 2.2 | 2.1 | 2.4 | 3.1 | 1.6 | 2.5 |
 | 16/44.1 4.0 | 5 | 3.4 | 3.1 | 2.1 | 2.8 | 2.3 | 2.2 | 2.3 | 3.0 | 1.5 | 2.6 |
 | 16/44.1 5.1 | 5 | 3.2 | 3.2 | 2.1 | 2.4 | 2.0 | 1.9 | 2.3 | 3.1 | 1.4 | 2.5 |
 | 16/48 2.0 | 5 | 3.5 | 3.2 | 2.2 | 2.7 | 2.2 | 2.1 | 2.4 | 3.2 | 1.6 | 2.5 |
 | 16/48 5.1 | 5 | 3.4 | 3.1 | 2.1 | 2.6 | 2.1 | 2.0 | 2.4 | 3.2 | 1.5 | 2.5 |
 | 16/96 2.0 | 5 | 4.0 | 3.1 | 2.3 | 3.0 | 2.6 | 2.5 | 2.5 | 3.2 | 1.7 | 2.6 |
-| 16/96 5.1 | 3 | 3.6 | 3.2 | 2.2 | 2.6 | 2.2 | 2.1 | 2.4 | 3.3 | 1.5 | 2.7 |
-| 16/192 2.0 | 2 | 3.6 | 2.9 | 2.1 | 2.8 | 2.5 | 2.4 | 2.1 | 2.8 | 1.5 | 2.3 |
+| 16/96 5.1 | 3 | 3.6 | 3.2 | 2.2 | 2.6 | 2.1 | 2.1 | 2.5 | 3.2 | 1.5 | 2.7 |
+| 16/192 2.0 | 2 | 3.6 | 2.9 | 2.1 | 2.8 | 2.5 | 2.4 | 2.2 | 2.8 | 1.5 | 2.3 |
 | 24/44.1 2.0 | 5 | 2.8 | 2.6 | 2.2 | 2.3 | 2.1 | 2.2 | 2.3 | 2.9 | 1.7 | 2.5 |
-| 24/44.1 4.0 | 5 | 2.6 | 2.4 | 2.1 | 2.4 | 2.3 | 2.3 | 2.4 | 3.3 | 1.8 | 2.8 |
-| 24/44.1 5.0 | 4 | 2.8 | 2.6 | 2.2 | 2.3 | 2.2 | 2.2 | 2.5 | 3.6 | 1.8 | 3.0 |
-| 24/44.1 5.1 | 5 | 2.6 | 2.4 | 2.1 | 2.2 | 2.1 | 2.1 | 2.6 | 3.5 | 1.8 | 2.9 |
-| 24/44.1 7.1 | 4 | 2.7 | 2.5 | 2.2 | 2.3 | 2.2 | 2.2 | 2.7 | 3.4 | 1.8 | 2.9 |
-| 24/48 2.0 | 5 | 2.7 | 2.5 | 2.2 | 2.3 | 2.2 | 2.1 | 2.2 | 2.8 | 1.7 | 2.5 |
-| 24/48 4.0 | 5 | 2.7 | 2.5 | 2.2 | 2.3 | 2.2 | 2.3 | 2.4 | 3.3 | 1.8 | 2.8 |
-| 24/48 5.0 | 5 | 3.0 | 2.8 | 2.4 | 2.3 | 2.1 | 2.2 | 2.5 | 3.5 | 1.7 | 2.6 |
-| 24/48 5.1 | 5 | 2.7 | 2.5 | 2.2 | 2.2 | 2.1 | 2.2 | 2.6 | 3.4 | 1.7 | 2.7 |
-| 24/48 7.1 | 5 | 3.0 | 2.8 | 2.3 | 2.4 | 2.3 | 2.3 | 2.6 | 3.3 | 1.7 | 2.6 |
-| 24/88.2 2.0 | 5 | 3.0 | 2.8 | 2.3 | 2.4 | 2.2 | 2.3 | 2.2 | 2.8 | 1.8 | 2.4 |
-| 24/88.2 4.0 | 5 | 2.8 | 2.6 | 2.2 | 2.6 | 2.5 | 2.6 | 2.3 | 3.1 | 1.8 | 2.7 |
-| 24/88.2 5.0 | 5 | 3.0 | 2.8 | 2.4 | 2.3 | 2.2 | 2.2 | 2.4 | 3.3 | 1.6 | 2.4 |
+| 24/44.1 4.0 | 5 | 2.6 | 2.4 | 2.1 | 2.4 | 2.3 | 2.3 | 2.4 | 3.2 | 1.8 | 2.8 |
+| 24/44.1 5.0 | 4 | 2.8 | 2.6 | 2.2 | 2.3 | 2.2 | 2.2 | 2.6 | 3.5 | 1.8 | 3.0 |
+| 24/44.1 5.1 | 5 | 2.6 | 2.4 | 2.1 | 2.2 | 2.1 | 2.1 | 2.6 | 3.4 | 1.8 | 2.9 |
+| 24/44.1 7.1 | 4 | 2.7 | 2.5 | 2.2 | 2.3 | 2.1 | 2.3 | 2.7 | 3.4 | 1.8 | 2.9 |
+| 24/48 2.0 | 5 | 2.7 | 2.5 | 2.2 | 2.3 | 2.2 | 2.1 | 2.3 | 2.8 | 1.7 | 2.5 |
+| 24/48 4.0 | 5 | 2.7 | 2.5 | 2.2 | 2.3 | 2.2 | 2.3 | 2.5 | 3.3 | 1.8 | 2.8 |
+| 24/48 5.0 | 5 | 3.0 | 2.8 | 2.4 | 2.3 | 2.1 | 2.2 | 2.6 | 3.4 | 1.7 | 2.6 |
+| 24/48 5.1 | 5 | 2.7 | 2.5 | 2.2 | 2.2 | 2.1 | 2.2 | 2.6 | 3.3 | 1.7 | 2.7 |
+| 24/48 7.1 | 5 | 3.0 | 2.8 | 2.3 | 2.4 | 2.3 | 2.4 | 2.7 | 3.3 | 1.7 | 2.6 |
+| 24/88.2 2.0 | 5 | 3.0 | 2.8 | 2.3 | 2.4 | 2.2 | 2.3 | 2.3 | 2.8 | 1.8 | 2.4 |
+| 24/88.2 4.0 | 5 | 2.8 | 2.6 | 2.2 | 2.6 | 2.5 | 2.6 | 2.3 | 3.2 | 1.8 | 2.7 |
+| 24/88.2 5.0 | 5 | 3.0 | 2.8 | 2.4 | 2.3 | 2.2 | 2.2 | 2.4 | 3.2 | 1.6 | 2.4 |
 | 24/88.2 5.1 | 5 | 3.0 | 2.8 | 2.3 | 2.6 | 2.5 | 2.5 | 2.6 | 3.4 | 1.8 | 2.7 |
 | 24/96 1.0 | 5 | 2.8 | 2.8 | 2.6 | 2.3 | 2.4 | 1.6 | 1.7 | 2.0 | 1.0 | 1.0 |
-| 24/96 2.0 | 5 | 3.0 | 2.8 | 2.2 | 2.3 | 2.2 | 2.3 | 2.2 | 2.8 | 1.7 | 2.3 |
-| 24/96 4.0 | 5 | 3.0 | 2.7 | 2.3 | 2.5 | 2.5 | 2.7 | 2.3 | 3.2 | 1.9 | 2.7 |
-| 24/96 5.0 | 5 | 3.0 | 2.9 | 2.4 | 2.4 | 2.3 | 2.3 | 2.3 | 3.3 | 1.6 | 2.5 |
+| 24/96 2.0 | 5 | 3.0 | 2.8 | 2.2 | 2.4 | 2.2 | 2.3 | 2.2 | 2.7 | 1.7 | 2.3 |
+| 24/96 4.0 | 5 | 3.0 | 2.7 | 2.3 | 2.5 | 2.4 | 2.6 | 2.3 | 3.2 | 1.9 | 2.7 |
+| 24/96 5.0 | 5 | 3.0 | 2.9 | 2.4 | 2.4 | 2.3 | 2.3 | 2.4 | 3.2 | 1.6 | 2.5 |
 | 24/96 5.1 | 5 | 2.9 | 2.7 | 2.2 | 2.4 | 2.3 | 2.3 | 2.5 | 3.3 | 1.7 | 2.6 |
-| 24/96 7.1 | 2 | 3.0 | 2.8 | 2.3 | 2.5 | 2.3 | 2.4 | 2.8 | 3.5 | 1.8 | 2.9 |
-| 24/176.4 2.0 | 5 | 2.8 | 2.7 | 2.2 | 2.1 | 2.0 | 2.1 | 2.1 | 2.6 | 1.6 | 2.2 |
-| 24/176.4 5.1 | 2 | 3.1 | 2.9 | 2.4 | 2.3 | 2.2 | 2.4 | 3.1 | 3.9 | 1.7 | 2.9 |
-| 24/192 2.0 | 5 | 3.1 | 2.8 | 2.3 | 2.3 | 2.2 | 2.3 | 2.3 | 3.0 | 1.8 | 2.5 |
-| 24/192 4.0 | 5 | 2.9 | 2.7 | 2.3 | 2.4 | 2.4 | 2.4 | 2.7 | 3.7 | 1.9 | 3.0 |
+| 24/96 7.1 | 2 | 3.0 | 2.8 | 2.3 | 2.4 | 2.3 | 2.5 | 2.9 | 3.5 | 1.8 | 2.9 |
+| 24/176.4 2.0 | 5 | 2.8 | 2.7 | 2.2 | 2.1 | 2.0 | 2.1 | 2.2 | 2.6 | 1.6 | 2.2 |
+| 24/176.4 5.1 | 2 | 3.1 | 2.9 | 2.4 | 2.3 | 2.2 | 2.4 | 3.1 | 3.8 | 1.7 | 2.9 |
+| 24/192 2.0 | 5 | 3.1 | 2.8 | 2.3 | 2.3 | 2.2 | 2.4 | 2.4 | 3.0 | 1.8 | 2.5 |
+| 24/192 4.0 | 5 | 2.9 | 2.7 | 2.3 | 2.5 | 2.3 | 2.4 | 2.7 | 3.6 | 1.9 | 3.0 |
 | 24/192 5.1 | 5 | 2.8 | 2.6 | 2.2 | 2.3 | 2.2 | 2.3 | 2.9 | 3.8 | 1.8 | 3.1 |
 | 24/352.8 2.0 | 5 | 2.8 | 2.8 | 2.2 | 2.4 | 2.1 | 2.2 | 1.9 | 2.3 | 1.5 | 1.9 |
-| 24/352.8 5.1 | 3 | 3.1 | 2.8 | 2.4 | 2.4 | 2.3 | 2.4 | 3.1 | 4.0 | 1.8 | 3.1 |
-| 32/44.1 2.0 | 3 | 1.3 | 1.5 | 1.3 | 1.6 | 1.6 | 1.4 | 1.4 | 1.4 | 1.0 | 1.0 |
-| 32/48 7.1 | 5 | 3.0 | 2.8 | 2.3 | 2.3 | 2.2 | 2.3 | 2.8 | 3.4 | 1.8 | 2.7 |
-| 32/96 5.1 | 2 | 2.9 | 2.7 | 2.3 | 2.3 | 2.2 | 2.4 | 2.9 | 3.8 | 1.8 | 3.0 |
+| 24/352.8 5.1 | 3 | 3.1 | 2.8 | 2.4 | 2.4 | 2.2 | 2.4 | 3.1 | 3.9 | 1.8 | 3.1 |
+| 32/44.1 2.0 | 3 | 1.3 | 1.5 | 1.3 | 1.6 | 1.5 | 1.4 | 1.4 | 1.4 | 1.0 | 1.0 |
+| 32/48 7.1 | 5 | 3.0 | 2.8 | 2.3 | 2.3 | 2.2 | 2.3 | 2.9 | 3.5 | 1.8 | 2.7 |
+| 32/96 5.1 | 2 | 2.9 | 2.7 | 2.3 | 2.3 | 2.2 | 2.4 | 3.0 | 3.8 | 1.8 | 3.0 |
 
 **WavPack decoding**
 
 | | Clips | Zen 4 | Zen 2 | Broadwell | X3 | A715 | A76 | A510 | A55 | A76, 32-bit | A55, 32-bit |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 16/44.1 2.0, fast | 5 | 2.4 | 2.4 | 2.1 | 1.9 | 2.1 | 2.2 | 1.9 | 2.5 | 1.9 | 2.7 |
-| 16/44.1 2.0, normal | 5 | 2.6 | 2.6 | 2.4 | 2.1 | 2.2 | 2.3 | 2.2 | 2.7 | 1.8 | 2.7 |
-| 16/44.1 2.0, high | 5 | 3.2 | 3.1 | 2.7 | 2.0 | 1.9 | 1.9 | 2.4 | 2.8 | 2.0 | 2.7 |
-| 16/44.1 2.0, very high | 5 | 3.6 | 3.4 | 3.0 | 2.0 | 1.9 | 1.9 | 2.5 | 2.9 | 1.9 | 2.7 |
-| 24/48 2.0, fast | 5 | 2.3 | 2.4 | 2.1 | 1.8 | 2.0 | 2.2 | 1.9 | 2.5 | 1.9 | 2.6 |
-| 24/48 2.0, normal | 5 | 2.6 | 2.6 | 2.4 | 2.1 | 2.2 | 2.3 | 2.2 | 2.7 | 1.9 | 2.7 |
-| 24/48 2.0, high | 5 | 3.1 | 3.1 | 2.5 | 2.0 | 1.9 | 2.0 | 2.5 | 2.9 | 2.1 | 2.7 |
-| 24/48 2.0, very high | 5 | 3.5 | 3.4 | 2.8 | 1.9 | 2.0 | 1.9 | 2.6 | 3.0 | 2.0 | 2.7 |
-| 24/48 5.1, fast | 5 | 1.8 | 1.9 | 1.6 | 1.3 | 1.5 | 1.6 | 1.5 | 2.0 | 1.6 | 1.9 |
-| 24/48 5.1, normal | 5 | 2.1 | 2.1 | 1.8 | 1.5 | 1.6 | 1.7 | 1.8 | 2.2 | 1.6 | 2.0 |
-| 24/48 5.1, high | 5 | 2.6 | 2.6 | 2.1 | 1.7 | 1.6 | 1.7 | 2.0 | 2.4 | 1.7 | 2.1 |
-| 24/48 5.1, very high | 5 | 3.0 | 2.9 | 2.4 | 1.5 | 1.5 | 1.6 | 2.2 | 2.5 | 1.8 | 2.3 |
-| 24/88.2 2.0, as found | 4 | 2.6 | 2.7 | 2.4 | 2.0 | 2.1 | 2.2 | 2.1 | 2.7 | 2.0 | 2.7 |
-| 24/96 2.0, fast | 5 | 2.3 | 2.4 | 2.1 | 1.8 | 2.0 | 2.1 | 1.9 | 2.5 | 1.9 | 2.6 |
-| 24/96 2.0, normal | 5 | 2.6 | 2.6 | 2.4 | 2.1 | 2.2 | 2.2 | 2.2 | 2.7 | 1.9 | 2.7 |
-| 24/96 2.0, high | 5 | 3.0 | 3.1 | 2.5 | 2.0 | 1.9 | 2.0 | 2.5 | 2.9 | 2.1 | 2.7 |
-| 24/96 2.0, very high | 5 | 3.5 | 3.4 | 2.8 | 1.9 | 2.0 | 1.9 | 2.6 | 3.0 | 2.0 | 2.7 |
-| 24/96 5.1, fast | 5 | 1.8 | 1.8 | 1.5 | 1.3 | 1.4 | 1.6 | 1.5 | 1.9 | 1.5 | 1.9 |
-| 24/96 5.1, normal | 5 | 2.0 | 2.0 | 1.8 | 1.5 | 1.6 | 1.7 | 1.8 | 2.1 | 1.6 | 2.0 |
-| 24/96 5.1, high | 5 | 2.5 | 2.6 | 2.0 | 1.6 | 1.6 | 1.7 | 2.0 | 2.3 | 1.7 | 2.1 |
-| 24/96 5.1, very high | 5 | 3.0 | 2.9 | 2.3 | 1.5 | 1.5 | 1.5 | 2.1 | 2.5 | 1.7 | 2.2 |
-| 24/192 2.0, fast | 5 | 2.3 | 2.4 | 2.1 | 1.8 | 2.0 | 2.1 | 1.9 | 2.5 | 1.9 | 2.6 |
-| 24/192 2.0, normal | 5 | 2.6 | 2.6 | 2.4 | 2.0 | 2.2 | 2.3 | 2.2 | 2.7 | 1.9 | 2.7 |
-| 24/192 2.0, high | 5 | 3.1 | 3.2 | 2.5 | 2.0 | 1.9 | 2.0 | 2.5 | 2.9 | 2.1 | 2.7 |
-| 24/192 2.0, very high | 5 | 3.5 | 3.4 | 2.8 | 1.9 | 2.0 | 1.9 | 2.6 | 3.0 | 2.0 | 2.7 |
-| 24/192 2.0, as found | 1 | 3.6 | 3.5 | 2.9 | 1.9 | 2.0 | 1.9 | 2.6 | 3.1 | 2.0 | 2.8 |
+| 16/44.1 2.0, fast | 5 | 2.4 | 2.4 | 2.1 | 2.0 | 2.2 | 2.3 | 2.2 | 2.5 | 1.9 | 2.7 |
+| 16/44.1 2.0, normal | 5 | 2.6 | 2.6 | 2.4 | 2.1 | 2.2 | 2.3 | 2.5 | 2.7 | 1.8 | 2.7 |
+| 16/44.1 2.0, high | 5 | 3.2 | 3.1 | 2.7 | 2.0 | 2.1 | 2.1 | 2.7 | 2.8 | 2.0 | 2.7 |
+| 16/44.1 2.0, very high | 5 | 3.6 | 3.4 | 3.0 | 2.0 | 2.0 | 2.1 | 2.8 | 2.9 | 1.9 | 2.7 |
+| 24/48 2.0, fast | 5 | 2.3 | 2.4 | 2.1 | 2.0 | 2.1 | 2.2 | 2.1 | 2.5 | 1.9 | 2.6 |
+| 24/48 2.0, normal | 5 | 2.6 | 2.6 | 2.4 | 2.1 | 2.2 | 2.2 | 2.5 | 2.7 | 1.9 | 2.7 |
+| 24/48 2.0, high | 5 | 3.1 | 3.1 | 2.5 | 2.0 | 2.1 | 2.2 | 2.8 | 2.9 | 2.1 | 2.7 |
+| 24/48 2.0, very high | 5 | 3.5 | 3.4 | 2.8 | 1.9 | 2.1 | 2.1 | 2.9 | 3.0 | 2.0 | 2.7 |
+| 24/48 5.1, fast | 5 | 1.8 | 1.9 | 1.6 | 1.4 | 1.6 | 1.7 | 1.7 | 2.0 | 1.6 | 1.9 |
+| 24/48 5.1, normal | 5 | 2.1 | 2.1 | 1.8 | 1.5 | 1.6 | 1.7 | 1.9 | 2.1 | 1.6 | 2.0 |
+| 24/48 5.1, high | 5 | 2.6 | 2.6 | 2.1 | 1.6 | 1.7 | 1.8 | 2.2 | 2.4 | 1.7 | 2.1 |
+| 24/48 5.1, very high | 5 | 3.0 | 2.9 | 2.4 | 1.5 | 1.7 | 1.8 | 2.3 | 2.5 | 1.8 | 2.3 |
+| 24/88.2 2.0, as found | 4 | 2.6 | 2.7 | 2.4 | 2.1 | 2.2 | 2.3 | 2.4 | 2.7 | 2.0 | 2.7 |
+| 24/96 2.0, fast | 5 | 2.3 | 2.4 | 2.1 | 1.9 | 2.0 | 2.2 | 2.1 | 2.5 | 1.9 | 2.6 |
+| 24/96 2.0, normal | 5 | 2.6 | 2.6 | 2.4 | 2.1 | 2.2 | 2.2 | 2.5 | 2.7 | 1.9 | 2.7 |
+| 24/96 2.0, high | 5 | 3.0 | 3.1 | 2.5 | 2.0 | 2.0 | 2.2 | 2.8 | 2.9 | 2.1 | 2.7 |
+| 24/96 2.0, very high | 5 | 3.5 | 3.4 | 2.8 | 1.9 | 2.1 | 2.1 | 2.9 | 3.0 | 2.0 | 2.7 |
+| 24/96 5.1, fast | 5 | 1.8 | 1.8 | 1.5 | 1.4 | 1.5 | 1.7 | 1.6 | 1.9 | 1.5 | 1.9 |
+| 24/96 5.1, normal | 5 | 2.0 | 2.0 | 1.8 | 1.5 | 1.6 | 1.7 | 1.9 | 2.1 | 1.6 | 2.0 |
+| 24/96 5.1, high | 5 | 2.5 | 2.6 | 2.0 | 1.6 | 1.7 | 1.8 | 2.2 | 2.3 | 1.7 | 2.1 |
+| 24/96 5.1, very high | 5 | 3.0 | 2.9 | 2.3 | 1.5 | 1.7 | 1.8 | 2.3 | 2.5 | 1.7 | 2.2 |
+| 24/192 2.0, fast | 5 | 2.3 | 2.4 | 2.1 | 2.0 | 2.1 | 2.2 | 2.1 | 2.5 | 1.9 | 2.6 |
+| 24/192 2.0, normal | 5 | 2.6 | 2.6 | 2.4 | 2.1 | 2.2 | 2.2 | 2.5 | 2.7 | 1.9 | 2.7 |
+| 24/192 2.0, high | 5 | 3.1 | 3.2 | 2.5 | 2.0 | 2.1 | 2.2 | 2.8 | 2.9 | 2.1 | 2.7 |
+| 24/192 2.0, very high | 5 | 3.5 | 3.4 | 2.8 | 1.9 | 2.1 | 2.1 | 2.9 | 3.0 | 2.0 | 2.7 |
+| 24/192 2.0, as found | 1 | 3.6 | 3.5 | 2.9 | 1.9 | 2.1 | 2.1 | 3.0 | 3.0 | 2.0 | 2.8 |
 | DSD64 2.0, fast | 5 | 2.6 | 2.7 | 2.4 | 2.1 | 2.0 | 1.8 | 1.4 | 1.4 | 3.9 | 4.4 |
-| DSD64 2.0, high | 5 | 5.3 | 5.3 | 4.5 | 2.9 | 2.4 | 2.3 | 1.7 | 1.6 | 2.3 | 2.3 |
+| DSD64 2.0, high | 5 | 5.3 | 5.3 | 4.5 | 2.9 | 2.4 | 2.3 | 1.6 | 1.6 | 2.3 | 2.3 |
 | DSD64 2.0, as found | 5 | 4.5 | 4.5 | 3.9 | 2.6 | 2.3 | 2.1 | 1.6 | 1.6 | 2.6 | 2.6 |
 | DSD64 5.1, fast | 5 | 2.4 | 2.7 | 2.3 | 1.9 | 1.8 | 1.6 | 1.2 | 1.2 | 3.6 | 3.6 |
 | DSD64 5.1, high | 5 | 4.2 | 4.3 | 3.7 | 2.5 | 2.1 | 2.0 | 1.5 | 1.5 | 2.2 | 2.2 |
@@ -178,24 +186,24 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 | DSD128 2.0, high | 5 | 5.4 | 5.4 | 4.5 | 2.9 | 2.4 | 2.3 | 1.7 | 1.7 | 2.4 | 2.3 |
 | DSD128 2.0, as found | 1 | 5.1 | 5.2 | 4.4 | 2.8 | 2.3 | 2.2 | 1.6 | 1.6 | 2.3 | 2.3 |
 | DSD256 2.0, fast | 5 | 2.5 | 2.9 | 2.5 | 2.1 | 2.0 | 1.8 | 1.4 | 1.4 | 4.0 | 4.4 |
-| DSD256 2.0, high | 5 | 5.1 | 5.2 | 4.4 | 2.8 | 2.3 | 2.2 | 1.7 | 1.6 | 2.3 | 2.3 |
-| DSD256 2.0, as found | 1 | 5.1 | 5.2 | 4.4 | 2.8 | 2.3 | 2.2 | 1.7 | 1.6 | 2.3 | 2.3 |
-| 16/44.1 2.0, hybrid fast | 5 | 2.7 | 2.7 | 2.0 | 1.9 | 2.0 | 2.2 | 3.0 | 3.0 | 1.7 | 2.4 |
-| 16/44.1 2.0, hybrid normal | 5 | 2.8 | 2.7 | 2.3 | 2.0 | 2.1 | 2.2 | 3.1 | 3.1 | 1.7 | 2.4 |
-| 16/44.1 2.0, hybrid high | 5 | 3.2 | 3.2 | 2.5 | 2.0 | 1.9 | 1.9 | 3.1 | 3.2 | 1.8 | 2.5 |
-| 16/44.1 2.0, hybrid very high | 5 | 3.6 | 3.4 | 2.8 | 1.9 | 1.9 | 1.9 | 3.1 | 3.1 | 1.8 | 2.6 |
-| 24/96 2.0, hybrid fast | 5 | 3.0 | 3.0 | 2.3 | 1.8 | 2.0 | 2.1 | 3.1 | 3.0 | 1.7 | 2.4 |
-| 24/96 2.0, hybrid normal | 5 | 3.1 | 3.2 | 2.5 | 2.0 | 2.1 | 2.2 | 3.2 | 3.1 | 1.7 | 2.5 |
-| 24/96 2.0, hybrid high | 5 | 3.3 | 3.6 | 2.6 | 2.0 | 1.9 | 2.0 | 3.3 | 3.2 | 1.9 | 2.6 |
-| 24/96 2.0, hybrid very high | 5 | 3.7 | 3.9 | 2.7 | 1.9 | 1.9 | 1.9 | 3.3 | 3.2 | 1.9 | 2.6 |
+| DSD256 2.0, high | 5 | 5.1 | 5.2 | 4.4 | 2.8 | 2.3 | 2.2 | 1.6 | 1.6 | 2.3 | 2.3 |
+| DSD256 2.0, as found | 1 | 5.1 | 5.2 | 4.4 | 2.8 | 2.3 | 2.2 | 1.6 | 1.6 | 2.3 | 2.3 |
+| 16/44.1 2.0, hybrid fast | 5 | 2.7 | 2.7 | 2.0 | 2.0 | 2.1 | 2.2 | 3.0 | 3.0 | 1.7 | 2.4 |
+| 16/44.1 2.0, hybrid normal | 5 | 2.8 | 2.7 | 2.3 | 2.0 | 2.1 | 2.2 | 3.2 | 3.1 | 1.7 | 2.4 |
+| 16/44.1 2.0, hybrid high | 5 | 3.2 | 3.2 | 2.5 | 2.0 | 2.1 | 2.2 | 3.3 | 3.1 | 1.8 | 2.5 |
+| 16/44.1 2.0, hybrid very high | 5 | 3.6 | 3.4 | 2.8 | 1.9 | 2.0 | 2.1 | 3.3 | 3.1 | 1.8 | 2.6 |
+| 24/96 2.0, hybrid fast | 5 | 3.0 | 3.0 | 2.3 | 1.9 | 2.0 | 2.2 | 3.1 | 3.0 | 1.7 | 2.4 |
+| 24/96 2.0, hybrid normal | 5 | 3.1 | 3.2 | 2.5 | 2.0 | 2.1 | 2.2 | 3.3 | 3.1 | 1.7 | 2.5 |
+| 24/96 2.0, hybrid high | 5 | 3.3 | 3.6 | 2.6 | 2.0 | 2.1 | 2.2 | 3.4 | 3.2 | 1.9 | 2.6 |
+| 24/96 2.0, hybrid very high | 5 | 3.7 | 3.9 | 2.7 | 1.9 | 2.1 | 2.1 | 3.5 | 3.2 | 1.9 | 2.6 |
 
 **DST decoding**
 
 | | Clips | Zen 4 | Zen 2 | Broadwell | X3 | A715 | A76 | A510 | A55 | A76, 32-bit | A55, 32-bit |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | DSD64 2.0 | 5 | 7.6 | 5.9 | 4.8 | 2.7 | 2.7 | 3.1 | 2.5 | 2.1 | 3.0 | 3.9 |
-| DSD64 5.0 | 5 | 5.7 | 5.0 | 4.2 | 2.9 | 3.0 | 3.2 | 2.1 | 3.2 | 2.8 | 3.9 |
-| DSD64 5.1 | 5 | 6.4 | 5.3 | 4.5 | 2.8 | 3.0 | 3.1 | 2.6 | 4.0 | 2.8 | 4.4 |
+| DSD64 5.0 | 5 | 5.7 | 5.0 | 4.2 | 3.0 | 3.3 | 3.1 | 3.4 | 3.2 | 2.8 | 3.9 |
+| DSD64 5.1 | 5 | 6.4 | 5.3 | 4.5 | 2.9 | 3.2 | 3.1 | 4.2 | 4.0 | 2.8 | 4.4 |
 
 **MLP decoding**
 
@@ -253,80 +261,80 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 | 16/44.1 2.0, level 5 | 5 | 1.6 | 1.4 | 1.5 | 1.7 | 1.8 | 1.7 | 1.4 | 1.5 | 1.0 | 1.0 |
 | 16/44.1 2.0, level 8 | 5 | 1.5 | 1.4 | 1.5 | 1.7 | 1.6 | 1.9 | 1.7 | 1.7 | 0.9 | 1.0 |
 | 24/96 2.0, level 0 | 5 | 1.2 | 1.2 | 1.2 | 1.3 | 1.3 | 1.3 | 1.2 | 1.3 | 1.1 | 1.1 |
-| 24/96 2.0, level 5 | 5 | 1.5 | 1.3 | 1.3 | 1.5 | 1.7 | 1.6 | 1.3 | 1.4 | 1.0 | 1.0 |
-| 24/96 2.0, level 8 | 5 | 1.4 | 1.3 | 1.3 | 1.5 | 1.4 | 1.6 | 1.2 | 1.3 | 1.0 | 1.0 |
+| 24/96 2.0, level 5 | 5 | 1.5 | 1.3 | 1.3 | 1.6 | 1.8 | 1.6 | 1.3 | 1.3 | 1.0 | 1.0 |
+| 24/96 2.0, level 8 | 5 | 1.4 | 1.3 | 1.3 | 1.9 | 1.9 | 1.6 | 1.9 | 1.3 | 1.0 | 1.0 |
 | 24/96 5.1, level 0 | 5 | 1.2 | 1.2 | 1.2 | 1.2 | 1.3 | 1.3 | 1.1 | 1.2 | 1.1 | 1.1 |
-| 24/96 5.1, level 5 | 5 | 1.3 | 1.3 | 1.2 | 1.4 | 1.5 | 1.5 | 1.2 | 1.3 | 1.0 | 1.0 |
-| 24/96 5.1, level 8 | 5 | 1.4 | 1.3 | 1.3 | 1.4 | 1.4 | 1.5 | 1.2 | 1.3 | 1.0 | 1.0 |
+| 24/96 5.1, level 5 | 5 | 1.3 | 1.3 | 1.2 | 1.4 | 1.6 | 1.5 | 1.2 | 1.3 | 1.0 | 1.0 |
+| 24/96 5.1, level 8 | 5 | 1.4 | 1.3 | 1.3 | 1.7 | 1.8 | 1.5 | 1.8 | 1.3 | 1.0 | 1.0 |
 | 24/192 2.0, level 0 | 5 | 1.2 | 1.2 | 1.2 | 1.3 | 1.3 | 1.3 | 1.2 | 1.3 | 1.1 | 1.1 |
-| 24/192 2.0, level 5 | 5 | 1.5 | 1.3 | 1.3 | 1.5 | 1.7 | 1.6 | 1.2 | 1.4 | 1.0 | 1.0 |
-| 24/192 2.0, level 8 | 5 | 1.4 | 1.4 | 1.3 | 1.4 | 1.4 | 1.5 | 1.2 | 1.3 | 1.0 | 1.0 |
+| 24/192 2.0, level 5 | 5 | 1.5 | 1.3 | 1.3 | 1.6 | 1.7 | 1.6 | 1.3 | 1.4 | 1.0 | 1.0 |
+| 24/192 2.0, level 8 | 5 | 1.4 | 1.4 | 1.3 | 1.8 | 1.8 | 1.5 | 1.7 | 1.3 | 1.0 | 1.0 |
 
 **WavPack encoding**
 
 | | Clips | Zen 4 | Zen 2 | Broadwell | X3 | A715 | A76 | A510 | A55 | A76, 32-bit | A55, 32-bit |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 16/44.1 2.0, fast | 5 | 1.9 | 1.9 | 1.3 | 1.6 | 1.5 | 1.6 | 1.6 | 1.7 | 1.0 | 1.0 |
-| 16/44.1 2.0, normal | 5 | 1.8 | 1.7 | 1.2 | 1.5 | 1.4 | 1.5 | 1.2 | 1.4 | 1.0 | 1.0 |
-| 16/44.1 2.0, high | 5 | 1.6 | 1.6 | 1.2 | 1.3 | 1.2 | 1.2 | 1.0 | 1.4 | 1.0 | 1.0 |
-| 16/44.1 2.0, very high | 5 | 1.5 | 1.5 | 1.2 | 1.6 | 1.5 | 1.4 | 1.7 | 1.7 | 1.0 | 1.0 |
-| 16/44.1 2.0, extra | 5 | 1.6 | 1.5 | 1.2 | 1.2 | 1.2 | 1.1 | 0.9 | 1.3 | 1.0 | 1.0 |
-| 24/96 2.0, fast | 5 | 1.8 | 1.8 | 1.3 | 1.6 | 1.5 | 1.6 | 1.5 | 1.7 | 1.1 | 1.0 |
-| 24/96 2.0, normal | 5 | 1.8 | 1.7 | 1.2 | 1.5 | 1.4 | 1.5 | 1.2 | 1.4 | 1.0 | 1.0 |
-| 24/96 2.0, high | 5 | 1.6 | 1.6 | 1.2 | 1.3 | 1.3 | 1.2 | 1.0 | 1.4 | 1.0 | 1.0 |
-| 24/96 2.0, very high | 5 | 1.5 | 1.6 | 1.1 | 1.5 | 1.5 | 1.4 | 1.7 | 1.7 | 1.0 | 1.0 |
-| 24/96 2.0, extra | 5 | 1.6 | 1.5 | 1.2 | 1.2 | 1.2 | 1.1 | 1.0 | 1.3 | 1.0 | 1.0 |
-| 24/96 5.1, fast | 5 | 1.4 | 1.4 | 1.2 | 1.4 | 1.3 | 1.4 | 1.4 | 1.4 | 1.0 | 1.0 |
-| 24/96 5.1, normal | 5 | 1.4 | 1.4 | 1.1 | 1.3 | 1.3 | 1.3 | 1.1 | 1.3 | 1.0 | 1.0 |
-| 24/96 5.1, high | 5 | 1.3 | 1.4 | 1.1 | 1.2 | 1.2 | 1.1 | 1.0 | 1.3 | 1.0 | 1.0 |
-| 24/96 5.1, very high | 5 | 1.3 | 1.3 | 1.1 | 1.4 | 1.3 | 1.3 | 1.7 | 1.6 | 1.0 | 1.0 |
-| 24/192 2.0, fast | 5 | 1.8 | 1.8 | 1.3 | 1.6 | 1.5 | 1.6 | 1.6 | 1.7 | 1.1 | 1.0 |
-| 24/192 2.0, normal | 5 | 1.8 | 1.8 | 1.2 | 1.5 | 1.4 | 1.5 | 1.2 | 1.5 | 1.0 | 1.0 |
-| 24/192 2.0, high | 5 | 1.6 | 1.7 | 1.2 | 1.3 | 1.3 | 1.2 | 1.0 | 1.5 | 1.0 | 1.0 |
-| 24/192 2.0, very high | 5 | 1.6 | 1.6 | 1.1 | 1.6 | 1.5 | 1.4 | 1.7 | 1.7 | 1.0 | 1.0 |
+| 16/44.1 2.0, fast | 5 | 1.9 | 1.9 | 1.3 | 1.7 | 1.6 | 1.7 | 1.7 | 1.9 | 1.0 | 1.0 |
+| 16/44.1 2.0, normal | 5 | 1.8 | 1.7 | 1.2 | 1.5 | 1.4 | 1.6 | 1.5 | 1.8 | 1.0 | 1.0 |
+| 16/44.1 2.0, high | 5 | 1.6 | 1.6 | 1.2 | 1.3 | 1.3 | 1.2 | 1.4 | 1.9 | 1.0 | 1.0 |
+| 16/44.1 2.0, very high | 5 | 1.5 | 1.5 | 1.2 | 1.6 | 1.5 | 1.5 | 2.6 | 2.4 | 1.0 | 1.0 |
+| 16/44.1 2.0, extra | 5 | 1.6 | 1.5 | 1.2 | 1.2 | 1.2 | 1.2 | 1.4 | 1.8 | 1.0 | 1.0 |
+| 24/96 2.0, fast | 5 | 1.8 | 1.8 | 1.3 | 1.7 | 1.5 | 1.6 | 1.7 | 1.8 | 1.1 | 1.0 |
+| 24/96 2.0, normal | 5 | 1.8 | 1.7 | 1.2 | 1.5 | 1.4 | 1.5 | 1.5 | 1.8 | 1.0 | 1.0 |
+| 24/96 2.0, high | 5 | 1.6 | 1.6 | 1.2 | 1.3 | 1.3 | 1.2 | 1.4 | 1.9 | 1.0 | 1.0 |
+| 24/96 2.0, very high | 5 | 1.5 | 1.6 | 1.1 | 1.6 | 1.4 | 1.5 | 2.5 | 2.3 | 1.0 | 1.0 |
+| 24/96 2.0, extra | 5 | 1.6 | 1.5 | 1.2 | 1.2 | 1.2 | 1.2 | 1.4 | 1.8 | 1.0 | 1.0 |
+| 24/96 5.1, fast | 5 | 1.4 | 1.4 | 1.2 | 1.4 | 1.4 | 1.4 | 1.5 | 1.5 | 1.0 | 1.0 |
+| 24/96 5.1, normal | 5 | 1.4 | 1.4 | 1.1 | 1.3 | 1.3 | 1.3 | 1.3 | 1.5 | 1.0 | 1.0 |
+| 24/96 5.1, high | 5 | 1.3 | 1.4 | 1.1 | 1.2 | 1.2 | 1.1 | 1.2 | 1.6 | 1.0 | 1.0 |
+| 24/96 5.1, very high | 5 | 1.3 | 1.3 | 1.1 | 1.4 | 1.3 | 1.5 | 2.5 | 2.1 | 1.0 | 1.0 |
+| 24/192 2.0, fast | 5 | 1.8 | 1.8 | 1.3 | 1.7 | 1.5 | 1.6 | 1.7 | 1.9 | 1.1 | 1.0 |
+| 24/192 2.0, normal | 5 | 1.8 | 1.8 | 1.2 | 1.5 | 1.4 | 1.5 | 1.5 | 1.8 | 1.0 | 1.0 |
+| 24/192 2.0, high | 5 | 1.6 | 1.7 | 1.2 | 1.3 | 1.3 | 1.2 | 1.4 | 1.9 | 1.0 | 1.0 |
+| 24/192 2.0, very high | 5 | 1.6 | 1.6 | 1.1 | 1.6 | 1.5 | 1.5 | 2.6 | 2.3 | 1.0 | 1.0 |
 
 **Hybrid WavPack encoding**
 
 | | Clips | Zen 4 | Zen 2 | Broadwell | X3 | A715 | A76 | A510 | A55 | A76, 32-bit | A55, 32-bit |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 16/44.1 2.0, fast | 5 | 2.1 | 2.2 | 1.8 | 1.6 | 1.7 | 1.9 | 2.1 | 2.2 | 1.2 | 1.3 |
-| 16/44.1 2.0, normal | 5 | 2.3 | 2.3 | 1.9 | 1.8 | 1.8 | 2.1 | 2.3 | 2.3 | 1.0 | 1.2 |
-| 16/44.1 2.0, high | 5 | 2.6 | 2.8 | 2.2 | 1.8 | 1.9 | 2.1 | 2.2 | 2.2 | 0.9 | 0.9 |
-| 16/44.1 2.0, very high | 5 | 2.8 | 2.9 | 2.3 | 1.9 | 1.9 | 2.1 | 2.1 | 2.2 | 0.8 | 0.9 |
+| 16/44.1 2.0, fast | 5 | 2.1 | 2.2 | 1.8 | 1.6 | 1.7 | 1.9 | 2.2 | 2.2 | 1.2 | 1.3 |
+| 16/44.1 2.0, normal | 5 | 2.3 | 2.3 | 1.9 | 1.8 | 1.8 | 2.1 | 2.3 | 2.4 | 1.0 | 1.2 |
+| 16/44.1 2.0, high | 5 | 2.6 | 2.8 | 2.2 | 1.9 | 1.9 | 2.1 | 2.2 | 2.3 | 0.9 | 0.9 |
+| 16/44.1 2.0, very high | 5 | 2.8 | 2.9 | 2.3 | 1.9 | 1.9 | 2.2 | 2.2 | 2.3 | 0.8 | 0.9 |
 | 24/96 2.0, fast | 5 | 1.8 | 1.9 | 1.6 | 1.5 | 1.6 | 1.7 | 1.7 | 1.8 | 1.1 | 1.1 |
 | 24/96 2.0, normal | 5 | 2.0 | 2.0 | 1.7 | 1.7 | 1.8 | 1.9 | 1.9 | 2.0 | 0.9 | 1.0 |
-| 24/96 2.0, high | 5 | 2.4 | 2.6 | 2.0 | 1.8 | 1.9 | 2.0 | 1.9 | 2.1 | 0.8 | 0.8 |
-| 24/96 2.0, very high | 5 | 2.6 | 2.8 | 2.2 | 1.9 | 1.9 | 2.1 | 2.0 | 2.1 | 0.7 | 0.8 |
+| 24/96 2.0, high | 5 | 2.4 | 2.6 | 2.0 | 1.8 | 1.9 | 2.1 | 1.9 | 2.1 | 0.8 | 0.8 |
+| 24/96 2.0, very high | 5 | 2.6 | 2.8 | 2.2 | 1.9 | 1.9 | 2.1 | 2.0 | 2.2 | 0.7 | 0.8 |
 | 16/44.1 2.0, .wv and .wvc, fast | 5 | 2.2 | 2.3 | 1.8 | 1.6 | 1.7 | 1.8 | 1.9 | 1.9 | 1.5 | 1.3 |
 | 16/44.1 2.0, .wv and .wvc, normal | 5 | 2.4 | 2.3 | 1.9 | 1.8 | 1.8 | 1.9 | 2.0 | 2.1 | 1.3 | 1.2 |
 | 16/44.1 2.0, .wv and .wvc, high | 5 | 2.7 | 2.8 | 2.2 | 1.9 | 1.9 | 2.0 | 2.0 | 2.1 | 1.1 | 1.0 |
-| 16/44.1 2.0, .wv and .wvc, very high | 5 | 2.8 | 2.9 | 2.3 | 1.9 | 1.9 | 2.1 | 2.0 | 2.1 | 1.0 | 0.9 |
-| 24/96 2.0, .wv and .wvc, fast | 5 | 1.9 | 2.0 | 1.6 | 1.6 | 1.6 | 1.7 | 1.6 | 1.6 | 1.1 | 1.0 |
-| 24/96 2.0, .wv and .wvc, normal | 5 | 2.1 | 2.1 | 1.7 | 1.8 | 1.8 | 1.8 | 1.8 | 1.9 | 1.0 | 1.0 |
+| 16/44.1 2.0, .wv and .wvc, very high | 5 | 2.8 | 2.9 | 2.3 | 2.0 | 1.9 | 2.1 | 2.0 | 2.2 | 1.0 | 0.9 |
+| 24/96 2.0, .wv and .wvc, fast | 5 | 1.9 | 2.0 | 1.6 | 1.6 | 1.6 | 1.7 | 1.5 | 1.7 | 1.1 | 1.0 |
+| 24/96 2.0, .wv and .wvc, normal | 5 | 2.1 | 2.1 | 1.7 | 1.7 | 1.8 | 1.9 | 1.8 | 1.9 | 1.0 | 1.0 |
 | 24/96 2.0, .wv and .wvc, high | 5 | 2.4 | 2.5 | 2.0 | 1.9 | 1.9 | 2.0 | 1.8 | 2.0 | 0.8 | 0.8 |
-| 24/96 2.0, .wv and .wvc, very high | 5 | 2.6 | 2.7 | 2.2 | 2.0 | 1.9 | 2.0 | 1.9 | 2.0 | 0.7 | 0.8 |
+| 24/96 2.0, .wv and .wvc, very high | 5 | 2.6 | 2.7 | 2.2 | 1.9 | 1.9 | 2.0 | 1.9 | 2.1 | 0.7 | 0.8 |
 
 **DSD in WavPack, encoding**
 
 | | Clips | Zen 4 | Zen 2 | Broadwell | X3 | A715 | A76 | A510 | A55 | A76, 32-bit | A55, 32-bit |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | DSD64 2.0, high | 5 | 2.1 | 2.1 | 1.9 | 1.4 | 1.5 | 1.7 | 1.2 | 1.6 | 0.9 | 0.9 |
-| DSD64 2.0, fast | 5 | 1.6 | 1.7 | 1.7 | 1.3 | 1.3 | 1.3 | 1.3 | 1.4 | 0.8 | 0.8 |
+| DSD64 2.0, fast | 5 | 1.6 | 1.7 | 1.7 | 1.5 | 1.4 | 1.3 | 1.3 | 1.4 | 0.8 | 0.8 |
 | DSD64 5.1, high | 5 | 1.9 | 1.9 | 1.6 | 1.4 | 1.4 | 1.5 | 1.2 | 1.5 | 0.9 | 1.0 |
-| DSD64 5.1, fast | 5 | 1.5 | 1.7 | 1.5 | 1.3 | 1.3 | 1.3 | 1.3 | 1.4 | 0.9 | 0.8 |
+| DSD64 5.1, fast | 5 | 1.5 | 1.7 | 1.5 | 1.4 | 1.4 | 1.3 | 1.3 | 1.4 | 0.9 | 0.8 |
 
 **Hybrid WavPack with its .wvc, decoding**
 
 | | Clips | Zen 4 | Zen 2 | Broadwell | X3 | A715 | A76 | A510 | A55 | A76, 32-bit | A55, 32-bit |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 16/44.1 2.0, fast | 5 | 1.8 | 1.9 | 1.6 | 1.5 | 1.5 | 1.6 | 1.7 | 1.8 | 1.6 | 1.9 |
+| 16/44.1 2.0, fast | 5 | 1.8 | 1.9 | 1.6 | 1.6 | 1.6 | 1.6 | 1.7 | 1.8 | 1.6 | 1.9 |
 | 16/44.1 2.0, normal | 5 | 1.8 | 1.8 | 1.5 | 1.5 | 1.5 | 1.5 | 1.7 | 1.7 | 1.6 | 1.9 |
-| 16/44.1 2.0, high | 5 | 1.7 | 1.7 | 1.5 | 1.4 | 1.3 | 1.4 | 1.6 | 1.7 | 1.6 | 1.9 |
-| 16/44.1 2.0, very high | 5 | 1.7 | 1.7 | 1.5 | 1.3 | 1.3 | 1.3 | 1.6 | 1.6 | 1.7 | 2.0 |
+| 16/44.1 2.0, high | 5 | 1.7 | 1.7 | 1.5 | 1.4 | 1.4 | 1.5 | 1.7 | 1.7 | 1.6 | 1.9 |
+| 16/44.1 2.0, very high | 5 | 1.7 | 1.7 | 1.5 | 1.3 | 1.4 | 1.4 | 1.7 | 1.6 | 1.7 | 2.0 |
 | 24/96 2.0, fast | 5 | 1.8 | 1.9 | 1.6 | 1.5 | 1.5 | 1.6 | 1.7 | 1.7 | 1.6 | 1.9 |
-| 24/96 2.0, normal | 5 | 1.7 | 1.8 | 1.5 | 1.5 | 1.5 | 1.5 | 1.6 | 1.7 | 1.6 | 1.9 |
-| 24/96 2.0, high | 5 | 1.7 | 1.7 | 1.5 | 1.3 | 1.3 | 1.3 | 1.6 | 1.6 | 1.6 | 1.9 |
-| 24/96 2.0, very high | 5 | 1.6 | 1.7 | 1.4 | 1.3 | 1.3 | 1.3 | 1.6 | 1.6 | 1.7 | 2.0 |
+| 24/96 2.0, normal | 5 | 1.7 | 1.8 | 1.5 | 1.5 | 1.5 | 1.5 | 1.7 | 1.7 | 1.6 | 1.9 |
+| 24/96 2.0, high | 5 | 1.7 | 1.7 | 1.5 | 1.3 | 1.4 | 1.5 | 1.7 | 1.6 | 1.6 | 1.9 |
+| 24/96 2.0, very high | 5 | 1.6 | 1.7 | 1.4 | 1.3 | 1.3 | 1.4 | 1.7 | 1.6 | 1.7 | 2.0 |
 
 **Dolby Atmos, decoding and rendering**
 
@@ -363,6 +371,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 | Fixed predictors' estimate | | AVX2, AVX-512 | NEON |
 | Rice writer | Appends in groups | Assembly, two or four symbols at a time | Assembly, the next group prepared meanwhile |
 | Rice reader | One bounds test a group | Compiled for AVX2, BMI and MOVBE | Assembly on small cores ([rice64.rs](src/flac/rice64.rs)), portable on large |
+| 24-bit residuals | In `f64` | See above | SVE where there is some, up to order 12 ([sve.rs](src/flac/encoder/sve.rs)); samples put side by side once for all predictors |
 | Channels side by side | Plain loops | AVX2, eight rows at once with 3 to 8 channels | NEON, two channels |
 | Undoing predictions | Plain loops | AVX2, two or four channels at once; AVX-512 for high orders in 24-bit | NEON, two channels |
 | CRC-16 | Tables | Carry-less multiplication | PMULL |
@@ -379,7 +388,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 
 | Part | Rust, all processors | x86-64 | ARM |
 |---|---|---|---|
-| Predictors | All in one loop, each a frame behind the one before ([wave.rs](src/wavpack/wave.rs)) | Assembly main loop, AVX2; on Intel's processors with `vpmaddwd` | NEON with `rdm`, on large cores; assembly on small ones, one predictor after the other ([small.rs](src/wavpack/arm/small.rs)) |
+| Predictors | All in one loop, each a frame behind the one before ([wave.rs](src/wavpack/wave.rs)) | Assembly main loop, AVX2; on Intel's processors with `vpmaddwd` | NEON with `rdm`, or assembly, one predictor after the other ([small.rs](src/wavpack/arm/small.rs), encoding [ahead.rs](src/wavpack/arm/ahead.rs)): `all_in_one` chooses by core and mode |
 | Entropy reader | Table of codes | Assembly, another for Intel's processors (`lean_word`) | Assembly |
 | Entropy writer, stereo | Table of codes | Assembly, AVX2 and AVX-512 | Assembly |
 | MD5 | FLAC's | Woven into the encoder's prediction loop | FLAC's assembly |
@@ -389,7 +398,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 | Hybrid, encoding | All predictors' work for a frame at once (`Bank` in [hybrid.rs](src/wavpack/hybrid.rs)) | Whole frames in assembly, AVX2 (`frames_with`); mono in intrinsics | The same, NEON |
 | Hybrid, noise shaping | One division a frame, exact only near a rounding edge ([shaping.rs](src/wavpack/shaping.rs)) | Compiled for AVX2; taken off in vectors | Portable |
 | DSD fast, decoding | Pooled memory | Eight blocks, a lane each | Two blocks by turns, assembly |
-| DSD fast, encoding | One multiplication for a table's start and share | Two blocks by turns, assembly | The same, on small cores |
+| DSD fast, encoding | One multiplication for a table's start and share | Two blocks by turns, assembly | The same, but not on the A76 |
 | DSD high, decoding | Portable vector loop | Eight blocks, assembly, AVX2 or AVX-512 | Eight blocks, assembly |
 | DSD high, encoding | Fast form only made when it could win | Both channels' filters beside the coder, assembly | The same |
 
@@ -427,15 +436,15 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 
 | Part | Rust, all processors | x86-64 | ARM |
 |---|---|---|---|
-| Bit loop | Newest 16 bits from tables, the rest summed ahead from `Rows` | Assembly, AVX2: adds a row every fourth bit | Assembly, 32-bit multiplications; an order of its own for small cores from 3 channels on ([small.rs](src/dst/arm/small.rs)) |
+| Bit loop | Newest 16 bits from tables, the rest summed ahead from `Rows` | Assembly, AVX2: adds a row every fourth bit | Assembly, 32-bit multiplications; orders of their own from 3 channels on for the A55 ([small.rs](src/dst/arm/small.rs)) and the A510, A715 and X3 ([a510.rs](src/dst/arm/small/a510.rs)) |
 | Several frames | One by one | Four in one AVX2 vector, eight in two or one AVX-512 vector (two halves for mono) ([many.rs](src/dst/many.rs)) | Single frames by default, four with `BARFOO_DST=neon4` ([neon.rs](src/dst/neon.rs)) |
 
 - A change of filter replays the last 128 bits from the output, leaving the newest four for the bit loop. No separate sample history.
 - Portable Rust expands the probability tables for mono and stereo. From three channels up it uses a shorter loop
   when every filter in the frame has at most 32 taps.
 - Both ARM assembly loops skip the unused sums for frames with at most 32 taps throughout. They use fixed probabilities
-  when each channel has a constant table for the current stretch, except on small 64-bit cores with longer filters from
-  three channels up, where [small.rs](src/dst/arm/small.rs) is faster. ARM64 also expands varying stereo probabilities.
+  when each channel has a constant table for the current stretch, except on 64-bit cores with orders of their own (not the A76) with longer
+  filters from three channels up, where those are faster. ARM64 also expands varying stereo probabilities.
 - Four-frame NEON is experimental. It needs four coded frames with valid headers per batch. With fewer it reuses the
   parsed headers for single-frame decoding. Enabling it replaces the usual ARM playback thread splitting.
 - On x86-64 the bit loop rounds filter lengths up to 16, 64 or 128 taps and skips the rest. Batches also have 32- and 96-tap paths.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What instructions cost on the small core: the cycles of pairs that don't wait for each other (1 where the two start together),
 and of chains in which each waits for the one before. This is where CLASH in sched.py and the latencies come from."""
-import race
+import os, race
 ONE = {
     'add': 'add {d}, x4, x5',
     'addsh': 'add {d}, x4, x5, lsl #10',
@@ -82,7 +82,7 @@ def program(texts):
     return out + '}\n'
 if __name__ == '__main__':
     texts = [ONE[a].format(**FORMS[0]) + '\n' + ONE[b].format(**FORMS[1]) for a in ONE for b in ONE] + list(CHAINS.values())
-    r = race.run({'m.c': program(texts)})[0].split(); n = len(ONE)
+    r = race.run({'m.c': program(texts)})[int(os.environ.get('WHICH', 0))].split(); n = len(ONE)
     print(' '*8 + ''.join(f'{b[:6]:>7}' for b in ONE))
     for i, a in enumerate(ONE): print(f'{a:8}' + ''.join(f'{x:>7}' for x in r[i*n:(i+1)*n]))
     print(*(f'{t:>6}  {c}' for t, c in zip(r[n*n:], CHAINS)), sep='\n')

@@ -85,10 +85,10 @@ macro_rules! all_out {
     };
 }
 
-/// Whether `write_fast` is faster than the compiled loop. Large cores put the instructions in a good
-/// order by themselves, and gain nothing.
+/// Whether `write_fast` is faster than the compiled loop. Of the large cores only those from
+/// the A710 on gain from two blocks by turns.
 pub(super) fn fast_encoding() -> bool {
-    crate::flac::in_order()
+    crate::flac::core() != crate::flac::Core::Large
 }
 
 /// As in x86.rs.

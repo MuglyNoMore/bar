@@ -656,7 +656,7 @@ fn dsd_damaged_together_as_one_by_one() {
 /// The encoder's vectors and its loops stop at the same byte, with the same state.
 #[test]
 fn dsd_encoders_agree() {
-    super::dsd::tests_agree(&dsd(60_000, 2));
+    crate::flac::on_all_cores(|| super::dsd::tests_agree(&dsd(60_000, 2)));
 }
 
 /// Tones that come and go over some noise, with silence, and both channels alike for a while.

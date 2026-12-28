@@ -77,6 +77,8 @@ macro_rules! finished {
 }
 
 mod small;
+use crate::flac::Core;
+use small::a510 as wide;
 
 /// Channel `$c`'s sums at x8, and the row to add at x7: that of its last group, `$k` bits back.
 macro_rules! row {
@@ -396,14 +398,19 @@ pub(super) unsafe fn decode_groups<const N: usize>(work: &mut Work) {
             }
         }};
     }
-    // Long filters keep the A55 schedule, with constant tables too: these loops are a quarter slower there.
+    // Long filters keep the small cores' schedules, with constant tables too: these loops are a quarter slower there.
     unsafe {
         match N {
             2 => run!(groups_2),
-            3 if work.small && !short => small::groups_3(work),
-            4 if work.small && !short => small::groups_4(work),
-            5 if work.small && !short => small::groups_5(work),
-            6 if work.small && !short => small::groups_6(work),
+            3..=6 if work.core != Core::Large && !short => {
+                macro_rules! pick {
+                    ($at:ident) => {
+                        [$at::groups_3, $at::groups_4, $at::groups_5, $at::groups_6][N - 3]
+                    };
+                }
+                let groups = if work.core == Core::A510 { pick!(wide) } else { pick!(small) };
+                groups(work)
+            }
             3 => run!(groups_3),
             4 => run!(groups_4),
             5 => run!(groups_5),

@@ -1,9 +1,35 @@
 //! What kind of core a thread is on, and macros that lay out assembly for it.
 
+/// What assembly has different orders of instructions for.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Core {
+    /// Larger cores, as the Cortex-A76.
+    #[default]
+    Large,
+    /// Those with SVE, up to the A720.
+    A715,
+    /// The largest, from the X2 to the X4.
+    X3,
+    /// Small cores that run instructions in the order given, up to two at a time.
+    A55,
+    /// The same, but up to three at a time, with quick loads of whole vectors.
+    A510,
+}
+
 /// Whether the thread is on one of the small cores that run instructions in the order given: some
-/// arrangements that keep a larger core busy only hold those up. Threads move between cores, so
-/// this is to be asked again now and then; the kernel answers, in about a microsecond.
+/// arrangements that keep a larger core busy only hold those up.
 pub(crate) fn in_order() -> bool {
+    matches!(core(), Core::A55 | Core::A510)
+}
+
+/// The kind of core the thread is on. Threads move between cores, so this is to be asked again now
+/// and then; the kernel answers, in about a microsecond.
+pub(crate) fn core() -> Core {
+    #[cfg(test)]
+    if let Some(core) = TAKEN_FOR.get() {
+        return core;
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         extern "C" {
@@ -14,40 +40,55 @@ pub(crate) fn in_order() -> bool {
         // SAFETY: that flag says that the kernel answers for this register.
         let id = unsafe {
             if getauxval(AT_HWCAP) & HWCAP_CPUID == 0 {
-                return false;
+                return Core::Large;
             }
             let id: u64;
             std::arch::asm!("mrs {}, midr_el1", out(reg) id, options(nomem, nostack, preserves_flags));
             id
         };
         match (id >> 24 & 0xff, id >> 4 & 0xfff) {
-            // ARM's Cortex-A53, A35, A55, A510 and A520.
-            (0x41, 0xd03 | 0xd04 | 0xd05 | 0xd46 | 0xd80) => true,
+            // ARM's Cortex-A53, A35 and A55.
+            (0x41, 0xd03 | 0xd04 | 0xd05) => Core::A55,
             // Qualcomm's names for the A53 and the A55.
-            (0x51, 0x801 | 0x803 | 0x805) => true,
-            _ => false,
+            (0x51, 0x801 | 0x803 | 0x805) => Core::A55,
+            // The A510 and the A520.
+            (0x41, 0xd46 | 0xd80) => Core::A510,
+            // The A710, A715 and A720.
+            (0x41, 0xd47 | 0xd4d | 0xd81) => Core::A715,
+            // The X2, X3 and X4.
+            (0x41, 0xd48 | 0xd4e | 0xd82) => Core::X3,
+            _ => Core::Large,
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    false
+    Core::Large
+}
+#[cfg(test)]
+thread_local! {
+    /// Another core than the one a test runs on.
+    static TAKEN_FOR: std::cell::Cell<Option<Core>> = const { std::cell::Cell::new(None) };
 }
 
-/// `in_order` for what is done very often: it is only asked now and then.
+/// `core` for what is done very often: it is only asked now and then.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-pub(crate) fn in_order_lately() -> bool {
+pub(crate) fn core_lately() -> Core {
+    #[cfg(test)]
+    if let Some(core) = TAKEN_FOR.get() {
+        return core;
+    }
     use std::cell::Cell;
     thread_local! {
         /// How many times the answer still counts, and the answer.
-        static LAST: Cell<(u32, bool)> = const { Cell::new((0, false)) };
+        static LAST: Cell<(u32, Core)> = const { Cell::new((0, Core::Large)) };
     }
     LAST.with(|last| {
-        let (left, small) = match last.get() {
-            (0, _) => (256, in_order()),
+        let (left, core) = match last.get() {
+            (0, _) => (256, core()),
             known => known,
         };
-        last.set((left - 1, small));
-        small
+        last.set((left - 1, core));
+        core
     })
 }
 
@@ -87,3 +128,13 @@ macro_rules! woven_two {
 }
 #[cfg(target_arch = "aarch64")]
 pub(crate) use {straight, woven, woven_two};
+
+/// Runs a test with the code for each kind of core, all of which any can run.
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(crate) fn on_all_cores(test: impl Fn()) {
+    for core in [Core::Large, Core::A715, Core::X3, Core::A55, Core::A510] {
+        TAKEN_FOR.set(Some(core));
+        test();
+    }
+    TAKEN_FOR.set(None);
+}

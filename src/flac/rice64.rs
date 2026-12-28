@@ -3,6 +3,7 @@
 //! The next bytes are loaded from where a group of codes begins, so that nothing is kept from one group to the
 //! next but that place. Two groups are worked on at a time, the second one while the first one's values are put
 //! together.
+use super::Core;
 use std::arch::naked_asm;
 
 /// Reads codes with parameter `k`, at most `MOST_K`, from bit `at` of `data` on into `out`, for as long as
@@ -11,9 +12,12 @@ pub(crate) fn read(data: &[u8], at: usize, out: &mut [i32], k: u32) -> (usize, u
     assert!(k <= MOST_K);
     // Eight bytes can be loaded where a bit before this is.
     let Some(end) = data.len().checked_sub(7) else { return (0, at) };
-    let run = match k {
-        0..=8 => fours,
-        9..=13 => threes,
+    let run = match (super::core_lately(), k) {
+        (Core::A510, 0..=8) => a510::fours,
+        (Core::A510, 9..=13) => a510::threes,
+        (Core::A510, _) => a510::twos,
+        (_, 0..=8) => fours,
+        (_, 9..=13) => threes,
         _ => twos,
     };
     // SAFETY: it writes no more than there is room for, and loads only from before `end`.
@@ -26,20 +30,10 @@ pub(crate) const MOST_K: u32 = 22;
 /// Whether to read with this: the large cores are as fast with the loops in Rust, or a little faster.
 #[inline]
 pub(crate) fn wanted() -> bool {
-    #[cfg(test)]
-    if ALWAYS.get() {
-        return true;
-    }
-    super::in_order_lately()
+    matches!(super::core_lately(), Core::A55 | Core::A510)
 }
-#[cfg(test)]
-thread_local! {
-    /// For the tests, on whatever core they run.
-    pub(crate) static ALWAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 #[repr(C)]
-struct Read {
+pub(super) struct Read {
     left: usize,
     at: usize,
 }
@@ -53,7 +47,7 @@ struct Read {
 macro_rules! reader {
     ($name:ident, $group:literal, $n:literal, $bytes:literal, $kept:literal: $($line:literal)*) => {
         #[unsafe(naked)]
-        unsafe extern "C" fn $name(out: *mut i32, left: usize, data: *const u8, at: usize, k: u32, end: usize) -> Read {
+        pub(super) unsafe extern "C" fn $name(out: *mut i32, left: usize, data: *const u8, at: usize, k: u32, end: usize) -> Read {
             naked_asm!(
                 // A group's codes, if they are too long, can be taken to have 64 zeros each: so far may the
                 // second load be from the first, and still in the data.
@@ -125,6 +119,9 @@ macro_rules! reader {
         }
     };
 }
+
+#[path = "rice64_a510.rs"]
+mod a510;
 
 // The order of the instructions was found by a program, which had the best of several hundred run on a Cortex-A55.
 reader! { fours, 4, 8, 32, "x11":

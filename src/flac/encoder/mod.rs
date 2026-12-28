@@ -41,6 +41,8 @@ mod frame;
 mod framing;
 #[cfg(target_arch = "aarch64")]
 mod arm;
+#[cfg(target_arch = "aarch64")]
+mod sve;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 

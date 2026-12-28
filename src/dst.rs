@@ -576,7 +576,7 @@ impl DstDecoder {
         work.at = 0;
         #[cfg(target_arch = "aarch64")]
         {
-            work.small = tier == Tier::NeonSmall;
+            work.core = if let Tier::NeonSmall(core) = tier { core } else { crate::flac::Core::Large };
         }
         work.near = [0xaaaa; MAX_CHANNELS];
         let total_bits = self.frame_len * 8;
@@ -883,9 +883,9 @@ struct Work {
     ch: [ChanWork; MAX_CHANNELS],
     /// Allocated only for single-frame mono and stereo.
     tables: Vec<ProbabilityTable>,
-    /// Whether to run the assembly for small cores.
+    /// Which cores' assembly to run.
     #[cfg(target_arch = "aarch64")]
-    small: bool,
+    core: crate::flac::Core,
     #[cfg(target_arch = "aarch64")]
     stereo: Vec<ProbabilityTable<u32>>,
 }
@@ -918,7 +918,7 @@ impl Work {
             ch: [chan; MAX_CHANNELS],
             tables: Vec::new(),
             #[cfg(target_arch = "aarch64")]
-            small: false,
+            core: Default::default(),
             #[cfg(target_arch = "aarch64")]
             stereo: Vec::new(),
         }
@@ -1054,9 +1054,9 @@ enum Tier {
     /// Assembly for whole groups, with NEON, which every 64-bit ARM CPU has, and those that 32-bit builds are for.
     #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     Neon,
-    /// The same in another order, for the small cores that run instructions in the order given.
+    /// The same in other orders, for the small cores that run instructions in the order given.
     #[cfg(target_arch = "aarch64")]
-    NeonSmall,
+    NeonSmall(crate::flac::Core),
 }
 
 impl Tier {
@@ -1064,7 +1064,13 @@ impl Tier {
         let tier = Tier::best();
         // Asked for every frame, as threads move between cores.
         #[cfg(target_arch = "aarch64")]
-        let tier = if tier == Tier::Neon && crate::flac::in_order() { Tier::NeonSmall } else { tier };
+        let tier = match crate::flac::core() {
+            crate::flac::Core::Large => tier,
+            crate::flac::Core::A55 if tier == Tier::Neon => Tier::NeonSmall(crate::flac::Core::A55),
+            // The larger ones gain from its loads of whole vectors too.
+            _ if tier == Tier::Neon => Tier::NeonSmall(crate::flac::Core::A510),
+            _ => tier,
+        };
         tier
     }
 
@@ -1078,7 +1084,7 @@ impl Tier {
         #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
         tiers.push(Tier::Neon);
         #[cfg(target_arch = "aarch64")]
-        tiers.push(Tier::NeonSmall);
+        tiers.extend([Tier::NeonSmall(crate::flac::Core::A55), Tier::NeonSmall(crate::flac::Core::A510)]);
         tiers.push(Tier::Plain);
         tiers
     }

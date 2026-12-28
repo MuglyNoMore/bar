@@ -510,12 +510,12 @@ macro_rules! ending {
 
 /// A function that decodes whole groups for the channels `$c`, with the pieces of a group.
 macro_rules! groups {
-    ($name:ident: $all:tt $([$($piece:tt)*] [$($second:tt)*])*) => {
-        groups!(@ $name $all $all {$([begin $($piece)*] [end $($second)*])*} {$([begin $($piece)*] [end $($second)*])*});
+    ($bits:ident $name:ident: $all:tt $([$($piece:tt)*] [$($second:tt)*])*) => {
+        groups!(@ $bits $name $all $all {$([begin $($piece)*] [end $($second)*])*} {$([begin $($piece)*] [end $($second)*])*});
     };
-    (@ $name:ident ($($c:tt)*) $all:tt {$([$($odd:tt)*])*} {$([$($even:tt)*])*}) => {
+    (@ $bits:ident $name:ident ($($c:tt)*) $all:tt {$([$($odd:tt)*])*} {$([$($even:tt)*])*}) => {
         #[unsafe(naked)]
-        pub(super) unsafe extern "C" fn $name(work: *mut Work) {
+        pub(crate) unsafe extern "C" fn $name(work: *mut Work) {
             naked_asm!(
                 concat!(
                     "sub sp, sp, #176\n",
@@ -568,11 +568,11 @@ macro_rules! groups {
                     "tbnz x13, #3, 3f\n",
                     ".p2align 5\n",
                     "2:\n",
-                    $(two_bits!(odd $($odd)*),)*
+                    $($bits!(odd $($odd)*),)*
                     ending!($all),
                     "b.hi 9f\n",
                     "3:\n",
-                    $(two_bits!(even $($even)*),)*
+                    $($bits!(even $($even)*),)*
                     ending!($all bytes),
                     "b.ls 2b\n",
                     "9:\n",
@@ -617,29 +617,35 @@ macro_rules! groups {
 }
 const _: () = assert!(GROUP == 4 && offset_of!(Work, sums) % 16 == 0 && size_of::<[i16; WINDOW + SPILL]>() % 16 == 0 && align_of::<Work>() % 16 == 0);
 
-groups! { groups_3: (0 1 2)
-    [0 1 0 1 0 2 0] [0 1 2 0 1 1 1]
-    [1 2 1 2 1 0 2] [1 2 0 1 2 2 2]
-    [2 3 2 0 3 1 3] [2 3 1 2 3 0 4]
+macro_rules! all_groups {
+    ($bits:ident) => {
+        groups! { $bits groups_3: (0 1 2)
+            [0 1 0 1 0 2 0] [0 1 2 0 1 1 1]
+            [1 2 1 2 1 0 2] [1 2 0 1 2 2 2]
+            [2 3 2 0 3 1 3] [2 3 1 2 3 0 4]
+        }
+        groups! { $bits groups_4: (0 1 2 3)
+            [0 1 0 1 0 2 0] [0 1 2 3 0 0 1]
+            [1 1 0 1 1 2 1] [1 1 2 3 1 0 2]
+            [2 2 0 1 2 2 2] [2 2 2 3 2 0 3]
+            [3 3 0 1 3 2 3] [3 3 2 3 3 0 4]
+        }
+        groups! { $bits groups_5: (0 1 2 3 4)
+            [0 1 0 1 0 2 0] [0 1 2 3 0 4 0]
+            [1 1 4 0 1 1 1] [1 1 1 2 1 3 1]
+            [2 2 3 4 1 0 2] [2 2 0 1 2 2 2]
+            [3 2 2 3 2 4 2] [3 2 4 0 3 1 3]
+            [4 3 1 2 3 3 3] [4 3 3 4 3 0 4]
+        }
+        groups! { $bits groups_6: (0 1 2 3 4 5)
+            [0 1 0 1 0 2 0] [0 1 2 3 0 4 0]
+            [1 1 4 5 0 0 1] [1 1 0 1 1 2 1]
+            [2 2 2 3 1 4 1] [2 2 4 5 1 0 2]
+            [3 2 0 1 2 2 2] [3 2 2 3 2 4 2]
+            [4 3 4 5 2 0 3] [4 3 0 1 3 2 3]
+            [5 3 2 3 3 4 3] [5 3 4 5 3 0 4]
+        }
+    };
 }
-groups! { groups_4: (0 1 2 3)
-    [0 1 0 1 0 2 0] [0 1 2 3 0 0 1]
-    [1 1 0 1 1 2 1] [1 1 2 3 1 0 2]
-    [2 2 0 1 2 2 2] [2 2 2 3 2 0 3]
-    [3 3 0 1 3 2 3] [3 3 2 3 3 0 4]
-}
-groups! { groups_5: (0 1 2 3 4)
-    [0 1 0 1 0 2 0] [0 1 2 3 0 4 0]
-    [1 1 4 0 1 1 1] [1 1 1 2 1 3 1]
-    [2 2 3 4 1 0 2] [2 2 0 1 2 2 2]
-    [3 2 2 3 2 4 2] [3 2 4 0 3 1 3]
-    [4 3 1 2 3 3 3] [4 3 3 4 3 0 4]
-}
-groups! { groups_6: (0 1 2 3 4 5)
-    [0 1 0 1 0 2 0] [0 1 2 3 0 4 0]
-    [1 1 4 5 0 0 1] [1 1 0 1 1 2 1]
-    [2 2 2 3 1 4 1] [2 2 4 5 1 0 2]
-    [3 2 0 1 2 2 2] [3 2 2 3 2 4 2]
-    [4 3 4 5 2 0 3] [4 3 0 1 3 2 3]
-    [5 3 2 3 3 4 3] [5 3 4 5 3 0 4]
-}
+all_groups! { two_bits }
+pub(super) mod a510;

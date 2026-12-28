@@ -4,7 +4,11 @@
 //!
 //! It holds for predictions of up to 26 bits and weights of up to 15. An instruction whose result
 //! doesn't fit sets the processor's saturation flag; then the work is done again by the loops.
+mod ahead;
 mod small;
+#[macro_use]
+mod word_a510;
+pub(super) use ahead::ahead;
 pub(super) use small::undo;
 
 use super::{
@@ -12,7 +16,7 @@ use super::{
     words::{Entropy, Medians, Put, Words, MOST, MOVES},
     wave::{self, Vector},
 };
-use crate::flac::{straight, woven_two};
+use crate::flac::{straight, woven_two, Core};
 use std::arch::{aarch64::*, asm};
 
 #[derive(Clone, Copy)]
@@ -216,7 +220,24 @@ const ROOM: i32 = 5;
 /// Not on the small cores: the vectors keep more in memory than the loops of `predict`, and those
 /// cores wait for it. Asked for every block, as threads move between cores.
 pub(super) fn available() -> bool {
-    std::arch::is_aarch64_feature_detected!("rdm") && neon() && !crate::flac::in_order()
+    vectors_there() && !crate::flac::in_order()
+}
+/// Whether a block's predictors, `passes` of them, go better all in one loop than one after another, as
+/// [`undo`](small::undo) and [`ahead`](ahead::ahead) do them. Two in one loop are never worth it; of the ten or
+/// sixteen of the high modes only the largest cores have enough in flight.
+pub(super) fn all_in_one(passes: usize, encode: bool) -> bool {
+    use crate::flac::Core;
+    passes > 2
+        && vectors_there()
+        && match crate::flac::core() {
+            Core::X3 => true,
+            Core::A715 => passes <= 5 || encode,
+            Core::Large => passes <= 5,
+            Core::A55 | Core::A510 => false,
+        }
+}
+fn vectors_there() -> bool {
+    std::arch::is_aarch64_feature_detected!("rdm") && neon()
 }
 /// Whether a result didn't fit since the flag was last cleared, which this does.
 #[inline(always)]
@@ -446,10 +467,11 @@ fn words<const N: usize>(w: &mut Words, frames: &mut [[i32; 2]]) -> (usize, usiz
             }
         };
     }
-    if N == 2 {
-        run!(word!("0", "v0", "w20", "3"), word!("1", "v1", "w21", "4"))
-    } else {
-        run!(word!("0", "v0", "w20", "3"))
+    match (N, crate::flac::core_lately()) {
+        (2, Core::A510) => run!(word_a510!("0", "v0", "w20", "3"), word_a510!("1", "v1", "w21", "4")),
+        (_, Core::A510) => run!(word_a510!("0", "v0", "w20", "3")),
+        (2, _) => run!(word!("0", "v0", "w20", "3"), word!("1", "v1", "w21", "4")),
+        _ => run!(word!("0", "v0", "w20", "3")),
     }
     w.left = left as u32;
     w.at = at as usize - bytes as usize;

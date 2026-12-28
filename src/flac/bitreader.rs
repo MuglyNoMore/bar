@@ -540,13 +540,7 @@ mod tests {
 
     #[test]
     fn rice_blocks_match_a_bitwise_writer() {
-        #[cfg(target_arch = "aarch64")]
-        for small in [true, false] {
-            super::super::rice::ALWAYS.set(small);
-            rice_blocks();
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        rice_blocks();
+        super::super::on_all_cores(rice_blocks);
     }
     fn rice_blocks() {
         let mut rng = Lcg(7);
