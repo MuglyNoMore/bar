@@ -13,9 +13,14 @@ use std::mem::{offset_of, size_of};
 // each step then waits for the last one's stores.
 //
 // rdi is the state, rsi the frame coming in, rdx the row being made, ecx the steps left, and
-// r8d says which groups (vectors) have far terms (bit g) and terms across the channels
-// (bit 4 + g). A group's last results are in ymm0 to ymm3 and its weights in ymm4 to ymm7;
-// ymm8 is 1023 and ymm9 is 512.
+// r8d says which groups (vectors) have far terms (bit g), terms across the channels (bit 4 + g)
+// and term 18 (bit 8 + g). A group's last results are in ymm0 to ymm3 and its weights in ymm4 to
+// ymm7; ymm8 is 1023 and ymm9 is 512.
+//
+// It comes in two kinds, which give the same. `whole` multiplies 32-bit lanes and shifts each by a
+// number of its own. Intel's processors take two steps and 10 cycles for that multiplication, and
+// those before Skylake three steps for such a shift: `halves` multiplies 16 bits, in 5 cycles, and
+// mostly does without the shifts. ymm8 is 0xffff there, and weights must fit 16 bits.
 
 /// ymm10: the group's input, the last results moved up by one predictor.
 macro_rules! slide {
@@ -24,12 +29,27 @@ macro_rules! slide {
     };
 }
 /// ymm11: the predictions from `$h`, the last samples. With the channels' far and other terms.
-macro_rules! predict {
-    ($g:literal, $h:literal) => {
+macro_rules! rise {
+    (whole, $g:literal, $h:literal) => {
         concat!(
             "vpsllvd ymm11, ", $h, ", [rdi + {half} + 32*", $g, "]\n vpsubd ymm12, ", $h, ", [rdx - 256 + 32*", $g, "]\n",
             "vpand ymm11, ymm11, [rdi + {near} + 32*", $g, "]\n vpand ymm12, ymm12, [rdi + {slope} + 32*", $g, "]\n",
             "vpaddd ymm11, ymm11, ymm12\n vpsravd ymm11, ymm11, [rdi + {half} + 32*", $g, "]\n",
+        )
+    };
+    (halves, $g:literal, $h:literal) => {
+        concat!(
+            "vpand ymm11, ", $h, ", [rdi + {twice} + 32*", $g, "]\n vpand ymm13, ", $h, ", [rdi + {near} + 32*", $g, "]\n",
+            "vpsubd ymm12, ", $h, ", [rdx - 256 + 32*", $g, "]\n vpand ymm12, ymm12, [rdi + {slope} + 32*", $g, "]\n",
+            "vpaddd ymm11, ymm11, ymm13\n vpaddd ymm11, ymm11, ymm12\n",
+            "test r8d, 256 << ", $g, "\n jz 19f\n vpsravd ymm11, ymm11, [rdi + {half} + 32*", $g, "]\n 19:\n",
+        )
+    };
+}
+macro_rules! predict {
+    ($kind:ident, $g:literal, $h:literal) => {
+        concat!(
+            rise!($kind, $g, $h),
             "test r8d, 1 << ", $g, "\n jz 20f\n",
             "mov {t}, [rdi + {far} + 32*", $g, "]\n mov {u}, [rdi + {far} + 32*", $g, " + 16]\n",
             "vmovsd xmm13, qword ptr [rdx + 8*{t}]\n vmovsd xmm14, qword ptr [rdx + 8*{u}]\n",
@@ -46,7 +66,18 @@ macro_rules! predict {
 /// `$to`: the input and (`vpaddd`) or less (`vpsubd`) the weighted predictions. The product may
 /// take more than 32 bits, so it is made from two parts of the prediction.
 macro_rules! apply {
-    ($to:literal, $w:literal, $op:literal) => {
+    (halves, $to:literal, $w:literal, $op:literal) => {
+        concat!(
+            // The prediction is its lower half, taken as signed, and 65536 times the sum of its upper half
+            // and its bit 15. Only the lower half's product has anything to round. Uses ymm15, too.
+            "vpand ymm13, ", $w, ", ymm8\n vpmaddwd ymm14, ymm13, ymm11\n",
+            "vpsrlw ymm15, ymm11, 15\n vpblendw ymm15, ymm15, ymm11, 0xaa\n",
+            "vpshufb ymm13, ", $w, ", [rip + {both}]\n vpmaddwd ymm13, ymm13, ymm15\n",
+            "vpaddd ymm14, ymm14, ymm9\n vpslld ymm13, ymm13, 6\n vpsrad ymm14, ymm14, 10\n",
+            $op, " ymm14, ymm10, ymm14\n ", $op, " ", $to, ", ymm14, ymm13\n",
+        )
+    };
+    (whole, $to:literal, $w:literal, $op:literal) => {
         concat!(
             "vpand ymm13, ymm11, ymm8\n vpsrad ymm14, ymm11, 10\n vpmulld ymm13, ymm13, ", $w, "\n vpmulld ymm14, ymm14, ", $w, "\n",
             "vpaddd ymm13, ymm13, ymm9\n vpsrad ymm13, ymm13, 10\n ", $op, " ymm14, ymm10, ymm14\n ", $op, " ", $to, ", ymm14, ymm13\n",
@@ -54,14 +85,14 @@ macro_rules! apply {
     };
 }
 macro_rules! decode {
-    ($g:literal, $out:literal, $below:literal, $w:literal) => {
+    ($kind:ident, $g:literal, $out:literal, $below:literal, $w:literal) => {
         concat!(
-            slide!($out, $below), predict!($g, $out), apply!($out, $w, "vpaddd"),
+            slide!($out, $below), predict!($kind, $g, $out), apply!($kind, $out, $w, "vpaddd"),
             "vmovdqa ymm12, [rdi + {delta} + 32*", $g, "]\n vpsignd ymm12, ymm12, ymm10\n",
             "test r8d, 16 << ", $g, "\n jz 22f\n",
             // The channel that follows the other's sample of the same frame.
-            "vmovdqa ymm15, [rdi + {same} + 32*", $g, "]\n vpshufd ymm13, ", $out, ", 0xb1\n vpand ymm13, ymm13, ymm15\n vpor ymm11, ymm11, ymm13\n",
-            apply!("ymm13", $w, "vpaddd"), "vpblendvb ", $out, ", ", $out, ", ymm13, ymm15\n",
+            "vpshufd ymm13, ", $out, ", 0xb1\n vpand ymm13, ymm13, [rdi + {same} + 32*", $g, "]\n vpor ymm11, ymm11, ymm13\n",
+            apply!($kind, "ymm13", $w, "vpaddd"), "vmovdqa ymm15, [rdi + {same} + 32*", $g, "]\n vpblendvb ", $out, ", ", $out, ", ymm13, ymm15\n",
             "vpsignd ymm12, ymm12, ymm11\n vpaddd ", $w, ", ", $w, ", ymm12\n",
             "vpminsd ", $w, ", ", $w, ", [rdi + {limit} + 32*", $g, "]\n vpmaxsd ", $w, ", ", $w, ", [rdi + {floor} + 32*", $g, "]\n jmp 23f\n",
             "22:\n vpsignd ymm12, ymm12, ymm11\n vpaddd ", $w, ", ", $w, ", ymm12\n",
@@ -70,12 +101,12 @@ macro_rules! decode {
     };
 }
 macro_rules! encode {
-    ($g:literal, $out:literal, $below:literal, $w:literal) => {
+    ($kind:ident, $g:literal, $out:literal, $below:literal, $w:literal) => {
         concat!(
-            slide!($out, $below), "vmovdqa ymm15, [rdx - 128 + 32*", $g, "]\n vmovdqa [rdx + 32*", $g, "], ymm10\n", predict!($g, "ymm15"),
+            slide!($out, $below), "vmovdqa ymm15, [rdx - 128 + 32*", $g, "]\n vmovdqa [rdx + 32*", $g, "], ymm10\n", predict!($kind, $g, "ymm15"),
             "test r8d, 16 << ", $g, "\n jz 22f\n",
             "vpshufd ymm13, ymm10, 0xb1\n vpand ymm13, ymm13, [rdi + {same} + 32*", $g, "]\n vpor ymm11, ymm11, ymm13\n",
-            "22:\n", apply!($out, $w, "vpsubd"),
+            "22:\n", apply!($kind, $out, $w, "vpsubd"),
             "vmovdqa ymm12, [rdi + {delta} + 32*", $g, "]\n vpsignd ymm12, ymm12, ymm11\n vpsignd ymm12, ymm12, ", $out, "\n vpaddd ", $w, ", ", $w, ", ymm12\n",
             "test r8d, 16 << ", $g, "\n jz 23f\n",
             "vpminsd ", $w, ", ", $w, ", [rdi + {limit} + 32*", $g, "]\n vpmaxsd ", $w, ", ", $w, ", [rdi + {floor} + 32*", $g, "]\n",
@@ -84,29 +115,34 @@ macro_rules! encode {
     };
 }
 macro_rules! one {
-    ($do:ident) => { concat!("vbroadcastsd ymm15, qword ptr [rsi]\n", $do!("0", "ymm0", "ymm15", "ymm4"), "vextracti128 xmm13, ymm0, 1\n") };
+    ($do:ident, $kind:ident) => { concat!("vbroadcastsd ymm15, qword ptr [rsi]\n", $do!($kind, "0", "ymm0", "ymm15", "ymm4"), "vextracti128 xmm13, ymm0, 1\n") };
 }
 macro_rules! two {
-    ($do:ident) => { concat!($do!("1", "ymm1", "ymm0", "ymm5"), "vbroadcastsd ymm15, qword ptr [rsi]\n", $do!("0", "ymm0", "ymm15", "ymm4"), "vextracti128 xmm13, ymm1, 1\n") };
+    ($do:ident, $kind:ident) => { concat!($do!($kind, "1", "ymm1", "ymm0", "ymm5"), "vbroadcastsd ymm15, qword ptr [rsi]\n", $do!($kind, "0", "ymm0", "ymm15", "ymm4"), "vextracti128 xmm13, ymm1, 1\n") };
 }
 macro_rules! three {
-    ($do:ident) => {
-        concat!($do!("2", "ymm2", "ymm1", "ymm6"), $do!("1", "ymm1", "ymm0", "ymm5"), "vbroadcastsd ymm15, qword ptr [rsi]\n", $do!("0", "ymm0", "ymm15", "ymm4"), "vextracti128 xmm13, ymm2, 1\n")
+    ($do:ident, $kind:ident) => {
+        concat!($do!($kind, "2", "ymm2", "ymm1", "ymm6"), $do!($kind, "1", "ymm1", "ymm0", "ymm5"), "vbroadcastsd ymm15, qword ptr [rsi]\n", $do!($kind, "0", "ymm0", "ymm15", "ymm4"), "vextracti128 xmm13, ymm2, 1\n")
     };
 }
 macro_rules! quad {
-    ($do:ident) => {
+    ($do:ident, $kind:ident) => {
         concat!(
-            $do!("3", "ymm3", "ymm2", "ymm7"), $do!("2", "ymm2", "ymm1", "ymm6"), $do!("1", "ymm1", "ymm0", "ymm5"),
-            "vbroadcastsd ymm15, qword ptr [rsi]\n", $do!("0", "ymm0", "ymm15", "ymm4"), "vextracti128 xmm13, ymm3, 1\n"
+            $do!($kind, "3", "ymm3", "ymm2", "ymm7"), $do!($kind, "2", "ymm2", "ymm1", "ymm6"), $do!($kind, "1", "ymm1", "ymm0", "ymm5"),
+            "vbroadcastsd ymm15, qword ptr [rsi]\n", $do!($kind, "0", "ymm0", "ymm15", "ymm4"), "vextracti128 xmm13, ymm3, 1\n"
         )
     };
 }
+macro_rules! halves {
+    (halves) => { true };
+    (whole) => { false };
+}
 macro_rules! steps {
-    ($s:ident, $frame:ident, $count:ident, $g:literal, $code:expr, [$($before:tt)*], [$($after:tt)*], [$($option:tt)*], $($operand:tt)*) => {{
+    ($kind:ident, $s:ident, $frame:ident, $count:ident, $g:literal, $code:expr, [$($before:tt)*], [$($after:tt)*], [$($option:tt)*], $($operand:tt)*) => {{
+        const HALVES: bool = halves!($kind);
         let mut groups = 0u32;
         for i in 0..8 * $g {
-            groups |= ($s.distant[i] as u32 & 1) << (i / 8) | (($s.cross[i] | $s.same[i]) as u32 & 1) << (4 + i / 8);
+            groups |= ($s.distant[i] as u32 & 1) << (i / 8) | (($s.cross[i] | $s.same[i]) as u32 & 1) << (4 + i / 8) | ($s.half[i] as u32) << (8 + i / 8);
         }
         let get = |r: &Row, g: usize| _mm256_load_si256(r.as_ptr().add(8 * g).cast());
         let mut out: [__m256i; 4] = std::array::from_fn(|g| get(&$s.out, g));
@@ -114,6 +150,7 @@ macro_rules! steps {
         let row = $s.rows.as_mut_ptr().add(8);
         std::arch::asm!(
             $($before)*
+            "# {twice} {both}",
             ".p2align 5", "2:",
             $code,
             "vmovhps qword ptr [rsi + 8 - {back}], xmm13",
@@ -122,13 +159,13 @@ macro_rules! steps {
             near = const offset_of!(State, near), slope = const offset_of!(State, slope), half = const offset_of!(State, half),
             far = const offset_of!(State, far), distant = const offset_of!(State, distant), cross = const offset_of!(State, cross),
             same = const offset_of!(State, same), delta = const offset_of!(State, delta), limit = const offset_of!(State, limit),
-            floor = const offset_of!(State, floor), back = const 32 * $g,
+            floor = const offset_of!(State, floor), twice = const offset_of!(State, twice), both = sym BOTH, back = const 32 * $g,
             in("rdi") &mut *$s, inout("rsi") $frame => _, inout("rdx") row => _, inout("ecx") $count as u32 => _, in("r8d") groups,
             t = out(reg) _, u = out(reg) _,
             $($operand)*
             inout("ymm0") out[0], inout("ymm1") out[1], inout("ymm2") out[2], inout("ymm3") out[3],
             inout("ymm4") weight[0], inout("ymm5") weight[1], inout("ymm6") weight[2], inout("ymm7") weight[3],
-            in("ymm8") _mm256_set1_epi32(1023), in("ymm9") _mm256_set1_epi32(512),
+            in("ymm8") _mm256_set1_epi32(if HALVES { 0xffff } else { 1023 }), in("ymm9") _mm256_set1_epi32(512),
             out("ymm10") _, out("ymm11") _, out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
             options($($option)*),
         );
@@ -194,10 +231,10 @@ macro_rules! last {
 }
 /// `steps!` with one of those before every frame. `{next}` is the address of what to do next.
 macro_rules! hashing {
-    ($s:ident, $frame:ident, $count:ident, $g:literal, $code:expr, $($four:expr),*) => {{
+    ($kind:ident, $s:ident, $frame:ident, $count:ident, $g:literal, $code:expr, $($four:expr),*) => {{
         let h = &mut *$s.work.cast::<Hashing>();
         let [mut a, mut b, mut c, mut d] = h.words;
-        steps!($s, $frame, $count, $g, $code, ["jmp 32f",], [
+        steps!($kind, $s, $frame, $count, $g, $code, ["jmp 32f",], [
             "dec ecx", "ret",
             $($four,)*
             "jmp 31f",
@@ -216,8 +253,8 @@ macro_rules! hashing {
 }
 /// 4 steps a frame, for up to 4 bytes a frame.
 macro_rules! light {
-    ($s:ident, $frame:ident, $count:ident, $g:literal, $code:expr) => {
-        hashing!($s, $frame, $count, $g, $code,
+    ($kind:ident, $s:ident, $frame:ident, $count:ident, $g:literal, $code:expr) => {
+        hashing!($kind, $s, $frame, $count, $g, $code,
             some!(0, "60", "61"), some!(1, "61", "62"), some!(2, "62", "63"), some!(3, "63", "64"),
             some!(4, "64", "65"), some!(5, "65", "66"), some!(6, "66", "67"), some!(7, "67", "68"),
             some!(8, "68", "69"), some!(9, "69", "70"), some!(10, "70", "71"), some!(11, "71", "72"),
@@ -226,8 +263,8 @@ macro_rules! light {
 }
 /// 4 and 8 by turns, a block in 11 frames: nearly enough for 6 bytes a frame.
 macro_rules! dense {
-    ($s:ident, $frame:ident, $count:ident, $g:literal, $code:expr) => {
-        hashing!($s, $frame, $count, $g, $code,
+    ($kind:ident, $s:ident, $frame:ident, $count:ident, $g:literal, $code:expr) => {
+        hashing!($kind, $s, $frame, $count, $g, $code,
             more!(0, "60"), some!(1, "61", "62"), some!(2, "62", "63"), more!(3, "63"),
             some!(4, "64", "65"), some!(5, "65", "66"), more!(6, "66"), some!(7, "67", "68"),
             some!(8, "68", "69"), more!(9, "69"), some!(10, "70", "71"), some!(11, "71", "72"),
@@ -456,24 +493,56 @@ impl Vector for Avx2 {
 /// As for `wave::steps`, with `avx2()`.
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 unsafe fn steps<const G: usize, const ENCODE: bool>(s: &mut State, frame: *mut [i32; 2], count: usize) {
-    const { assert!(size_of::<Row>() == 128) };
+    const { assert!(size_of::<Row>() == 128 && wave::ROWS == 128) };
     // The decoder has nothing to hash.
     let dense = ENCODE && (*s.work.cast::<Hashing>()).dense;
-    match (G, ENCODE, dense) {
-        (1, false, _) => steps!(s, frame, count, 1, one!(decode), [], ["dec ecx", "jnz 2b",], [nostack],),
-        (2, false, _) => steps!(s, frame, count, 2, two!(decode), [], ["dec ecx", "jnz 2b",], [nostack],),
-        (3, false, _) => steps!(s, frame, count, 3, three!(decode), [], ["dec ecx", "jnz 2b",], [nostack],),
-        (4, false, _) => steps!(s, frame, count, 4, quad!(decode), [], ["dec ecx", "jnz 2b",], [nostack],),
-        (1, true, false) => light!(s, frame, count, 1, one!(encode)),
-        (1, true, true) => dense!(s, frame, count, 1, one!(encode)),
-        (2, true, false) => light!(s, frame, count, 2, two!(encode)),
-        (2, true, true) => dense!(s, frame, count, 2, two!(encode)),
-        (3, true, false) => light!(s, frame, count, 3, three!(encode)),
-        (3, true, true) => dense!(s, frame, count, 3, three!(encode)),
-        (4, true, false) => light!(s, frame, count, 4, quad!(encode)),
-        (4, true, true) => dense!(s, frame, count, 4, quad!(encode)),
-        _ => unreachable!(),
+    macro_rules! pick {
+        ($kind:ident) => {
+            match (G, ENCODE, dense) {
+                (1, false, _) => steps!($kind, s, frame, count, 1, one!(decode, $kind), [], ["dec ecx", "jnz 2b",], [nostack],),
+                (2, false, _) => steps!($kind, s, frame, count, 2, two!(decode, $kind), [], ["dec ecx", "jnz 2b",], [nostack],),
+                (3, false, _) => steps!($kind, s, frame, count, 3, three!(decode, $kind), [], ["dec ecx", "jnz 2b",], [nostack],),
+                (4, false, _) => steps!($kind, s, frame, count, 4, quad!(decode, $kind), [], ["dec ecx", "jnz 2b",], [nostack],),
+                (1, true, false) => light!($kind, s, frame, count, 1, one!(encode, $kind)),
+                (1, true, true) => dense!($kind, s, frame, count, 1, one!(encode, $kind)),
+                (2, true, false) => light!($kind, s, frame, count, 2, two!(encode, $kind)),
+                (2, true, true) => dense!($kind, s, frame, count, 2, two!(encode, $kind)),
+                (3, true, false) => light!($kind, s, frame, count, 3, three!(encode, $kind)),
+                (3, true, true) => dense!($kind, s, frame, count, 3, three!(encode, $kind)),
+                (4, true, false) => light!($kind, s, frame, count, 4, quad!(encode, $kind)),
+                (4, true, true) => dense!($kind, s, frame, count, 4, quad!(encode, $kind)),
+                _ => unreachable!(),
+            }
+        };
     }
+    // A weight moves by at most 7 a frame, and there are at most `ROWS` frames.
+    if intel() && s.weight.iter().all(|w| w.unsigned_abs() <= 0x7fff - 7 * wave::ROWS as u32) {
+        pick!(halves)
+    } else {
+        pick!(whole)
+    }
+}
+
+/// Each lane's lower 16 bits in both of its halves.
+#[repr(align(32))]
+struct Shuffle(#[allow(dead_code)] [u8; 32]);
+static BOTH: Shuffle = Shuffle([
+    0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13, 0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13,
+]);
+
+#[cfg(test)]
+thread_local! {
+    /// Has the tests on this thread take the code for Intel's processors, or not, whatever the CPU is.
+    pub(super) static INTEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+/// Whether to take the code for Intel's processors: `halves`, and `lean_word`.
+#[inline]
+fn intel() -> bool {
+    #[cfg(test)]
+    if let Some(intel) = INTEL.get() {
+        return intel;
+    }
+    crate::flac::slow_vpmulld()
 }
 
 /// Whether to use what is here. `BARFOO_WAVPACK=plain` forces the portable code
@@ -524,6 +593,7 @@ struct WordState {
     times: [[u32; 4]; 4],
     shift: [u32; 4],
     one: [u32; 4],
+    /// For `lean_word` a float's exponent.
     two: [u32; 4],
     bias: [u32; 4],
     channels: [WordChannel; 2],
@@ -587,6 +657,55 @@ macro_rules! word {
     };
 }
 
+/// `word` in a quarter fewer steps, for processors that begin only four in a cycle: there it is those
+/// that count. What a class needs is loaded by its number, and the carry flag does what it can.
+///
+/// The channel's numbers are: for classes 0 to 3 the values' bits less one; how many values a class has
+/// less the next power of two but one; and at `low` its lowest value.
+macro_rules! lean_word {
+    ($c:literal, $m:literal, $out:literal, $rare:literal, $back:literal) => {
+        concat!(
+            // As in `word`.
+            "mov rax, [r14]\n shlx rax, rax, r13\n or r12, rax\n",
+            "mov ecx, r13d\n xor ecx, 63\n shr ecx, 3\n add r14, rcx\n or r13d, 56\n",
+            "mov eax, [rdi + {chan} + {low} + 4]\n add eax, [rdi + {chan} + {size} + {low} + 4]\n cmp eax, 2\n je ", $out, "f\n",
+            "mov rax, r12\n not rax\n tzcnt rax, rax\n and eax, r15d\n cmp eax, 15\n ja ", $out, "f\n",
+            "mov ecx, eax\n sub ecx, r15d\n shrx r12, r12, rcx\n sub r13d, ecx\n",
+            "mov edx, eax\n shr edx, 1\n add edx, r11d\n",
+            "mov r11d, eax\n and r11d, 1\n not r15d\n sub r15d, r11d\n",
+            "cmp edx, 3\n ja ", $rare, "f\n",
+            "lea r8d, [rdx + rdx]\n mov ecx, [rdi + {chan} + ", $c, "*{size} + 4*rdx]\n",
+            "mov r9d, [rdi + {chan} + ", $c, "*{size} + 16 + 4*rdx]\n mov edx, [rdi + {chan} + ", $c, "*{size} + {low} + 4*rdx]\n",
+            $back, ":\n",
+            // Move the medians, and work out the classes for the next time; the last is as wide as the one before.
+            "vpaddd xmm2, ", $m, ", [rdi + 8*r8]\n vpsrlvd xmm2, xmm2, xmm12\n vpmulld xmm2, xmm2, [rdi + 8*r8 + {times}]\n vpaddd ", $m, ", ", $m, ", xmm2\n",
+            "vpsrld xmm2, ", $m, ", 4\n vpshufd xmm2, xmm2, 0xa4\n vpaddd xmm3, xmm2, xmm13\n",
+            "vpslldq xmm4, xmm3, 4\n vpaddd xmm5, xmm3, xmm4\n vpslldq xmm4, xmm5, 8\n vpaddd xmm5, xmm5, xmm4\n",
+            "vmovdqu [rdi + {chan} + ", $c, "*{size} + {low} + 4], xmm5\n",
+            // The highest set bit as in `word`, and its value from the float without its fraction.
+            "vpor xmm5, xmm2, xmm13\n vpsrld xmm4, xmm5, 1\n vpandn xmm5, xmm4, xmm5\n vcvtdq2ps xmm5, xmm5\n vpsrld xmm4, xmm5, 23\n vpsubd xmm4, xmm4, xmm15\n",
+            "vpand xmm5, xmm5, xmm14\n vcvttps2dq xmm5, xmm5\n vpaddd xmm5, xmm5, xmm5\n vpsubd xmm3, xmm3, xmm5\n",
+            "vmovdqa [rdi + {chan} + ", $c, "*{size}], xmm4\n vmovdqa [rdi + {chan} + ", $c, "*{size} + 16], xmm3\n",
+            // The value: n - 1 bits (eax), and one more when that isn't enough (r9d not negative).
+            "bzhi rax, r12, rcx\n shrx r12, r12, rcx\n sub r13d, ecx\n add r9d, eax\n",
+            "mov rcx, r12\n lea r10d, [r9 + rax]\n shr rcx, 1\n adc r10d, 0\n",
+            "add r9d, r9d\n cmovc r10d, eax\n cmovnc r12, rcx\n adc r13d, -2\n",
+            // The sign.
+            "shr r12, 1\n sbb eax, eax\n add edx, r10d\n xor edx, eax\n mov [rsi + 4*", $c, "], edx\n",
+        )
+    };
+}
+/// A class above 3: as many times its width further up.
+macro_rules! lean_rare {
+    ($c:literal, $rare:literal, $back:literal) => {
+        concat!(
+            $rare, ":\n mov ecx, [rdi + {chan} + ", $c, "*{size} + 12]\n mov r9d, [rdi + {chan} + ", $c, "*{size} + 28]\n",
+            "mov eax, 2\n shlx eax, eax, ecx\n add eax, r9d\n sub edx, 3\n imul edx, eax\n add edx, [rdi + {chan} + ", $c, "*{size} + {low} + 12]\n",
+            "mov r8d, 6\n jmp ", $back, "b\n",
+        )
+    };
+}
+
 /// Reads whole frames for as long as nothing unusual comes: runs of zeros, very long codes and
 /// the last bytes are left to `Words::read_any`. Returns how many it did, and how many samples of
 /// the next.
@@ -600,13 +719,14 @@ pub(super) unsafe fn words<const N: usize>(w: &mut super::words::Words, frames: 
         return (0, 0);
     }
     let start = frames.as_mut_ptr();
+    let lean = intel();
     let table = |f: fn((u32, u32)) -> u32| MOVES.map(|m| [f(m[0]), f(m[1]), f(m[2]), 0]);
     let mut s = WordState {
         add: table(|m| m.0),
         times: table(|m| m.1),
         shift: [7, 6, 5, 0],
         one: [1; 4],
-        two: [2; 4],
+        two: [if lean { 0x7f80_0000 } else { 2 }; 4],
         bias: [127; 4],
         channels: Default::default(),
         end: w.bytes.as_ptr().add(w.bytes.len() - 24),
@@ -620,6 +740,11 @@ pub(super) unsafe fn words<const N: usize>(w: &mut super::words::Words, frames: 
         }
         c.width = [max[0] + 1, max[1] + 1, max[2] + 1, 1];
         c.low = [0, c.width[0], c.width[0].wrapping_add(c.width[1]), c.width[0].wrapping_add(c.width[1]).wrapping_add(c.width[2])];
+        if lean {
+            // As `lean_word` has them.
+            let [a, b, d, _] = c.class;
+            c.class = [[a[0], b[0]], [d[0], d[0]], [a[1].wrapping_add(1), b[1].wrapping_add(1)], [d[1].wrapping_add(1); 2]];
+        }
     }
     let (idle, more) = match w.held {
         None => (0, 0),
@@ -630,8 +755,9 @@ pub(super) unsafe fn words<const N: usize>(w: &mut super::words::Words, frames: 
     let (mut at, mut out) = (w.bytes.as_ptr().add(w.at), start);
     let (mut read, mut more, mut samples) = (idle.wrapping_sub(1), more, 0u32);
     macro_rules! run {
-        ($($code:expr),*) => {
+        ($($code:expr),*; $($rare:expr),*) => {
             std::arch::asm!(
+                "# {width}",
                 "vmovdqa xmm12, [rdi + {shift}]", "vmovdqa xmm13, [rdi + {one}]",
                 "vmovdqa xmm14, [rdi + {two}]", "vmovdqa xmm15, [rdi + {bias}]",
                 ".p2align 5",
@@ -640,6 +766,7 @@ pub(super) unsafe fn words<const N: usize>(w: &mut super::words::Words, frames: 
                 $($code,)*
                 "add rsi, 8", "cmp rsi, [rdi + {frames_end}]", "jb 2b",
                 "3:", "xor eax, eax", "jmp 5f",
+                $($rare,)*
                 "4:", "mov eax, 1",
                 "5:",
                 times = const offset_of!(WordState, times), shift = const offset_of!(WordState, shift),
@@ -657,10 +784,14 @@ pub(super) unsafe fn words<const N: usize>(w: &mut super::words::Words, frames: 
             )
         };
     }
-    if N == 2 {
-        run!(word!("0", "xmm0", "3"), word!("1", "xmm1", "4"))
-    } else {
-        run!(word!("0", "xmm0", "3"))
+    match (N, lean) {
+        (2, false) => run!(word!("0", "xmm0", "3"), word!("1", "xmm1", "4");),
+        (_, false) => run!(word!("0", "xmm0", "3");),
+        (2, true) => run!(
+            lean_word!("0", "xmm0", "3", "6", "7"), lean_word!("1", "xmm1", "4", "8", "9");
+            lean_rare!("0", "6", "7"), lean_rare!("1", "8", "9")
+        ),
+        (_, true) => run!(lean_word!("0", "xmm0", "3", "6", "7"); lean_rare!("0", "6", "7")),
     }
     w.at = at.offset_from(w.bytes.as_ptr()) as usize;
     w.held = match (read, more) {

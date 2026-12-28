@@ -855,6 +855,16 @@ fn channels_from_each_other() {
 /// numbers from quiet to far too large, and lengths that no vectors fit.
 #[test]
 fn chains_as_one_by_one() {
+    #[cfg(target_arch = "x86_64")]
+    for intel in [true, false] {
+        super::x86::INTEL.set(Some(intel));
+        chains();
+        super::x86::INTEL.set(None);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    chains();
+}
+fn chains() {
     use super::predict::Pass;
     let mut x = 9u32;
     let mut random = move |below: u32| {

@@ -712,6 +712,16 @@ pub(super) mod tests {
     /// Reads back what `Entropy` writes, for sizes from silence to 31 bits.
     #[test]
     fn words_come_back() {
+        #[cfg(target_arch = "x86_64")]
+        for intel in [true, false] {
+            super::super::x86::INTEL.set(Some(intel));
+            come_back();
+            super::super::x86::INTEL.set(None);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        come_back();
+    }
+    fn come_back() {
         let mut x = 1u32;
         let mut next = || {
             x = x.wrapping_mul(1664525).wrapping_add(1013904223);

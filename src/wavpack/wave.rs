@@ -102,6 +102,8 @@ pub(super) struct State {
     pub slope: Row,
     /// 1 for term 18, which is half of twice the sample and that: wrapped as WavPack does.
     pub half: Row,
+    /// The same lanes as a mask.
+    pub twice: Row,
     /// Lanes that predict from the other channel's last sample.
     pub cross: Row,
     /// Lanes that predict from the other channel's sample of the same frame.
@@ -209,6 +211,7 @@ pub(super) unsafe fn run<V: Vector, const G: usize, const ENCODE: bool, const CR
         near: [0; LANES],
         slope: [0; LANES],
         half: [0; LANES],
+        twice: [0; LANES],
         cross: [0; LANES],
         same: [0; LANES],
         limit: [i32::MAX; LANES],
@@ -234,6 +237,7 @@ pub(super) unsafe fn run<V: Vector, const G: usize, const ENCODE: bool, const CR
             s.near[i] = -((term == 1 || term > 8) as i32);
             s.slope[i] = -((term > 8) as i32);
             s.half[i] = (term == 18) as i32;
+            s.twice[i] = -s.half[i];
             if term < 0 {
                 let same = (term == -1 && c == 1) || (term == -2 && c == 0);
                 s.same[i] = -(same as i32);

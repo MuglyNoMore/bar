@@ -8,7 +8,7 @@
 //!
 //! Modules here refer to each other with `super::`, never `crate::`.
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod cores;
 mod crc;
 mod error;
@@ -47,6 +47,8 @@ pub use md5::{update_all, Md5, ABREAST};
 pub(crate) use md5::groups as md5_groups;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use cores::{in_order, in_order_lately};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use cores::slow_vpmulld;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use cores::{straight, woven, woven_two};
 pub(crate) use md5::Deferred;

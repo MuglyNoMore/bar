@@ -48,7 +48,13 @@ Write what is the case, without dates or history. Figures are for one thread, in
     of thousands that ran on one: changing a line by hand easily costs 10%.
     [tools/order](tools/order/README.md) finds them: change what a loop does there.
 - Asking `in_order` takes a microsecond: once a frame or batch (`in_order_lately` where that is too often), never for each partition.
-- Not run on a Zen 2. The assembly hasn't been built or run on Windows.
+- Intel's processors have code of their own where `slow_vpmulld` ([src/flac/cores.rs](src/flac/cores.rs)) says so. What a Broadwell (AVX2, no AVX-512) does, measured:
+  - `vpmulld` takes 10 cycles and two steps, `vpmaddwd` and `vpmuldq` 5 and one. Shifts of 32-bit lanes by a vector (`vpsllvd` and the like) are three
+    steps, of 64-bit lanes one. Variable blends take the one port for shuffles twice.
+  - Loops of more than about 1000 instructions no longer come from its cache of decoded ones, and run at 2.5 a cycle instead of 4.
+- `cargo test --release bench::codecs -- --ignored --nocapture --test-threads 1` times all codecs ([src/bench.rs](src/bench.rs)); `BARFOO_BENCH=wavpack` only some.
+  Compare builds with the usual LTO: without it what isn't assembly is up to twice as slow.
+- Not run on a Zen 2. On Windows the x86-64 assembly passes its tests with AVX2, but not run there with AVX-512.
 
 ## Who decodes what
 
@@ -98,6 +104,9 @@ Made-up music. FLAC and WavPack include the MD5. Zen 4 is a 7800X3D, A76 runs at
 | Zen 4 | 445 / 396 / 357 / 330 / 20 → 761 / 702 / 591 / 512 / 26 | 750 / 655 / 519 / 478 / 493 → 793 / 681 / 536 / 494 / 526 |
 | A76 | 100 / 89 / 71 / 50 / 3 → 199 / 164 / 97 / 77 / 3 | 181 / 162 / 82 / 59 / 70 → 265 / 225 / 133 / 103 / 117 |
 | A55 | 45 / 37 / 25 / 17 / 1 → 85 / 58 / 37 / 28 / 1 | 75 / 56 / 27 / 19 / 23 → 92 / 71 / 51 / 38 / 45 |
+
+Broadwell (a Xeon E5 v4 at 3.6 GHz), the Zen 4's code → its own: decode 16/44.1 759 / 685 / 509 / 459 / 548 → 859 / 775 / 571 / 507 / 605, 24/96 342 / 309 / 232 / 207 / 254 →
+389 / 351 / 258 / 229 / 281; encode 16/44.1 796 / 656 / 543 / 480 / 287 → 796 / 671 / 561 / 485 / 290.
 
 Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 339 / 13, decode 1101 / 843 / 601 / 475.
 
@@ -227,8 +236,8 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 
 | Part | Rust, all processors | x86-64 | ARM |
 |---|---|---|---|
-| Predictors | All in one loop, each a frame behind the one before ([wave.rs](src/wavpack/wave.rs)) | Assembly main loop, AVX2 | NEON with `rdm`, on large cores; assembly on small ones, one predictor after the other ([small.rs](src/wavpack/arm/small.rs)) |
-| Entropy reader | Table of codes | Assembly | Assembly |
+| Predictors | All in one loop, each a frame behind the one before ([wave.rs](src/wavpack/wave.rs)) | Assembly main loop, AVX2; on Intel's processors with `vpmaddwd` | NEON with `rdm`, on large cores; assembly on small ones, one predictor after the other ([small.rs](src/wavpack/arm/small.rs)) |
+| Entropy reader | Table of codes | Assembly, another for Intel's processors (`lean_word`) | Assembly |
 | Entropy writer, stereo | Table of codes | Assembly, AVX2 and AVX-512 | Assembly |
 | MD5 | FLAC's | Woven into the encoder's prediction loop | FLAC's assembly |
 | Checksums and memory | Eight values at a time; blocks' memory kept | Same | Same |
@@ -266,6 +275,9 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 - No gain, don't add: AVX-512 for `wave::fan` or the PCM decoder, MD5 woven in on ARM; for hybrid files a fixed number of halvings, vectors for noise moved
   up when decoding (it is nearly always moved down); for DSD gathers, sixteen lanes, eight lanes
   for ARM's fast mode, vectors for one channel.
+- No gain on Intel's processors, don't add: in the AVX2 loop of DSD's high mode gathers by broadcasts, shifts by shuffles or the other channel's filter woven
+  in (2% at most, as two chains of about 30 cycles bound it); in the entropy writer one shift instead of two or masks for its blends; `vpmaddwd` for
+  the hybrid encoder's predictors (1 to 3%).
 - Not tried on a real SACD or renderer.
 
 ## DST ([src/dst.rs](src/dst.rs))
