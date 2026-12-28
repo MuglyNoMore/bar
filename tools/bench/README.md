@@ -49,4 +49,4 @@ correction file, Dolby Atmos) beside the version of barfoo that first did it. Th
 - Windows: `ffmpeg.sh x86_64-windows` makes DLLs with import libraries. `FFMPEG_DIR` is that folder when barfoo is built there with
   `suite.rs` in it (`suite.py source <folder>` writes each version's sources); then
   `start /affinity <mask> /wait /b barfoo.exe suite run <jobs> <folder> 0.15`.
-- `speeds.tsv` is what `--spread` gave for the tables in CLAUDE.md: the middle of the clips, the range, and the multiple of real time.
+- `speeds.tsv` is what `--spread` gave for the tables in CLAUDE.md: the geometric mean over the clips, the range, and the multiple of real time.
