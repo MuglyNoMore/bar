@@ -6,6 +6,7 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::track::Track;
+#[cfg(any(test, windows))]
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -24,7 +25,7 @@ pub enum Key {
 }
 
 /// Compare text the way people expect: ignoring case, numbers by value ("2" before "10").
-#[cfg_attr(not(any(test, windows)), allow(dead_code))]
+#[cfg(any(test, windows))]
 pub fn natural(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
     loop {
@@ -91,7 +92,7 @@ pub fn disc_part(t: &Track) -> u32 {
 }
 
 /// Album, then its format, then disc and track.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn album_order(a: &Track, b: &Track) -> Ordering {
     natural(&a.album, &b.album)
         .then_with(|| natural(&a.codec, &b.codec))
@@ -107,8 +108,8 @@ fn album_order(a: &Track, b: &Track) -> Ordering {
 
 /// The order for a sort key, as `sort` gives it. Ties fall back to album order, so a column sort keeps albums
 /// together and in track order.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn compare(key: Key, a: &Track, b: &Track) -> Ordering {
+#[cfg(test)]
+fn compare(key: Key, a: &Track, b: &Track) -> Ordering {
     let first = match key {
         Key::Artist => natural(&a.artist, &b.artist),
         Key::ArtistYearAlbumDiscTrack => natural(album_artist(a), album_artist(b))
@@ -302,6 +303,10 @@ mod tests {
             t("Moon", "10", "flac", 44100, 2),
         ];
         v.sort_by(|a, b| compare(Key::Album, a, b));
+        // The sort itself, from another order.
+        let mut sorted: Vec<std::sync::Arc<Track>> = v.iter().rev().cloned().map(Into::into).collect();
+        sort(Key::Album, false, &mut sorted);
+        assert!(sorted.iter().zip(&v).all(|(a, b)| (&a.codec, &a.track_no) == (&b.codec, &b.track_no)));
         let got: Vec<(String, String)> = v.iter().map(|t| (t.codec.clone(), t.track_no.clone())).collect();
         let want = [("dsd", "1"), ("dsd", "2"), ("flac", "1"), ("flac", "2"), ("flac", "10")];
         assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())));

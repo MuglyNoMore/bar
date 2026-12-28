@@ -5,7 +5,6 @@
 //! be counted on. Here the first barfoo holds a lock on a file as long as it runs, which Windows lets go
 //! however it ends. The others leave a note in a folder, which the first looks into several times a second,
 //! and stay until it is taken. If the first closes instead, one of them takes its place, so no file is lost.
-#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};

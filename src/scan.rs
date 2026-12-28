@@ -116,6 +116,7 @@ pub struct Progress {
 }
 
 /// A disc with more than one version of its music, waiting to hear which to add.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub struct Offer {
     pub path: String,
     pub versions: Vec<Version>,

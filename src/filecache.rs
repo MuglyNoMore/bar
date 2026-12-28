@@ -493,17 +493,17 @@ mod tests {
         let p = f.to_string_lossy().into_owned();
         let c = Cache::open(&dir.join("cache.db"));
         assert!(c.probe(&p, false, |_, _| anyhow::bail!("no")).0.is_err());
-        c.probe(&p, false, |p, _| {
+        let _ = c.probe(&p, false, |p, _| {
             crate::errlog::report("filecache test", "expected");
             Ok(Read { tracks: vec![sample(p)], versions: vec![] })
         });
-        c.probe(&p, false, |p, _| Ok(Read { tracks: vec![Track { path: p.into(), ..Default::default() }], versions: vec![] }));
+        let _ = c.probe(&p, false, |p, _| Ok(Read { tracks: vec![Track { path: p.into(), ..Default::default() }], versions: vec![] }));
         c.flush();
         assert_eq!(c.count(), 0);
         // A damaged database is replaced.
         std::fs::write(dir.join("bad.db"), [b'z'; 5000]).unwrap();
         let c = Cache::open(&dir.join("bad.db"));
-        c.probe(&p, false, |p, _| Ok(Read { tracks: vec![sample(p)], versions: vec![] }));
+        let _ = c.probe(&p, false, |p, _| Ok(Read { tracks: vec![sample(p)], versions: vec![] }));
         c.flush();
         assert_eq!(c.count(), 1);
         let _ = std::fs::remove_dir_all(&dir);

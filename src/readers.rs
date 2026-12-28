@@ -11,8 +11,10 @@ pub const MAX: usize = 24;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Drive {
     /// Nothing moves: many files at once are quickest.
+    #[cfg(windows)]
     Solid,
     /// One arm: many files at once make it jump about.
+    #[cfg(windows)]
     Spinning,
     Network,
     Unknown,
@@ -21,7 +23,9 @@ enum Drive {
 impl Drive {
     fn start(self) -> usize {
         match self {
+            #[cfg(windows)]
             Drive::Solid => 8,
+            #[cfg(windows)]
             Drive::Spinning => 2,
             Drive::Network | Drive::Unknown => 4,
         }

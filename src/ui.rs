@@ -20,6 +20,7 @@ mod actions;
 mod artview;
 mod changes;
 mod channels;
+#[cfg(any(windows, test))]
 mod handover;
 mod search;
 mod dialogs;
@@ -982,6 +983,10 @@ impl Ui {
         add.append(Some("Add folder(s)…"), Some("app.add-folder"));
         add.append(Some("Open playlist file (.m3u, .xml)…"), Some("app.open-m3u"));
         add.append(Some("Clear playlist"), Some("app.clear"));
+        add.append(Some("Clear playlist on close"), Some("app.clear-on-close"));
+        if let Some(a) = self.win.application().and_then(|app| app.lookup_action("clear-on-close")).and_downcast::<gio::SimpleAction>() {
+            a.set_state(&self.db.borrow().clears_on_close(playlist).to_variant());
+        }
         menu.append_section(None, &add);
         let settings = gio::Menu::new();
         settings.append(Some("Settings…"), Some("app.settings"));
@@ -2075,6 +2080,21 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
     action("open-m3u", &[], Box::new(|ui| ui.pick_m3u()));
     action("search", &["<Ctrl>f"], Box::new(|ui| search::open(ui)));
     action("refresh-playlist", &["F5"], Box::new(|ui| ui.refresh_playlist()));
+    {
+        // Its tick is set when the menu opens (`playlist_menu`).
+        let a = gio::SimpleAction::new_stateful("clear-on-close", None, &false.to_variant());
+        let u = ui.clone();
+        a.connect_activate(move |a, _| {
+            let Some(id) = u.current_tab().map(|i| u.tabs.borrow()[i].id) else { return };
+            let on = !u.db.borrow().clears_on_close(id);
+            let saved = u.db.borrow().set_clears_on_close(id, on);
+            match saved {
+                Ok(()) => a.set_state(&on.to_variant()),
+                Err(e) => eprintln!("barfoo: not saved: {e:#}"),
+            }
+        });
+        app.add_action(&a);
+    }
     {
         let a = gio::SimpleAction::new("art-choose", Some(glib::VariantTy::STRING));
         let u = ui.clone();
