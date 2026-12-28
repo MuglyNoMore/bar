@@ -359,9 +359,28 @@ pub struct Reader {
     pub pre_units: usize,
     /// PTS of the packet where reading (re)started.
     pub start_pts: Option<u64>,
+    /// The PTS the track starts at, and how many of its seconds a second of the PTS is; found out
+    /// at the first seek.
+    clock: Option<(f64, f64)>,
 }
 
 const LEAD_SECTORS: u32 = 48;
+
+/// The PTS a track of `length` seconds starts at, and how many of its seconds a second of the PTS
+/// is (0 where the times hardly move and mean nothing), from the PTS `told` for its start, that of its first packet and that
+/// at a `share` of its sectors.
+fn clock_of(told: f64, from: f64, to: f64, share: f64, length: f64) -> (f64, f64) {
+    let start = if (from - told).abs() < 9000.0 { told } else { from };
+    let (passed, long) = ((to - from) / 90000.0, length * share);
+    if passed < 0.1 * long {
+        return (start, 0.0);
+    }
+    // The rate of the data varies, so the share of the sectors tells the time only roughly.
+    if (2.0 * passed - long).abs() < 1.0 + 0.1 * long && (passed - long).abs() > 1.0 + 0.1 * long {
+        return (start, 2.0);
+    }
+    (told, 1.0)
+}
 
 /// Sectors read from the image at a time.
 const AHEAD_SECTORS: u64 = 32;
@@ -390,6 +409,7 @@ impl Reader {
             done: false,
             pre_units: 0,
             start_pts: None,
+            clock: None,
         };
         r.jump(0.0)?;
         Ok(r)
@@ -589,21 +609,53 @@ impl Reader {
         Ok(())
     }
 
+    /// How the packets' times run. On some home-made discs it is at half the speed, over all of the
+    /// disc, so that they lie before the time told for the track's start.
+    fn clock(&mut self, first_pts: u32, length: f64) -> (f64, f64) {
+        if let Some(clock) = self.clock {
+            return clock;
+        }
+        let near_end = 1.0 - 64.0 / ((self.last - self.first) as f64).max(128.0);
+        let mut time_at = |fraction: f64| -> Option<f64> {
+            self.jump(fraction).and_then(|()| self.prime()).ok()?;
+            self.start_pts.map(|p| p as f64)
+        };
+        let told = first_pts as f64;
+        let clock = match (time_at(0.0), time_at(near_end)) {
+            (Some(from), Some(to)) => clock_of(told, from, to, near_end, length),
+            // Nothing to learn from what can't be read.
+            _ => (told, 1.0),
+        };
+        self.clock = Some(clock);
+        clock
+    }
+
     /// Go near `secs` of a track that is `length` seconds long and starts at `first_pts`. Says
     /// where it landed. MLP's rate varies: go by the share of the sectors, read the packet's
     /// time, and correct until close.
     pub fn seek(&mut self, secs: f64, first_pts: u32, length: f64) -> Result<f64> {
         let length = length.max(0.001);
+        let (first, speed) = self.clock(first_pts, length);
         let (mut fraction, mut at) = (secs / length, secs);
+        if speed == 0.0 {
+            self.jump(fraction)?;
+            self.prime()?;
+            return Ok(at);
+        }
         for _ in 0..5 {
             self.jump(fraction)?;
             self.prime()?;
             let Some(pts) = self.start_pts else { break };
-            at = ((pts as f64 - first_pts as f64) / 90000.0).clamp(0.0, length);
+            at = ((pts as f64 - first) / 90000.0 * speed).clamp(0.0, length);
             if (secs - at).abs() < 0.3 || fraction <= 0.0 {
                 break;
             }
             fraction = (fraction + (secs - at) / length).clamp(0.0, 1.0);
+        }
+        if (secs - at).abs() > 5.0 && (fraction <= 0.0 || fraction >= 1.0) {
+            // Times that mean nothing: by the share of the sectors alone.
+            self.jump(secs / length)?;
+            at = secs;
         }
         Ok(at)
     }
@@ -748,6 +800,33 @@ mod tests {
     fn disc(tag: &str, ifo: Vec<u8>, packs: u64) -> Temp {
         let aob: Vec<u8> = (0..packs).flat_map(|n| lpcm_pack(90_000 * n)).collect();
         Temp::new(tag, &image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]))
+    }
+
+    /// Times at half the speed over the whole disc, and times that never move: a seek lands where
+    /// the time or, without one, the share of the sectors says, not at the track's end.
+    #[test]
+    fn seeks_where_times_run_wrong() {
+        for (tag, step, near) in [("right", 90_000, 1.0), ("half", 45_000, 1.0), ("still", 0, 1.0)] {
+            let mut ifo = ats_ifo(1, &[(256, &[(0, 99), (100, 399)])]);
+            for (j, (first, len)) in [(0u32, 100u32), (100, 300)].into_iter().enumerate() {
+                let e = SECTOR + 256 + 16 + 20 * j;
+                ifo[e + 6..e + 10].copy_from_slice(&(90_000 * first).to_be_bytes());
+                ifo[e + 10..e + 14].copy_from_slice(&(90_000 * len).to_be_bytes());
+            }
+            let aob: Vec<u8> = (0..400).flat_map(|n| lpcm_pack(step * n)).collect();
+            let d = Temp::new(tag, &image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]));
+            let title = open_disc(&d.path()).unwrap().remove(0);
+            for (track, len) in [(0, 100.0), (1, 300.0)] {
+                let mut r = Reader::new(&d.path(), &title, track).unwrap();
+                let (first_pts, first) = (title.tracks[track].first_pts, title.tracks[track].first_sector);
+                for secs in [len * 0.8, 0.0, 10.0, len / 2.0] {
+                    let at = r.seek(secs, first_pts, len).unwrap();
+                    assert!((at - secs).abs() <= near, "{tag}, track {track}: {at} for {secs}");
+                    let sector = (r.next - 1 - first) as f64;
+                    assert!((sector - secs).abs() <= 2.5, "{tag}, track {track}: sector {sector} for {secs}");
+                }
+            }
+        }
     }
 
     /// A title count larger than the table's one sector holds: the search pointers stop at

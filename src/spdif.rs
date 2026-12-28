@@ -148,6 +148,19 @@ impl Spdif {
         s.start = seeker.title.offset_at(0.0);
         s.bd = Some((Box::new(seeker), from, len));
         s.seek(0.0)?;
+        if s.codec.starts_with("dts") {
+            // The clip may have PCM instead, which is for the decoder.
+            let mut pkt = ff::Packet::empty();
+            while pkt.read(&mut s.ictx).is_ok() {
+                if pkt.stream() == s.stream {
+                    if pkt.data().is_some_and(crate::dtssrc::is_lpcm) {
+                        return Ok(Tried::No(None));
+                    }
+                    break;
+                }
+            }
+            s.seek(0.0)?;
+        }
         Ok(Tried::Yes(s))
     }
 

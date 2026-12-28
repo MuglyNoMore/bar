@@ -570,7 +570,7 @@ impl Decoder {
             let start = seeker.title.offset_at(0.0);
             let (mut ictx, mut stream) = crate::bluray::open_input(path, playlist, audio.pid)?;
             if crate::dtssrc::is_lossless(&ictx, stream) {
-                if let Some(dts) = crate::dtssrc::Dts::bluray(ictx, stream, Box::new(seeker))? {
+                if let Some(dts) = crate::dtssrc::Dts::bluray(ictx, stream, Box::new(seeker), from)? {
                     let mut d = Self::open_native(path, subtrack, max_rate, Source::Dts(Box::new(dts)))?;
                     d.set_range(from, from + len)?;
                     return Ok(d);
@@ -1099,7 +1099,8 @@ impl Decoder {
             _ => None,
         };
         if let Some((at, fmt, samples)) = native {
-            if std::mem::take(&mut self.resync) {
+            // On every one until the target is reached, as a disc's clips may not follow each other exactly.
+            if std::mem::take(&mut self.resync) || self.trim_to.is_some() && self.resampler.is_none() {
                 self.pos = at;
             }
             let data = std::mem::take(samples);
@@ -1273,8 +1274,21 @@ impl Decoder {
             self.trim_to = Some(secs);
         }
         match &mut self.src {
-            Source::File { ictx, start, bd: Some(bd), .. } => {
-                *start = bd.seek(ictx, secs)?;
+            Source::File { ictx, stream, tb, start, bd: Some(bd) } => {
+                // Sound lies behind the picture in the stream: from where that has an entry point it may
+                // begin after the target. Then from an earlier one, but not in a clip with other times.
+                let first = bd.title.encoded_from(secs);
+                let mut from = secs;
+                loop {
+                    *start = bd.seek(ictx, from)?;
+                    let late = first_packet(ictx, *stream).is_some_and(|t| t * *tb - *start > secs + 0.001);
+                    if !late || from <= first || secs - from > 4.0 {
+                        break;
+                    }
+                    from = (from - 0.5).max(first);
+                }
+                // Again, as a packet was taken.
+                *start = bd.seek(ictx, from)?;
                 self.pos = secs;
                 self.resync = true;
             }
@@ -1366,6 +1380,17 @@ impl Drop for Decoder {
             );
         }
     }
+}
+
+/// The time of the next packet of a stream, which is taken.
+fn first_packet(ictx: &mut ff::format::context::Input, stream: usize) -> Option<f64> {
+    let mut pkt = ff::Packet::empty();
+    while pkt.read(ictx).is_ok() {
+        if pkt.stream() == stream {
+            return pkt.pts().map(|t| t as f64);
+        }
+    }
+    None
 }
 
 /// Did the decoder refuse a packet as damaged (as opposed to asking for it again later)?

@@ -353,8 +353,15 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 
 - A port of the crates `karbon-audio` and `karbon-audio-lgpl` 0.3.6, after FFmpeg's decoder; FFmpeg's source may be followed here.
 - Only for streams with a lossless part (`dtssrc::is_lossless`); any other kind goes back to FFmpeg. DTS:X objects aren't decoded.
-- The core is decoded in fixed point, as the lossless part is the difference to it. Seeks begin `PREROLL` earlier.
+- The core is decoded in fixed point, as the lossless part is the difference to it. Seeks begin `PREROLL` earlier,
+  but not in a Blu-ray clip before with times of its own (`Title::encoded_from`).
+- Where a clip of a Blu-ray ends its last packet reaches past the junction, also when the next one's times go on from it. `join` in dtssrc.rs
+  finds the next clip's first packet by its time, cuts what is over and starts the decoder afresh.
+- A playlist's clips may differ in rate and channels. A track has the format of the clip it begins in; others are converted to it (`Converter`).
+- Some discs have PCM in clips that their playlist lists as DTS. Such packets are told by their header (`lpcm`), only on Blu-rays.
+- Packets that can't be decoded for a second are silence of their length.
 - The last entries of `MOD64_A` and `MOD64_C` in tables.rs follow FFmpeg, not the crate.
+- What can't be decoded right after a seek isn't heard, but its length counts: else a chapter begins a packet late.
 - Tests: `two_rows_as_one_by_one`, `predictors_as_the_plain_ones`, `all_versions_agree`, `random_cores_as_ffmpeg`,
   `random_lossless_as_ffmpeg` (`BARFOO_DTS_ROUND` runs one round), `files_as_ffmpeg` (ignored; `BARFOO_DTS_FILES`). FFmpeg can't check more than two XXCH channels, or an LFE in core frames of 256 samples.
 - Speed is measured on the decoder alone, on packets in memory.
@@ -378,6 +385,12 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 - Through FFmpeg's libraries, in the process. Never run `lame` or `ffmpeg` to encode.
 - Android and Windows have LAME 4.1 inside libavcodec. A new version: `LAME=` in `android/native/build-deps.sh`; `version` and `SHA512` in
   [windows/ports/mp3lame](windows/ports/mp3lame/portfile.cmake). The Windows libraries have not been rebuilt with it.
+
+## Seeking on discs ([src/bluray.rs](src/bluray.rs), [src/dvda.rs](src/dvda.rs))
+
+- FFmpeg's `correct_ts_overflow` is off for Blu-rays: it takes a clip whose times are lower than the first one's for a clock that has run over.
+- libbluray seeks by the picture, and the sound there may begin later: `Decoder::seek` then goes back further and trims.
+- Some home-made DVD-Audio discs have times at half the speed, or none that move: `clock_of` finds out at the first seek.
 
 ## DLNA ([src/httpd.rs](src/httpd.rs), [src/profile.rs](src/profile.rs))
 

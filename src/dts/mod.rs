@@ -80,6 +80,8 @@ pub enum Error {
     Waiting,
     /// The stream is sound but of a kind barfoo doesn't decode.
     Unsupported(&'static str),
+    /// Another rate or other channels than the stream began with: for a new decoder.
+    Changed,
 }
 
 impl std::fmt::Display for Error {
@@ -88,6 +90,7 @@ impl std::fmt::Display for Error {
             Error::Damaged(what) => write!(f, "damaged DTS data: {what}"),
             Error::Waiting => f.write_str("no lossless DTS yet"),
             Error::Unsupported(what) => write!(f, "DTS with {what} isn't supported"),
+            Error::Changed => f.write_str("DTS changes its format"),
         }
     }
 }
@@ -164,11 +167,6 @@ impl Decoder {
 
     pub fn format(&self) -> Option<&Format> {
         self.format.as_ref()
-    }
-
-    /// Samples per channel of the last packet that could be decoded.
-    pub fn unit(&self) -> usize {
-        self.unit
     }
 
     /// Forget the past, but not the format: the next packet comes from elsewhere.
@@ -252,7 +250,7 @@ impl Decoder {
         let now = Format { rate: self.xll.rate, bits: self.xll.bits(), channels: speaker::channels(self.xll.mask) };
         let format = self.format.get_or_insert_with(|| now.clone());
         if format.rate != now.rate || format.bits < now.bits || now.channels.iter().any(|c| !format.channels.contains(c)) {
-            return unsupported("a change of its format");
+            return Err(Error::Changed);
         }
         let (start, channels) = (out.len(), format.channels());
         self.unit = self.xll.samples;
@@ -270,7 +268,7 @@ impl Decoder {
         self.core.unmix(h);
         let rate = h.rate << double as u32;
         if format.rate % rate != 0 {
-            return unsupported("a change of its format");
+            return Err(Error::Changed);
         }
         let times = (format.rate / rate) as usize;
         let samples = CoreSamples { planes: &self.core.planes, plane_of: &self.core.plane_of, rate, samples: h.samples() << double as u32 };
