@@ -309,6 +309,8 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 - A port of the crate `truehd` 0.9.0 (Apache 2.0). FFmpeg's decoder is LGPL: run it as a check, never copy it.
 - The largest set of up to 7.1 is decoded. The fourth substream is Atmos's (below). Passthrough stays FFmpeg's.
 - A unit that can't be decoded is silence for its length, up to the next restart point, and is logged.
+- A stream that changes its channels in the middle, as on discs with stereo tracks after those in 5.1, goes on in the first ones: channels go
+  where they belong, unchanged, and the others are silent (`remix` in mlpsrc.rs). A change of its rate is an error.
 - A unit that comes again where streams were joined isn't heard twice (`End::again`). After a seek `Mlp::look_ahead` takes the time from
   later units, as FFmpeg's first may be 11 ms off.
 - `Fast::columns` must begin at a whole cache line. Constants for the checksum must be `const`.

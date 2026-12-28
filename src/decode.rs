@@ -2168,6 +2168,41 @@ mod tests {
         }
     }
 
+    /// A stream that changes to other channels, as discs with a stereo track after those in 5.1 have:
+    /// they go where they belong in the first ones, as they are.
+    #[test]
+    fn truehd_that_changes_its_channels_plays_on() {
+        use crate::mlp::tests::{random_stream, Kind, Plan, Rng, MLP};
+        ff::init().unwrap();
+        let wide = Kind { truehd: true, six: 0xf, eight: 0xf, substreams: 2, ..MLP };
+        let stereo = Kind { six: 1, eight: 1, substreams: 1, ..wide };
+        let mut units = Vec::new();
+        let mut samples = Vec::new();
+        for (seed, kind) in [(5, wide), (6, stereo), (7, wide)] {
+            let part = random_stream(&mut Rng(seed), Plan { rate_code: 0, assignment: 0, units: 1000, spare: 0, loud: false, kind });
+            let (mut decoder, mut plain) = (crate::mlp::Decoder::new(), Vec::new());
+            part.iter().for_each(|u| assert!(decoder.decode(u, &mut plain).is_ok()));
+            if kind == stereo {
+                samples.extend(plain.chunks_exact(2).flat_map(|v| [v[0], v[1], 0, 0, 0, 0]));
+            } else {
+                samples.append(&mut plain);
+            }
+            units.extend(part);
+        }
+        let p = std::env::temp_dir().join(format!("barfoo-changing-{}.thd", std::process::id()));
+        std::fs::write(&p, units.concat()).unwrap();
+        let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+        assert_eq!((d.fmt.channels, &d.fmt.chmap[..]), (6, &[0, 1, 2, 3, 9, 10][..]));
+        assert!(rest(&mut d) == samples);
+        // From before, in and behind the stereo part, and back.
+        for unit in [900, 1500, 2500, 1100, 0] {
+            let at = unit * 40 + 7;
+            d.seek(at as f64 / 48_000.0).unwrap();
+            assert!(rest(&mut d) == samples[at * 6..], "from {at}");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// Atmos through the whole decoder: rendered when it is asked for, as long as the ordinary channels
     /// and sought as exactly; not for a stream without objects.
     #[test]

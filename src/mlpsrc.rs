@@ -33,6 +33,9 @@ pub struct Mlp {
     /// The first major sync's, which everything is delivered in.
     format: Option<mlp::Format>,
     pub fmt: PcmFormat,
+    /// Another format the stream has changed to, and the weights that bring its channels to those of
+    /// `fmt` where they aren't the same.
+    changed: Option<(mlp::Format, Option<Vec<Vec<f64>>>)>,
     /// Units still to come that lie before the track: decoded for what follows, not heard.
     lead: usize,
     /// Units read ahead to learn where a seek has led; the first has the time found out.
@@ -64,6 +67,15 @@ fn cut(mut packet: Vec<u8>, rest: &mut Vec<u8>) -> Vec<u8> {
         *rest = packet.split_off(len);
     }
     packet
+}
+
+/// Bring the samples from `start` on, of so many channels, to others by `weights`, `[output][input]`.
+pub(crate) fn remix(data: &mut Vec<i32>, start: usize, channels: usize, weights: &[Vec<f64>]) {
+    let plain = data.split_off(start);
+    for frame in plain.chunks_exact(channels) {
+        // Exact for channels that are only moved.
+        data.extend(weights.iter().map(|row| row.iter().zip(frame).map(|(w, &v)| w * v as f64).sum::<f64>().round() as i32));
+    }
 }
 
 /// How many units are read after a seek to learn its time: more than twice what a transport
@@ -117,6 +129,7 @@ impl Mlp {
             limiter: Default::default(),
             format: None,
             fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: None },
+            changed: None,
             lead: 0,
             ahead: VecDeque::new(),
             settled: false,
@@ -218,11 +231,22 @@ impl Mlp {
                     }
                     // The renderer takes all there is.
                     Some(f) if self.renderer.is_some() && f.rate == now.rate => {}
-                    // Which substreams the channels are made of doesn't matter.
-                    Some(f) if (f.rate, f.chmap()) != (now.rate, now.chmap()) => {
-                        // This unit's samples are laid out for the new format.
-                        self.data.truncate(before);
-                        bail!("the stream's format changes at {at:.1} s")
+                    // Discs may have a stereo track after those in 5.1, in one stream. It is delivered as
+                    // before: the channels go where they belong, unchanged, and the others are silent.
+                    Some(f) if f != now => {
+                        // Only made when it changes: this is asked for every unit, over a thousand times a second.
+                        if self.changed.as_ref().is_none_or(|(to, _)| *to != now) {
+                            let (from, to) = (now.chmap(), &self.fmt.chmap);
+                            if f.rate != now.rate || from.is_empty() || to.is_empty() {
+                                self.data.truncate(before);
+                                bail!("the stream's format changes at {at:.1} s")
+                            }
+                            // Which substreams the channels are made of doesn't matter.
+                            self.changed = Some((now, (from != *to).then(|| crate::convert::matrix(&from, to))));
+                        }
+                        if let (Some((_, Some(weights))), Ok(_)) = (&self.changed, &got) {
+                            remix(&mut self.data, before, now.channels(), weights);
+                        }
                     }
                     _ => {}
                 }
