@@ -346,7 +346,7 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
     root.append(&atmos);
 
     // Threads.
-    root.append(&heading("Threaded playback"));
+    root.append(&heading("DSD Threaded Playback"));
     root.append(&note("Shares the heavy work of DSD out over up to four processor cores, for processors that are too slow for it on one. What is heard is the same either way. Other formats are always decoded on one core. A change is used from the next track."));
     if let Some(n) = override_note("BARFOO_THREADED") {
         root.append(&n);
