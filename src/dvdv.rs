@@ -6,7 +6,7 @@
 //! clear of DVD-Audio's (at most 999999): title as the disc numbers it, stream from 0, chapter
 //! from 1. Saved tags depend on these numbers: don't change them.
 
-use crate::dvda::{be16, be32, le32, list_dir, read_at};
+use crate::dvda::{be16, be32, le32, list_dir, read_at, volume};
 use crate::vfs::File;
 use anyhow::{anyhow, bail, Result};
 use ffmpeg_next as ff;
@@ -156,10 +156,7 @@ impl Ifo {
 
 /// The files of VIDEO_TS: (name, start sector, size).
 fn video_ts(f: &mut File, path: &str) -> Result<Option<Vec<(String, u32, u32)>>> {
-    let pvd = read_at(f, 16, 1)?;
-    if &pvd[1..6] != b"CD001" {
-        bail!("{path}: no ISO 9660 filesystem");
-    }
+    let pvd = volume(f, path)?;
     let root = list_dir(f, le32(&pvd, 158), le32(&pvd, 166))?;
     let Some(dir) = root.iter().find(|e| e.0 == "VIDEO_TS" && e.3) else { return Ok(None) };
     Ok(Some(list_dir(f, dir.1, dir.2)?.into_iter().map(|e| (e.0, e.1, e.2)).collect()))

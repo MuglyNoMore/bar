@@ -5,81 +5,176 @@ use super::Ui;
 use crate::isoformat::{self, Prefs};
 use gtk::prelude::*;
 use gtk4 as gtk;
-use std::cell::RefCell;
+use gtk4::gdk;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+
+/// How far the pointer moves with the button down before it drags.
+const DRAG_FROM: f64 = 6.0;
 
 /// One priority list: its formats in order, and the widget showing them.
 struct Ranking {
     items: RefCell<Vec<String>>,
     view: gtk::ListBox,
+    /// The row Shift extends a selection from.
+    anchor: Cell<usize>,
+}
+
+/// A press on a list: the row and height it began at, the keys held, and whether it drags yet.
+#[derive(Clone, Copy)]
+struct Press {
+    row: usize,
+    y: f64,
+    keys: gdk::ModifierType,
+    dragging: bool,
 }
 
 impl Ranking {
     fn new(items: Vec<String>) -> Rc<Self> {
-        let view = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).build();
-        let r = Rc::new(Ranking { items: RefCell::new(items), view });
-        r.fill(None);
-        // Press a row and let go over another to move it there; a press that barely moves
-        // selects the row. The gesture takes every press on the list (a pointer drag within
-        // the list rather than drag-and-drop, so it works on any display, and the list's own
-        // click handling can't cancel it part-way).
+        let view = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Multiple).build();
+        let r = Rc::new(Ranking { items: RefCell::new(items), view, anchor: Cell::new(0) });
+        r.fill();
+        // Press a row and let go elsewhere to move it there, with all others selected if it is one
+        // of them; a press that barely moves selects. The gesture takes every press on the list (a
+        // pointer drag within the list rather than drag-and-drop, so it works on any display, and
+        // the list's own click handling can't cancel it part-way).
         let drag = gtk::GestureDrag::new();
         drag.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let from: Rc<std::cell::Cell<Option<(usize, f64)>>> = Rc::default();
+        let press: Rc<Cell<Option<Press>>> = Rc::default();
         {
-            let (me, from) = (Rc::downgrade(&r), from.clone());
+            let (me, press) = (Rc::downgrade(&r), press.clone());
             drag.connect_drag_begin(move |g, _, y| {
                 let Some(me) = me.upgrade() else { return };
                 let row = me.view.row_at_y(y as i32).filter(|_| !me.items.borrow().is_empty());
-                from.set(row.map(|row| (row.index() as usize, y)));
-                if from.get().is_some() {
+                press.set(row.map(|row| Press { row: row.index() as usize, y, keys: g.current_event_state(), dragging: false }));
+                if press.get().is_some() {
                     g.set_state(gtk::EventSequenceState::Claimed);
                 }
             });
         }
         {
-            let me = Rc::downgrade(&r);
+            let (me, press) = (Rc::downgrade(&r), press.clone());
             drag.connect_drag_update(move |_, _, dy| {
-                if dy.abs() > 6.0 {
-                    if let Some(me) = me.upgrade() {
-                        me.view.set_cursor_from_name(Some("grabbing"));
+                let (Some(me), Some(mut p)) = (me.upgrade(), press.get()) else { return };
+                if !p.dragging {
+                    if dy.abs() <= DRAG_FROM {
+                        return;
                     }
+                    p.dragging = true;
+                    press.set(Some(p));
+                    me.begin(p);
+                }
+                me.show_gap(p.y + dy);
+            });
+        }
+        {
+            let (me, press) = (Rc::downgrade(&r), press.clone());
+            drag.connect_drag_end(move |_, _, dy| {
+                let (Some(me), Some(p)) = (me.upgrade(), press.take()) else { return };
+                if p.dragging {
+                    me.unmark();
+                    me.arrange(|items, picked| move_to(items, picked, me.gap_at(p.y + dy)));
+                } else {
+                    me.click(p);
                 }
             });
         }
         {
-            let (me, from) = (Rc::downgrade(&r), from.clone());
-            drag.connect_drag_end(move |_, _, dy| {
-                let Some(me) = me.upgrade() else { return };
-                me.view.set_cursor_from_name(None);
-                let Some((start, y)) = from.take() else { return };
-                if dy.abs() <= 6.0 {
-                    if let Some(row) = me.view.row_at_index(start as i32) {
-                        me.view.select_row(Some(&row));
-                    }
-                    return;
+            let me = Rc::downgrade(&r);
+            drag.connect_cancel(move |_, _| {
+                press.set(None);
+                if let Some(me) = me.upgrade() {
+                    me.unmark();
                 }
-                let n = me.items.borrow().len();
-                // Above the first row or below the last: to the top or the bottom.
-                let to = match me.view.row_at_y((y + dy) as i32) {
-                    Some(row) => row.index() as usize,
-                    None if dy < 0.0 => 0,
-                    None => n.saturating_sub(1),
-                };
-                me.place(start, to);
             });
         }
         r.view.add_controller(drag);
         r
     }
 
-    fn selected(&self) -> Option<usize> {
-        self.view.selected_row().map(|row| row.index() as usize)
+    fn rows(&self) -> impl Iterator<Item = gtk::ListBoxRow> + '_ {
+        (0..self.items.borrow().len() as i32).map_while(|i| self.view.row_at_index(i))
     }
 
-    /// Show the list, the row at `select` selected.
-    fn fill(self: &Rc<Self>, select: Option<usize>) {
-        self.view.remove_all();
+    /// The selected rows, from the top.
+    fn selected(&self) -> Vec<usize> {
+        self.rows().enumerate().filter(|(_, row)| row.is_selected()).map(|(i, _)| i).collect()
+    }
+
+    /// A click on a row: it alone, with Ctrl it too (or no longer), with Shift all up to it.
+    fn click(&self, p: Press) {
+        let Some(row) = self.view.row_at_index(p.row as i32) else { return };
+        row.grab_focus();
+        let (ctrl, shift) = (p.keys.contains(gdk::ModifierType::CONTROL_MASK), p.keys.contains(gdk::ModifierType::SHIFT_MASK));
+        if ctrl && !shift && row.is_selected() {
+            self.view.unselect_row(&row);
+            self.anchor.set(p.row);
+            return;
+        }
+        if !ctrl {
+            self.view.unselect_all();
+        }
+        if !shift {
+            self.anchor.set(p.row);
+        }
+        let from = self.anchor.get();
+        for row in self.rows().skip(from.min(p.row)).take(from.abs_diff(p.row) + 1) {
+            self.view.select_row(Some(&row));
+        }
+    }
+
+    /// A drag begins: of the selected rows, or of the one pressed when it isn't one of them.
+    fn begin(&self, p: Press) {
+        if let Some(row) = self.view.row_at_index(p.row as i32).filter(|row| !row.is_selected()) {
+            if !p.keys.contains(gdk::ModifierType::CONTROL_MASK) {
+                self.view.unselect_all();
+            }
+            self.view.select_row(Some(&row));
+            self.anchor.set(p.row);
+        }
+        self.view.set_cursor_from_name(Some("grabbing"));
+        for row in self.rows().filter(|row| row.is_selected()) {
+            row.add_css_class("dragging");
+        }
+    }
+
+    /// The gap between rows nearest to a height in the list: the number of rows above it.
+    fn gap_at(&self, y: f64) -> usize {
+        self.rows().filter_map(|row| row.compute_bounds(&self.view)).filter(|b| f64::from(b.y() + b.height() / 2.0) < y).count()
+    }
+
+    /// Draw the line where the dragged rows would land, and scroll there.
+    fn show_gap(&self, y: f64) {
+        let gap = self.gap_at(y);
+        let rows: Vec<_> = self.rows().collect();
+        for (i, row) in rows.iter().enumerate() {
+            row.remove_css_class("drop-above");
+            row.remove_css_class("drop-below");
+            // At the top of the row after the gap; below the last row there is none.
+            if i == gap {
+                row.add_css_class("drop-above");
+            } else if i + 1 == gap && gap == rows.len() {
+                row.add_css_class("drop-below");
+            }
+        }
+        if let Some(adj) = self.view.adjustment() {
+            let y = y.clamp(adj.lower(), adj.upper());
+            adj.clamp_page((y - 24.0).max(adj.lower()), (y + 24.0).min(adj.upper()));
+        }
+    }
+
+    /// A drag is over: no line, no dimmed rows.
+    fn unmark(&self) {
+        self.view.set_cursor_from_name(None);
+        for row in self.rows() {
+            for c in ["drop-above", "drop-below", "dragging"] {
+                row.remove_css_class(c);
+            }
+        }
+    }
+
+    /// Make the rows.
+    fn fill(&self) {
         let items = self.items.borrow().clone();
         if items.is_empty() {
             let l = gtk::Label::new(Some("No formats seen yet"));
@@ -112,31 +207,47 @@ impl Ranking {
             let lbr = gtk::ListBoxRow::builder().child(&row).build();
             self.view.append(&lbr);
         }
-        if let Some(row) = select.and_then(|i| self.view.row_at_index(i as i32)) {
-            self.view.select_row(Some(&row));
-        }
     }
 
-    /// Move the format at `from` to `to`.
-    fn place(self: &Rc<Self>, from: usize, to: usize) {
-        {
-            let mut items = self.items.borrow_mut();
-            if from >= items.len() || to >= items.len() || from == to {
-                return;
+    /// Show the items as they are now, those in `select` selected. The rows stay and only their names
+    /// change: GTK selects a single row by itself when the one with the focus is taken away.
+    fn show(&self, select: &[usize]) {
+        for (i, (row, label)) in self.rows().zip(self.items.borrow().iter()).enumerate() {
+            let name = row.child().and_then(|b| b.first_child()).and_then(|rank| rank.next_sibling()).and_downcast::<gtk::Label>();
+            if let Some(name) = name {
+                name.set_text(label);
             }
-            let x = items.remove(from);
-            items.insert(to, x);
+            if select.contains(&i) {
+                self.view.select_row(Some(&row));
+            } else {
+                self.view.unselect_row(&row);
+            }
         }
-        self.fill(Some(to));
+        // The keyboard goes on from the first of them, if it was in the list.
+        if let Some(row) = select.first().filter(|_| self.view.focus_child().is_some()).and_then(|&i| self.view.row_at_index(i as i32)) {
+            row.grab_focus();
+        }
     }
 
-    fn step(self: &Rc<Self>, up: bool) {
-        let Some(i) = self.selected() else { return };
-        let n = self.items.borrow().len();
-        let to = if up { i.checked_sub(1) } else { (i + 1 < n).then_some(i + 1) };
-        if let Some(to) = to {
-            self.place(i, to);
+    /// Put the list in the order `change` makes of it and of the selected rows. It returns where
+    /// those are then.
+    fn arrange(&self, change: impl FnOnce(&mut Vec<String>, &[usize]) -> Vec<usize>) {
+        let before = self.items.borrow().clone();
+        let mut items = before.clone();
+        let picked = change(&mut items, &self.selected());
+        if items != before {
+            self.anchor.set(picked.first().copied().unwrap_or(0));
+            self.items.replace(items);
+            self.show(&picked);
         }
+    }
+
+    /// Back to barfoo's own order.
+    fn reset(&self) {
+        self.arrange(|items, _| {
+            *items = isoformat::default_order(items);
+            Vec::new()
+        });
     }
 
     /// The list with its title, and up/down buttons beside it.
@@ -157,13 +268,41 @@ impl Ranking {
             let b = gtk::Button::from_icon_name(icon);
             b.set_tooltip_text(Some(tip));
             let me = self.clone();
-            b.connect_clicked(move |_| me.step(up));
+            b.connect_clicked(move |_| me.arrange(|items, picked| step(items, picked, up)));
             buttons.append(&b);
         }
         row.append(&buttons);
         col.append(&row);
         col
     }
+}
+
+/// Move the items at `picked` (ascending) together to the gap that has `gap` items above it, in the
+/// order they have. Returns where they are then.
+fn move_to(items: &mut Vec<String>, picked: &[usize], gap: usize) -> Vec<usize> {
+    let to = gap - picked.iter().filter(|&&i| i < gap).count();
+    let mut moved = Vec::new();
+    for &i in picked.iter().rev() {
+        moved.push(items.remove(i));
+    }
+    items.splice(to..to, moved.into_iter().rev());
+    (to..to + picked.len()).collect()
+}
+
+/// Move each of the items at `picked` (ascending) one place up or down; those at the end stay.
+/// Returns where they are then.
+fn step(items: &mut [String], picked: &[usize], up: bool) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    // The first to move is the one nearest to that end; one that stays holds up those next to it.
+    let picked: Vec<usize> = if up { picked.to_vec() } else { picked.iter().rev().copied().collect() };
+    for i in picked {
+        let next = if up { i.checked_sub(1) } else { Some(i + 1).filter(|&to| to < items.len()) };
+        let to = next.filter(|to| !out.contains(to)).unwrap_or(i);
+        items.swap(i, to);
+        out.push(to);
+    }
+    out.sort();
+    out
 }
 
 /// The tab, and the choices in it.
@@ -187,8 +326,8 @@ impl Tab {
         let root = super::settings::page(10);
         let about = gtk::Label::new(Some(
             "Which version of an SACD, DVD or Blu-ray disc is loaded when it is added to a playlist: the format \
-             highest in the list that the disc has. Discs already in a playlist stay as they are. Drag a format, or \
-             select it and use the arrows, to change the order.",
+             highest in the list that the disc has. Discs already in a playlist stay as they are. Drag formats, or \
+             select them and use the arrows, to change the order. Ctrl or Shift and a click select several.",
         ));
         about.set_wrap(true);
         about.set_xalign(0.0);
@@ -229,18 +368,33 @@ impl Tab {
         stereo_panel.set_visible(p.both);
         lists.append(&stereo_panel);
         root.append(&lists);
+        let reset = gtk::Button::with_label("Default order");
+        reset.set_halign(gtk::Align::Start);
+        reset.set_tooltip_text(Some(
+            "Put both lists in barfoo's own order: 192 kHz first, then 24-bit above 16-bit, more channels, higher rates, \
+             PCM before other codecs of the same format, and lossy formats last.",
+        ));
+        {
+            let (multi, stereo) = (multi.clone(), stereo.clone());
+            reset.connect_clicked(move |_| {
+                multi.reset();
+                stereo.reset();
+            });
+        }
+        root.append(&reset);
         {
             let sp = stereo_panel.clone();
             both.connect_toggled(move |b| sp.set_visible(b.is_active()));
         }
         // With every version loaded the choices below don't apply: shown greyed out.
         let follow = {
-            let (ask, lossy, both, lists) = (ask.clone(), lossy.clone(), both.clone(), lists.clone());
+            let (ask, lossy, both, lists, reset) = (ask.clone(), lossy.clone(), both.clone(), lists.clone(), reset.clone());
             move |on: bool| {
                 ask.set_sensitive(!on);
                 lossy.set_visible(on);
                 both.set_sensitive(!on);
                 lists.set_sensitive(!on);
+                reset.set_sensitive(!on);
             }
         };
         follow(p.all);
@@ -258,5 +412,29 @@ impl Tab {
             multi: self.multi.items.borrow().clone(),
             stereo: self.stereo.items.borrow().clone(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn after(change: impl FnOnce(&mut Vec<String>) -> Vec<usize>) -> (String, Vec<usize>) {
+        let mut items: Vec<String> = "abcdef".chars().map(String::from).collect();
+        let picked = change(&mut items);
+        (items.concat(), picked)
+    }
+
+    #[test]
+    fn several_move_together() {
+        assert_eq!(after(|l| move_to(l, &[1, 3], 0)), ("bdacef".into(), vec![0, 1]));
+        assert_eq!(after(|l| move_to(l, &[1, 3], 6)), ("acefbd".into(), vec![4, 5]));
+        assert_eq!(after(|l| move_to(l, &[0, 4], 3)), ("bcaedf".into(), vec![2, 3]));
+        assert_eq!(after(|l| move_to(l, &[2], 2)), ("abcdef".into(), vec![2]));
+        assert_eq!(after(|l| move_to(l, &[2], 3)), ("abcdef".into(), vec![2]));
+        assert_eq!(after(|l| step(l, &[1, 2, 4], true)), ("bcaedf".into(), vec![0, 1, 3]));
+        assert_eq!(after(|l| step(l, &[0, 1, 3], true)), ("abdcef".into(), vec![0, 1, 2]));
+        assert_eq!(after(|l| step(l, &[1, 4, 5], false)), ("acbdef".into(), vec![2, 4, 5]));
+        assert_eq!(after(|l| step(l, &[], true)), ("abcdef".into(), vec![]));
     }
 }

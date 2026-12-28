@@ -362,6 +362,43 @@ pub fn exists(path: &str) -> bool {
     std::path::Path::new(path).exists()
 }
 
+/// What became of a local file.
+#[cfg(feature = "gui")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fate {
+    There,
+    /// Its folder, or one above it, can be read, and it isn't in it.
+    Gone,
+    /// It isn't found, but perhaps only as its drive or share isn't connected.
+    OutOfReach,
+}
+
+/// Is a local file there, gone, or perhaps only on a drive that isn't connected? In doubt it is out of reach.
+#[cfg(feature = "gui")]
+pub fn fate(path: &str) -> Fate {
+    use std::io::ErrorKind::NotFound;
+    let path = std::path::Path::new(path);
+    // The nearest thing on the way to the file that exists. A link counts, wherever it leads.
+    for (up, at) in path.ancestors().enumerate() {
+        match at.symlink_metadata() {
+            Ok(_) if up == 0 => return Fate::There,
+            Ok(_) => {
+                // Another disk may have this drive's letter now, or this is where drives are mounted.
+                let drives = at.parent().is_none() || cfg!(unix) && ["/mnt", "/media", "/run/media", "/Volumes"].iter().any(|m| at == std::path::Path::new(m) || at.parent() == Some(std::path::Path::new(m)));
+                // An empty folder may be one that a drive is mounted on.
+                let known = match std::fs::read_dir(at) {
+                    Ok(mut entries) => cfg!(windows) || entries.next().is_some(),
+                    Err(_) => false,
+                };
+                return if known && (up == 1 || !drives) { Fate::Gone } else { Fate::OutOfReach };
+            }
+            Err(e) if e.kind() == NotFound => {}
+            Err(_) => break,
+        }
+    }
+    Fate::OutOfReach
+}
+
 /// `dir/name`: `/` on a share, the system's separator elsewhere.
 pub fn join(dir: &str, name: &str) -> String {
     if is_remote(dir) {
@@ -479,6 +516,29 @@ pub fn ffmpeg_input(path: &str) -> Result<ffmpeg_next::format::context::Input> {
 mod tests {
     use super::{has_scheme, Failure, Pool};
     use std::cell::Cell;
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn gone_or_out_of_reach() {
+        use super::{fate, Fate};
+        let dir = std::env::temp_dir().join(format!("barfoo-fate-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("album")).unwrap();
+        std::fs::write(dir.join("album/a.flac"), "a").unwrap();
+        let of = |p: &str| fate(&dir.join(p).to_string_lossy());
+        assert_eq!(of("album/a.flac"), Fate::There);
+        assert_eq!(of("album/b.flac"), Fate::Gone);
+        assert_eq!(of("other/disc 1/b.flac"), Fate::Gone);
+        // An empty folder may stand for a drive, but not on Windows.
+        std::fs::remove_file(dir.join("album/a.flac")).unwrap();
+        assert_eq!(of("album/a.flac"), if cfg!(windows) { Fate::Gone } else { Fate::OutOfReach });
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A folder missing at the top of a drive: another disk may be in its place.
+        assert_eq!(fate(if cfg!(windows) { "C:/barfoo-no-such/a.flac" } else { "/barfoo-no-such/a.flac" }), Fate::OutOfReach);
+        #[cfg(windows)]
+        if let Some(d) = ('D'..='Z').find(|d| !std::path::Path::new(&format!("{d}:/")).exists()) {
+            assert_eq!(fate(&format!("{d}:/album/a.flac")), Fate::OutOfReach);
+        }
+    }
 
     #[test]
     fn a_refusal_keeps_the_connection_and_a_loss_opens_another() {

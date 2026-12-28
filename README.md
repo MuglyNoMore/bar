@@ -44,6 +44,8 @@ MLP and PCM. **Settings > ISO Track Loading** lets you rank formats (for example
 `DSD / 5.1` above `MLP / 24bit / 96kHz / 5.1`). barfoo then adds the best multichannel version
 of each disc, and the best stereo version too if you want it.
 
+By default 192 kHz comes first, then 24-bit above 16-bit, with lossy formats last.
+
 When you add a disc with more than one version, barfoo asks which to add, with those already ticked.
 **Ask which versions to add** in the same tab turns the question off.
 
@@ -111,6 +113,8 @@ barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
 - Opens `.m3u` and `.m3u8` playlist files: the files they name are added in their order.
 - Opens the tag `.xml` beside a disc image too: drop it in, and the disc is added with its tags.
 - Playlists stored in SQLite. **Reload info from file(s)** reads changed files again in the background.
+- **Refresh playlist** reads every file of a playlist again and removes entries whose files are gone. Those on a drive
+  that may only be disconnected stay.
 - **Clear playlist on close**, in the right-click menu of a playlist's tab, empties that playlist when barfoo closes.
 - foobar2000-style columns: choose them, move them, and sort by clicking a header. An album art
   column and title-formatting strings are included.

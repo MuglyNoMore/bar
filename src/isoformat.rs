@@ -24,7 +24,7 @@ pub struct Format {
 }
 
 /// Codecs barfoo prefers when nothing is ranked yet, best first.
-const CODEC_ORDER: &[&str] = &["TrueHD", "DTS-HD MA", "MLP", "PCM", "DST", "DSD", "DTS-HD HRA", "E-AC-3", "DTS", "AC-3"];
+const CODEC_ORDER: &[&str] = &["PCM", "TrueHD", "DTS-HD MA", "MLP", "DST", "DSD", "DTS-HD HRA", "E-AC-3", "DTS", "AC-3"];
 
 pub fn rate_text(rate: u32) -> String {
     if rate >= 1_000_000 {
@@ -89,12 +89,24 @@ impl Format {
         matches!(self.codec.as_str(), "DSD" | "DST" | "MLP" | "PCM" | "TrueHD" | "DTS-HD MA")
     }
 
-    /// Where barfoo puts a format nobody has ranked: lossless first, then more channels,
-    /// higher rate and depth, then by codec.
-    fn default_key(&self) -> (bool, bool, std::cmp::Reverse<u8>, std::cmp::Reverse<u8>, std::cmp::Reverse<u32>, std::cmp::Reverse<u8>, usize) {
+    /// Where barfoo puts a format nobody has ranked: lossless first, then PCM of 192 kHz or more
+    /// (whatever holds it), greater depth, more channels, higher rate, and last by codec. DSD's
+    /// single bits count as 24, as its rate makes up for them.
+    fn default_key(&self) -> impl Ord + use<> {
         use std::cmp::Reverse;
+        let dsd = self.bits == 1;
+        let depth = if dsd { 24 } else { self.bits };
         let codec = CODEC_ORDER.iter().position(|c| *c == self.codec).unwrap_or(CODEC_ORDER.len());
-        (self.unknown(), !self.lossless(), Reverse(self.main + self.lfe), Reverse(self.main), Reverse(self.rate), Reverse(self.bits), codec)
+        (
+            self.unknown(),
+            !self.lossless(),
+            dsd || self.rate < 192_000,
+            Reverse(depth),
+            Reverse(self.main + self.lfe),
+            Reverse(self.main),
+            Reverse(self.rate),
+            codec,
+        )
     }
 }
 
@@ -220,8 +232,14 @@ pub fn save_combined(all: bool, both: bool, order: Vec<String>) {
     save(p);
 }
 
-/// Keep the choices in the database and use them for discs added from now on.
-pub fn save(p: Prefs) {
+/// Keep the choices in the database and use them for discs added from now on. A list in barfoo's
+/// own order is kept as empty, so that formats seen later take their places in it.
+pub fn save(mut p: Prefs) {
+    for list in [&mut p.multi, &mut p.stereo] {
+        if default_order(list) == *list {
+            list.clear();
+        }
+    }
     if let Some(c) = db() {
         let set = |k: &str, v: &str| {
             let _ = c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)", rusqlite::params![k, v]);
@@ -288,6 +306,13 @@ pub fn ordered(ranked: &[String], others: &[Format], multichannel: bool) -> Vec<
     rest.dedup();
     out.extend(rest.into_iter().map(Format::label));
     out
+}
+
+/// The formats of a list in barfoo's own order.
+pub fn default_order(list: &[String]) -> Vec<String> {
+    let mut formats: Vec<Format> = list.iter().filter_map(|l| Format::parse(l)).collect();
+    formats.sort_by_key(Format::default_key);
+    formats.iter().map(Format::label).collect()
 }
 
 fn rank(f: &Format, list: &[String]) -> (bool, usize, impl Ord) {
@@ -526,6 +551,30 @@ mod tests {
         // No multichannel version: the stereo one anyway.
         p.both = false;
         assert_eq!(choose_with(&p, &[f("DSD / 1bit / 2.82MHz / 2.0")]), vec![0]);
+    }
+
+    #[test]
+    fn own_order() {
+        let best_first = [
+            // 192 kHz above all, also with fewer channels.
+            "PCM / 24bit / 192kHz / 5.1",
+            "PCM / 24bit / 192kHz / 2.0",
+            "MLP / 24bit / 192kHz / 2.0",
+            // Then 24 bits above 16, whatever else they are; PCM before codecs of the same format.
+            "PCM / 24bit / 96kHz / 5.1",
+            "TrueHD / 24bit / 96kHz / 5.1",
+            "MLP / 24bit / 96kHz / 5.1",
+            "DSD / 1bit / 2.82MHz / 2.0",
+            "PCM / 24bit / 48kHz / 2.0",
+            "TrueHD / 16bit / 48kHz / 7.1",
+            "PCM / 16bit / 96kHz / 2.0",
+            // Lossy ones last.
+            "DTS-HD HRA / lossy / 96kHz / 7.1",
+            "AC-3 / lossy / 48kHz / 5.1",
+        ];
+        let mut mixed: Vec<String> = best_first.iter().map(|l| l.to_string()).collect();
+        mixed.sort();
+        assert_eq!(default_order(&mixed), best_first);
     }
 
     #[test]

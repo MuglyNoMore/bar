@@ -6,6 +6,7 @@ use crate::engine::{Cmd, Event, Gain, Out, Player};
 use crate::remote::{self, Call};
 use serde_json::json;
 use crate::track::{fmt_time, Track};
+use crate::vfs::Fate;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 use gtk4 as gtk;
@@ -529,30 +530,34 @@ impl Ui {
                 }
             }
         }
-        self.refresh_paths(paths, "Updating track details");
+        self.refresh_paths(paths, "Updating track details", None);
     }
 
-    /// Playlist menu > Refresh playlist: read every file in the playlist again.
+    /// Playlist menu > Refresh playlist: read every file in the playlist again, and drop the
+    /// entries of those that are gone.
     fn refresh_playlist(self: &Rc<Self>) {
         let Some(i) = self.current_tab() else { return };
         let mut seen = std::collections::HashSet::new();
-        let paths: Vec<String> = {
+        let (playlist, paths): (i64, Vec<String>) = {
             let tabs = self.tabs.borrow();
             let store = &tabs[i].store;
-            (0..store.n_items()).filter_map(|r| store.item(r)).map(|o| track_of(&o).path.clone()).filter(|p| seen.insert(p.clone())).collect()
+            let paths = (0..store.n_items()).filter_map(|r| store.item(r)).map(|o| track_of(&o).path.clone()).filter(|p| seen.insert(p.clone())).collect();
+            (tabs[i].id, paths)
         };
-        self.refresh_paths(paths, "Refreshing playlist");
+        self.refresh_paths(paths, "Refreshing playlist", Some(playlist));
     }
 
     /// Read these files again in the background, the number of parallel reads tuned as it
     /// goes, and fill in their rows and saved entries in batches; progress in the status bar.
-    fn refresh_paths(self: &Rc<Self>, paths: Vec<String>, what: &'static str) {
+    /// The playlist `prune` then loses its entries for files that are gone, but not for those
+    /// whose drive may only be disconnected.
+    fn refresh_paths(self: &Rc<Self>, paths: Vec<String>, what: &'static str, prune: Option<i64>) {
         if paths.is_empty() {
             return;
         }
         let total = paths.len();
         let queue = Arc::new(std::sync::Mutex::new(paths));
-        let (tx, rx) = channel::<(String, Vec<Track>)>();
+        let (tx, rx) = channel::<(String, Vec<Track>, Fate)>();
         // Up to MAX readers; only the first `active` work. The number is tuned as it goes.
         use crate::readers::MAX;
         let begin = crate::readers::start(queue.lock().unwrap().iter().map(String::as_str));
@@ -577,7 +582,8 @@ impl Ui {
                         Vec::new()
                     }
                 };
-                if tx.send((p, fresh)).is_err() {
+                let fate = if prune.is_some() { crate::vfs::fate(&p) } else { Fate::There };
+                if tx.send((p, fresh, fate)).is_err() {
                     return;
                 }
             });
@@ -587,14 +593,21 @@ impl Ui {
         let mut done = 0usize;
         let mut tuner = crate::readers::Tuner::new();
         let mut rate_shown = 0.0f64;
+        let mut gone = std::collections::HashSet::new();
+        let mut out_of_reach = std::collections::HashSet::new();
         glib::timeout_add_local(Duration::from_millis(700), move || {
             let Some(ui) = weak.upgrade() else { return glib::ControlFlow::Break };
             let mut batch: std::collections::HashMap<String, Vec<Track>> = std::collections::HashMap::new();
             let mut finished = false;
             loop {
                 match rx.try_recv() {
-                    Ok((p, fresh)) => {
+                    Ok((p, fresh, fate)) => {
                         done += 1;
+                        if fate == Fate::Gone {
+                            gone.insert(p.clone());
+                        } else if fate == Fate::OutOfReach {
+                            out_of_reach.insert(p.clone());
+                        }
                         batch.insert(p, fresh);
                         if batch.len() >= 5000 {
                             break;
@@ -609,8 +622,18 @@ impl Ui {
             }
             ui.apply_reprobe_batch(&batch);
             if finished {
-                ui.refresh_text.borrow_mut().clear();
+                let report = prune.map(|playlist| ui.prune(playlist, &gone, &out_of_reach)).unwrap_or_default();
+                *ui.refresh_text.borrow_mut() = report.clone();
                 ui.show_progress();
+                if !report.is_empty() {
+                    // Shown for a while, unless another refresh has begun to report.
+                    let weak = weak.clone();
+                    glib::timeout_add_local_once(Duration::from_secs(15), move || {
+                        if let Some(ui) = weak.upgrade().filter(|ui| *ui.refresh_text.borrow() == report) {
+                            ui.refresh_text.borrow_mut().clear();
+                        }
+                    });
+                }
                 // Rows on screen were updated in place: have them drawn again. The player gets the
                 // new details too.
                 for tab in ui.tabs.borrow().iter() {
@@ -635,6 +658,27 @@ impl Ui {
             ui.show_progress();
             glib::ControlFlow::Continue
         });
+    }
+
+    /// Remove a playlist's entries for the files that are `gone`. Returns what to say of it, and of
+    /// those kept that are out of reach.
+    fn prune(&self, playlist: i64, gone: &std::collections::HashSet<String>, out_of_reach: &std::collections::HashSet<String>) -> String {
+        let Ok(i) = self.tab_index(playlist) else { return String::new() };
+        let rows = |of: &std::collections::HashSet<String>| -> Vec<u32> {
+            let store = &self.tabs.borrow()[i].store;
+            (0..store.n_items()).filter(|&r| store.item(r).is_some_and(|o| of.contains(&track_of(&o).path))).collect()
+        };
+        let (dead, kept) = (rows(gone), rows(out_of_reach).len());
+        let entries = |n: usize| if n == 1 { "1 entry".to_string() } else { format!("{n} entries") };
+        let mut said = Vec::new();
+        if !dead.is_empty() {
+            said.push(format!("Removed {} for missing files", entries(dead.len())));
+            self.remove_rows(i, Some(dead));
+        }
+        if kept > 0 {
+            said.push(format!("Kept {} whose drive or folder can't be reached", entries(kept)));
+        }
+        said.join(" · ")
     }
 
     /// Many files' fresh information at once: one pass over the playlists, one transaction.
@@ -1917,6 +1961,10 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
          columnview header button.drop-left { box-shadow: inset 3px 0 0 0 #3daee9; }
          columnview header button.drop-right { box-shadow: inset -3px 0 0 0 #3daee9; }
          columnview header button.dragging { opacity: 0.45; }
+         /* The same for rows of a list (ISO Track Loading). */
+         list > row.drop-above { box-shadow: inset 0 3px 0 0 #3daee9; }
+         list > row.drop-below { box-shadow: inset 0 -3px 0 0 #3daee9; }
+         list > row.dragging > box { opacity: 0.45; }
          notebook.folders > header > tabs > tab {
              padding: 6px 16px;
              margin: 0 2px;

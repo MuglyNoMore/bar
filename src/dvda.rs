@@ -26,6 +26,36 @@ pub(crate) fn read_at(f: &mut File, lsn: u64, sectors: usize) -> Result<Vec<u8>>
     Ok(buf)
 }
 
+/// The ISO 9660 volume descriptor of an image.
+pub(crate) fn volume(f: &mut File, path: &str) -> Result<Vec<u8>> {
+    let size = f.len()?;
+    if size >= 17 * SECTOR as u64 {
+        let pvd = read_at(f, 16, 1)?;
+        if &pvd[1..6] == b"CD001" {
+            return Ok(pvd);
+        }
+    }
+    if blank(f, size)? {
+        bail!("{path}: the file is empty{}", if size > 0 { " (it holds only zeros, as after a download or copy that failed)" } else { "" });
+    }
+    bail!("{path}: no ISO 9660 filesystem")
+}
+
+/// Are there only zeros in a file, by samples from all over it?
+fn blank(f: &mut File, size: u64) -> Result<bool> {
+    const SAMPLES: u64 = 64;
+    let mut buf = Vec::new();
+    for i in 0..SAMPLES {
+        f.seek(SeekFrom::Start((size as u128 * i as u128 / SAMPLES as u128) as u64))?;
+        buf.clear();
+        f.by_ref().take(SECTOR as u64).read_to_end(&mut buf)?;
+        if buf.iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// ISO 9660 directory listing: upper-cased name -> (extent, size, is_dir).
 pub(crate) fn list_dir(f: &mut File, extent: u32, size: u32) -> Result<Vec<(String, u32, u32, bool)>> {
     let d = read_at(f, extent as u64, (size as usize).div_ceil(SECTOR).clamp(1, 64))?;
@@ -191,10 +221,7 @@ const AUDIO_TS_IFO_SECTORS: usize = 512;
 /// The image, opened, and what its AUDIO_TS folder holds.
 fn audio_ts(path: &str) -> Result<(File, Vec<(String, u32, u32, bool)>)> {
     let mut f = File::open(path)?;
-    let pvd = read_at(&mut f, 16, 1)?;
-    if &pvd[1..6] != b"CD001" {
-        bail!("{path}: no ISO 9660 filesystem");
-    }
+    let pvd = volume(&mut f, path)?;
     let root = list_dir(&mut f, le32(&pvd, 158), le32(&pvd, 166))?;
     let (_, ext, size, _) = root
         .iter()
@@ -746,6 +773,17 @@ pub(crate) mod tests {
         }
         img[audio_ts as usize * SECTOR..][..dir.len()].copy_from_slice(&dir);
         img
+    }
+
+    #[test]
+    fn blank_images_are_told() {
+        let error = |tag: &str, data: &[u8]| open_disc(&Temp::new(tag, data).path()).err().unwrap().to_string();
+        assert!(error("zeros", &vec![0; 100 * SECTOR]).contains("only zeros"));
+        assert!(error("nothing", &[]).ends_with("the file is empty"));
+        let mut other = vec![0; 100 * SECTOR];
+        other[50 * SECTOR..].fill(1);
+        assert!(error("other", &other).ends_with("no ISO 9660 filesystem"));
+        assert!(error("short", &[1; 100]).ends_with("no ISO 9660 filesystem"));
     }
 
     /// A pack holding one LPCM packet with a PTS: 16-bit stereo at 48 kHz.
