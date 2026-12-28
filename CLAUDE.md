@@ -71,6 +71,7 @@ Write what is the case, without dates or history. Figures are for one thread.
 
 | Area | barfoo | FFmpeg |
 |---|---|---|
+| WAV and AIFF | PCM playback, seeking, basic tags ([src/pcm.rs](src/pcm.rs)) | Compressed or unsupported variants, richer tags, float resampling |
 | FLAC | Decoder, encoder, tags ([src/flac](src/flac/mod.rs), [src/flacsrc.rs](src/flacsrc.rs)) | Takes Ogg, Matroska and MP4 apart |
 | WavPack | Integer PCM, lossless and hybrid, and DSD, both ways ([src/wavpack](src/wavpack/mod.rs)) | Floating point; DSD to PCM |
 | DST | Decoder, for SACD and DFF ([src/dst.rs](src/dst.rs)) | Only with `BARFOO_FFMPEG_DST`, and beyond 6 channels |

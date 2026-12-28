@@ -1,4 +1,4 @@
-//! Decoding: FLAC, WavPack, MLP, TrueHD, DTS-HD Master Audio and DST with barfoo's own
+//! Decoding: WAV, AIFF, FLAC, WavPack, MLP, TrueHD, DTS-HD Master Audio and DST with barfoo's own
 //! decoders, everything else with FFmpeg. Integer PCM is passed through untouched (left-justified
 //! in i32); only float-output codecs (lossy formats, DSD) are converted, and PCM above a rate
 //! limit (for DLNA).
@@ -198,6 +198,7 @@ enum Source {
     Dts(Box<crate::dtssrc::Dts>),
     /// FLAC, decoded by barfoo itself: FFmpeg is never asked to.
     Flac(Flac),
+    Pcm(Box<crate::pcm::Reader>),
     WavPack(Box<crate::wavpack::Decoder>),
     /// DSD in WavPack: barfoo's decoder gives FFmpeg plain DSD, as for an SACD.
     WavPackDsd(Box<crate::wavpack::Decoder>),
@@ -423,17 +424,23 @@ impl Decoder {
     /// stream. With false the PCM is delivered untouched (a receiver fed bit-perfect PCM over
     /// HDMI can decode the DTS itself, and checksums need the raw samples).
     pub fn open_opts(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool) -> Result<Self> {
-        Self::open_from(path, subtrack, max_rate, None, unwrap_dts, None)
+        Self::open_from(path, subtrack, max_rate, None, unwrap_dts, crate::pcm::Reader::playback(path, max_rate), None)
     }
 
-    /// `open_opts`, from the file's input when it is already open (`open_input`).
-    fn open_from(path: &str, subtrack: u32, max_rate: Option<u32>, dsd_as: Option<DsdAs>, unwrap_dts: bool, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
-        Self::open_checked(path, subtrack, max_rate, dsd_as, unwrap_dts, input).inspect_err(|e| crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}")))
+    /// The file may already be open from checking whether the sink takes its bitstream.
+    fn open_from(path: &str, subtrack: u32, max_rate: Option<u32>, dsd_as: Option<DsdAs>, unwrap_dts: bool,
+                 pcm: Option<crate::pcm::Reader>, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
+        let decoder = match pcm {
+            Some(p) => Self::open_native(path, subtrack, max_rate, Source::Pcm(Box::new(p))),
+            None => Self::open_plain(path, subtrack, max_rate, dsd_as, input),
+        };
+        decoder
+            .and_then(|d| Self::check_dts(d, path, subtrack, unwrap_dts))
+            .inspect_err(|e| crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}")))
     }
 
-    fn open_checked(path: &str, subtrack: u32, max_rate: Option<u32>, dsd_as: Option<DsdAs>, unwrap_dts: bool, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
-        let mut d = Self::open_plain(path, subtrack, max_rate, dsd_as, input)?;
-        let candidate = matches!(d.src, Source::File { bd: None, .. } | Source::Flac(_) | Source::WavPack(_))
+    fn check_dts(mut d: Self, path: &str, subtrack: u32, unwrap_dts: bool) -> Result<Self> {
+        let candidate = matches!(d.src, Source::File { bd: None, .. } | Source::Pcm(_) | Source::Flac(_) | Source::WavPack(_))
             && d.resampler.is_none()
             && d.fmt.bits == 16
             && d.fmt.channels == 2
@@ -845,6 +852,7 @@ impl Decoder {
     /// The native decoders deliver interleaved, left-justified PCM.
     fn open_native(path: &str, subtrack: u32, max_rate: Option<u32>, src: Source) -> Result<Self> {
         let (codec, fmt) = match &src {
+            Source::Pcm(p) => (p.codec(), p.fmt.clone()),
             Source::Flac(f) => ("flac", f.fmt.clone()),
             Source::WavPack(w) => ("wavpack", w.fmt.clone()),
             // Known after the first unit.
@@ -879,6 +887,7 @@ impl Decoder {
         }
         // The real format is only certain after the first block.
         let (source, duration) = match &d.src {
+            Source::Pcm(p) => (p.fmt.clone(), Some(p.duration())),
             Source::Flac(f) => (f.fmt.clone(), f.duration()),
             Source::WavPack(w) => (w.fmt.clone(), w.duration()),
             Source::Mlp(m) => (m.fmt.clone(), m.duration()),
@@ -955,6 +964,9 @@ impl Decoder {
                 }
             };
         }
+        if let Source::Pcm(p) = &mut self.src {
+            return p.read();
+        }
         native!(Flac, WavPack, Mlp, Dts);
         if let Some(mut dsd) = self.dsd.take() {
             let got = self.pull_dsd(&mut dsd);
@@ -1006,7 +1018,7 @@ impl Decoder {
                     Err(e) => return Err(e.into()),
                 },
                 // Handled above.
-                Source::Flac(_) | Source::WavPack(_) | Source::Mlp(_) | Source::Dts(_) | Source::WavPackDsd(_) | Source::DstFile { .. } => return Ok(false),
+                Source::Pcm(_) | Source::Flac(_) | Source::WavPack(_) | Source::Mlp(_) | Source::Dts(_) | Source::WavPackDsd(_) | Source::DstFile { .. } => return Ok(false),
                 Source::DtsPcm { inner, buf, spacing } => {
                     // Top up to one whole frame, aligned on a sync word.
                     let mut ended = false;
@@ -1196,6 +1208,7 @@ impl Decoder {
     /// Turn the frame in `self.frame` into interleaved output samples.
     fn produce(&mut self) -> Vec<i32> {
         let native = match &mut self.src {
+            Source::Pcm(p) => Some((p.at(), &p.fmt, &mut p.data)),
             Source::Flac(f) => Some((f.at(), &f.fmt, &mut f.data)),
             Source::WavPack(w) => Some((w.at(), &w.fmt, &mut w.data)),
             Source::Mlp(m) => Some((m.at(), &m.fmt, &mut m.data)),
@@ -1414,6 +1427,11 @@ impl Decoder {
                 self.pos = secs;
                 self.resync = true;
             }
+            Source::Pcm(p) => {
+                p.seek(secs)?;
+                self.pos = secs;
+                self.resync = true;
+            }
             Source::WavPack(w) => {
                 w.seek(secs)?;
                 self.pos = secs;
@@ -1524,7 +1542,9 @@ impl Stream {
     /// `sink` lists the compressed formats the output accepts (empty = always decode).
     pub fn open(track: &Track, sink: &[String]) -> Result<Self> {
         let (path, subtrack) = (track.path.as_str(), track.subtrack);
-        let passthrough = if crate::flacsrc::is_flac(path) || path.to_ascii_lowercase().ends_with(".wv") {
+        // Compressed WAVs still get their usual passthrough opportunity.
+        let pcm = crate::pcm::Reader::playback(path, None);
+        let passthrough = if pcm.is_some() || crate::flacsrc::is_flac(path) || path.to_ascii_lowercase().ends_with(".wv") {
             // Never a bitstream a receiver takes: no need to open it to see.
             Ok(crate::spdif::Tried::No(None))
         } else if subtrack == 0 && !is_iso(path) {
@@ -1545,7 +1565,7 @@ impl Stream {
         // A sink that decodes DTS gets DTS-CD rips as untouched PCM and unwraps them itself.
         let sink_does_dts = sink.iter().any(|c| c == "dts");
         let dsd_as = crate::config::dsd_rate().map(|rate| DsdAs { rate, whole: false });
-        let mut d = Decoder::open_from(path, subtrack, None, dsd_as, !sink_does_dts, input)?;
+        let mut d = Decoder::open_from(path, subtrack, None, dsd_as, !sink_does_dts, pcm, input)?;
         d.set_range(track.start, track.end)?;
         Ok(Stream::Pcm(d))
     }
@@ -1639,12 +1659,20 @@ pub fn probe_file(path: &str) -> Result<Vec<Track>> {
     let mut tags: HashMap<String, String> = HashMap::new();
     let flac = if crate::flacsrc::is_flac(path) { crate::flacsrc::info(path)? } else { None };
     // FFmpeg refuses WavPack whose channels have no speakers, which barfoo plays.
-    let input = if flac.is_none() { Some(open_input(path)) } else { None };
+    let pcm = crate::pcm::Reader::probe(path);
+    let input = if flac.is_none() && pcm.is_none() { Some(open_input(path)) } else { None };
     let own = match &input {
         Some(Err(_)) if path.to_ascii_lowercase().ends_with(".wv") => crate::wavpack::Decoder::open(path)?,
         _ => None,
     };
-    let (codec, rate, channels, bits, duration, bitrate) = if let Some(w) = own {
+    let (codec, rate, channels, bits, duration, bitrate) = if let Some(p) = pcm {
+        // Keep playlist durations at the same microsecond precision as the other containers.
+        let duration = (p.duration() * 1e6).round() / 1e6;
+        let kbps = size as f64 * 8.0 / duration / 1000.0;
+        let codec = p.codec().to_string();
+        tags.extend(p.tags);
+        (codec, p.fmt.rate, p.fmt.channels, p.bits, duration, kbps as u32)
+    } else if let Some(w) = own {
         tags = crate::tags::wavpack_items(path)?;
         let duration = w.duration().unwrap_or(0.0);
         let kbps = if duration > 0.0 { size as f64 * 8.0 / duration / 1000.0 } else { 0.0 };
@@ -2321,7 +2349,8 @@ mod tests {
         // instead of hanging it.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut d = Decoder::open(&path, 0).unwrap();
+            // Exercise the FFmpeg failure path even though WAV normally uses the native reader.
+            let mut d = Decoder::open_plain(&path, 0, None, None, None).unwrap();
             let codec = ff::decoder::find(ff::codec::Id::PCM_S16LE).unwrap();
             d.dec = Some(ff::decoder::Audio(ff::decoder::Opened(ff::codec::context::Context::new_with_codec(codec).decoder())));
             d.pending.clear();
@@ -2352,6 +2381,67 @@ mod tests {
         samples.iter().for_each(|v| w.extend(v.to_le_bytes()));
         std::fs::write(&p, w).unwrap();
         p
+    }
+
+    #[test]
+    fn wav_pcm_uses_native_reader_with_or_without_passthrough() {
+        let samples: Vec<i16> = (0..80_000).map(|i| i as i16).collect();
+        let p = wav("native", 48_000, 2, &samples);
+        let path = p.to_string_lossy();
+        let track = probe_file(&path).unwrap().remove(0);
+        let mut reference = Decoder::open_plain(&path, 0, None, None, None).unwrap();
+        let expected = rest(&mut reference);
+        for sink in [vec![], vec!["dts".into()]] {
+            let Stream::Pcm(mut d) = Stream::open(&track, &sink).unwrap() else { panic!("expected PCM") };
+            assert!(matches!(d.src, Source::Pcm(_)) && d.dec.is_none());
+            assert_eq!(d.fmt, reference.fmt);
+            assert_eq!(rest(&mut d), expected);
+            for frame in [16_383, 16_384, 39_999, 40_000, 0] {
+                d.seek(frame as f64 / 48_000.0).unwrap();
+                assert_eq!(rest(&mut d), expected[frame * 2..]);
+            }
+        }
+        drop(reference);
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn aiff_skips_sound_offset_and_reads_padded_trailing_tags() {
+        let p = std::env::temp_dir().join(format!("barfoo-offset-{}.aif", std::process::id()));
+        let mut bytes = b"FORM\0\0\0\0AIFFCOMM\0\0\0\x12".to_vec();
+        bytes.extend([0, 1, 0, 0, 0, 2, 0, 24, 0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0]);
+        bytes.extend(b"SSND\0\0\0\x0f\0\0\0\x01\0\0\0\0");
+        bytes.extend([99, 0x80, 0, 0, 0x7f, 0xff, 0xff, 0]);
+        bytes.extend(b"NAME\0\0\0\x03One\0ANNO\0\0\0\x04Note");
+        let len = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&len.to_be_bytes());
+        std::fs::write(&p, &bytes).unwrap();
+        let path = p.to_string_lossy();
+        let track = probe_file(&path).unwrap().remove(0);
+        assert_eq!((track.title.as_str(), track.comment.as_str(), track.rate), ("One", "Note", 44_100));
+        let mut d = Decoder::open(&path, 0).unwrap();
+        assert!(matches!(d.src, Source::Pcm(_)));
+        assert_eq!(rest(&mut d), [i32::MIN, 0x7fffff00]);
+        d.seek(1.0 / 44_100.0).unwrap();
+        assert_eq!(rest(&mut d), [0x7fffff00]);
+        drop(d);
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn wav_falls_back_for_encoded_bursts_and_unknown_metadata() {
+        let p = wav("bursts", 48_000, 2, &[0, 0, 0xf872u16 as i16, 0x4e1f]);
+        assert!(crate::pcm::Reader::playback(&p.to_string_lossy(), None).is_none());
+        std::fs::remove_file(p).unwrap();
+        let p = wav("tagged", 48_000, 2, &[1, 2, 3, 4]);
+        let mut bytes = crate::vfs::read(&p.to_string_lossy()).unwrap();
+        bytes.extend(b"ID3 \0\0\0\0");
+        let len = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        std::fs::write(&p, bytes).unwrap();
+        assert!(crate::pcm::Reader::probe(&p.to_string_lossy()).is_none());
+        assert!(crate::pcm::Reader::playback(&p.to_string_lossy(), None).is_some());
+        std::fs::remove_file(p).unwrap();
     }
 
     #[test]

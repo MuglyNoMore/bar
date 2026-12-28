@@ -109,14 +109,15 @@ fn flac_info(path: &str) -> Result<Option<crate::flacsrc::Info>> {
 
 /// A file's tags and how many pictures are embedded in it, from one opening of the file.
 pub fn read_with_pictures(path: &str) -> Result<(Fields, usize)> {
-    let (pairs, pictures) = match flac_info(path)? {
-        Some(i) => (i.tags, i.pictures.len()),
-        None => {
-            let (ictx, idx) = crate::decode::open_input(path)?;
-            let pictures = ictx.streams().filter(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)).count();
-            let st = ictx.stream(idx).unwrap();
-            (ictx.metadata().iter().chain(st.metadata().iter()).map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>(), pictures)
-        }
+    let (pairs, pictures) = if let Some(i) = flac_info(path)? {
+        (i.tags, i.pictures.len())
+    } else if let Some(p) = crate::pcm::Reader::probe(path) {
+        (p.tags, 0)
+    } else {
+        let (ictx, idx) = crate::decode::open_input(path)?;
+        let pictures = ictx.streams().filter(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)).count();
+        let st = ictx.stream(idx).unwrap();
+        (ictx.metadata().iter().chain(st.metadata().iter()).map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>(), pictures)
     };
     let mut f = Fields::new();
     for (k, v) in &pairs {
@@ -510,6 +511,7 @@ pub fn has_picture(path: &str) -> bool {
 }
 
 fn ff_input(path: &str) -> Option<ffmpeg_next::format::context::Input> {
+    if crate::pcm::Reader::probe(path).is_some() { return None; }
     ffmpeg_next::format::input(&path).ok()
 }
 

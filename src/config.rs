@@ -47,7 +47,7 @@ pub const REMOTE_PORT: u16 = 8974;
 /// File extensions picked up when adding folders.
 pub const AUDIO_EXTS: &[&str] = &[
     "flac", "mp3", "mp2", "m4a", "aac", "ac3", "eac3", "ec3", "dts", "dtshd", "thd", "truehd",
-    "mlp", "ape", "wv", "wav", "w64", "aif", "aiff", "dsf", "dff", "ogg", "oga", "opus", "tta",
+    "mlp", "ape", "wv", "wav", "wave", "w64", "aif", "aiff", "aifc", "dsf", "dff", "ogg", "oga", "opus", "tta",
     "mka", "tak", "wma", "mpc", "iso", "cue",
 ];
 

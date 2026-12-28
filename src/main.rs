@@ -56,6 +56,7 @@ mod applink;
 #[cfg_attr(windows, path = "output_windows.rs")]
 #[cfg_attr(target_os = "android", path = "output_android.rs")]
 mod output;
+mod pcm;
 mod profile;
 mod rg;
 mod remote;

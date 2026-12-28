@@ -203,8 +203,8 @@ cargo build --release --no-default-features
 
 barfoo has its own codecs, in Rust with assembly for x86-64 and ARM: FLAC and WavPack (PCM
 and DSD) both ways, and decoders for DST, MLP, TrueHD with Atmos, and DTS-HD Master
-Audio. FFmpeg's libraries do the rest, floating-point WavPack and MP3 and AAC encoding
-included. Barfoo links [four FFmpeg libraries](FFMPEG.md). The
+Audio. Barfoo also reads uncompressed WAV and AIFF directly. FFmpeg's libraries handle other formats,
+including floating-point WavPack, and encode MP3 and AAC. Barfoo links [four FFmpeg libraries](FFMPEG.md). The
 `ffmpeg` program is only used to prepare some test and benchmark files. Online lookups use `curl`.
 
 ### Windows
