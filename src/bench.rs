@@ -2,6 +2,7 @@
 //! temporary files). The figures are the best of several runs, in multiples of real time.
 
 use anyhow::{bail, Context, Result};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -21,12 +22,14 @@ struct Bench {
     plain: bool,
     /// The portable code's figures, where they are asked for.
     beside: Option<HashMap<String, f64>>,
+    /// Whether any line was wanted.
+    found: Cell<bool>,
 }
 
 /// `args`: names, or parts of them, and options as in `USAGE`.
 pub fn run(args: &[String]) -> Result<()> {
     let plain = std::env::var_os(PLAIN_ONLY).is_some();
-    let mut b = Bench { names: vec![], seconds: 0.4, runs: 5, plain, beside: None };
+    let mut b = Bench { names: vec![], seconds: 0.4, runs: 5, plain, beside: None, found: Cell::new(false) };
     let (mut core, mut both) = (None, false);
     let mut args = args.iter();
     while let Some(a) = args.next() {
@@ -51,6 +54,10 @@ pub fn run(args: &[String]) -> Result<()> {
         println!("{:44} {:>9}{}", "", "x real time", if both { "   portable" } else { "" });
     }
     b.all();
+    // (Not every line has portable code, so for that alone it is no mistake.)
+    if !plain && !b.found.get() {
+        bail!("no codec's line has {} in its name; barfoo bench without names shows them all", b.names.join(" or "));
+    }
     Ok(())
 }
 
@@ -188,7 +195,9 @@ impl Bench {
     }
 
     fn wanted(&self, name: &str) -> bool {
-        self.names.is_empty() || self.names.iter().any(|w| name.contains(w.as_str()))
+        let wanted = self.names.is_empty() || self.names.iter().any(|w| name.contains(w.as_str()));
+        self.found.set(self.found.get() || wanted);
+        wanted
     }
 }
 
@@ -440,11 +449,12 @@ fn mlp(b: &Bench) {
             break k;
         }
     };
-    if b.wanted("truehd") || b.wanted("atmos") {
+    let layouts = ["2.0", "7.1.4", "headphones"];
+    if ["truehd without its objects", "atmos objects only"].iter().any(|n| b.wanted(n)) || layouts.iter().any(|l| b.wanted(&format!("atmos {l}"))) {
         let units = random_stream(&mut rng, Plan { rate_code: 0, assignment: 0, units: 3000, spare: 0, loud: false, kind });
         decode("truehd without its objects", &units, false);
         decode("atmos objects only", &units, true);
-        for layout in ["2.0", "7.1.4", "headphones"] {
+        for layout in layouts {
             let mut out = Vec::new();
             b.time(&format!("atmos {layout}"), 3000.0 / 1200.0, || {
                 let mut d = Decoder::with_objects();
@@ -490,7 +500,7 @@ mod tests {
     #[test]
     fn all_codecs_can_be_timed() {
         for plain in [false, true] {
-            super::Bench { names: vec![], seconds: 0.0, runs: 1, plain, beside: None }.all();
+            super::Bench { names: vec![], seconds: 0.0, runs: 1, plain, beside: None, found: Default::default() }.all();
         }
     }
 }

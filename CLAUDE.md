@@ -57,7 +57,7 @@ Write what is the case, without dates or history. Figures are for one thread, in
   Compare builds with the usual LTO: without it what isn't assembly is up to twice as slow. On Android run `libbarfoo.so bench` with a `TMPDIR` it can write to.
 - The streams it decodes are made by `made.rs` in [src/mlp](src/mlp/made.rs), [src/dts](src/dts/made.rs) and [src/dst](src/dst/made.rs), which the tests share: a change
   there changes the figures.
-- Not run on a Zen 2. On Windows the x86-64 assembly passes its tests with AVX2, but not run there with AVX-512.
+- All tests pass on a Zen 4 and a Zen 2. On Windows the x86-64 assembly passes its tests with AVX2, but not run there with AVX-512.
 
 ## Who decodes what
 
