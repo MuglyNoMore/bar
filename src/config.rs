@@ -90,6 +90,8 @@ pub struct Settings {
     /// What Dolby Atmos in TrueHD is rendered for, as in `atmos::LAYOUTS`. Empty: it isn't, and the
     /// stream's ordinary channels are played.
     pub atmos: String,
+    /// Playing a track keeps to one thread, instead of sharing heavy work out over several.
+    pub one_thread: bool,
 }
 
 impl Settings {
@@ -102,6 +104,7 @@ impl Settings {
                 "device" => s.device = v,
                 "dlna_renderer" => s.dlna_renderer = v,
                 "atmos" if crate::atmos::known(&v) => s.atmos = v,
+                "threaded" => s.one_thread = is_off(&v),
                 "nfs_export" if !v.is_empty() => s.nfs_exports.push(v),
                 // These end in a field that may be empty or end in a space (a password, a
                 // name): split as written, before anything is trimmed from the end.
@@ -140,6 +143,9 @@ impl Settings {
         }
         if !self.atmos.is_empty() {
             t += &format!("atmos = {}\n", self.atmos);
+        }
+        if self.one_thread {
+            t += "threaded = off\n";
         }
         // Ids and names come from the network: nothing in them may start a line of its own.
         let pair = |id: &str, name: &str| format!("{id} | {name}").replace(|c: char| c.is_control(), " ");
@@ -209,6 +215,15 @@ pub fn with_atmos<T>(layout: &str, f: impl FnOnce() -> T) -> T {
     let result = f();
     ATMOS.set(before);
     result
+}
+
+/// Whether playing a track may use several threads.
+pub fn threaded() -> bool {
+    overridden("BARFOO_THREADED").map_or_else(|| !settings().one_thread, |v| !is_off(&v))
+}
+
+fn is_off(value: &str) -> bool {
+    value.eq_ignore_ascii_case("off")
 }
 
 /// The environment variable overriding a setting, when it is set.
@@ -347,7 +362,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())], nfs_exports: vec!["//nas/srv/music".into()], atmos: "7.1.4".into() };
+        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())], nfs_exports: vec!["//nas/srv/music".into()], atmos: "7.1.4".into(), one_thread: true };
         assert_eq!(Settings::from_text(&s.to_text()), s);
         let odd = Settings { dlna_devices: vec![crate::dlna::Device { id: "a".into(), name: "b\ndevice = c".into() }], ..Default::default() };
         assert_eq!(Settings::from_text(&odd.to_text()).device, "");
@@ -362,6 +377,8 @@ mod tests {
         assert_eq!(Settings::from_text(&ends.to_text()), ends);
         assert_eq!(Settings::from_text("library = /mnt/a  \n").library, ["/mnt/a"]);
         assert_eq!(Settings::from_text("atmos = 9.9\n").atmos, "");
+        assert!(Settings::from_text("threaded = off\n").one_thread);
+        assert!(!Settings::from_text("threaded = on\n").one_thread);
     }
     #[test]
     fn expands_home() {

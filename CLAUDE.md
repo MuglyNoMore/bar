@@ -12,7 +12,7 @@ Write what is the case, without dates or history. Figures are for one thread, in
   crates without asking. External tools (`curl`, `ffmpeg`) are run through `config::tool`.
 - Machine-specific settings live in `~/.config/barfoo/config` ([src/config.rs](src/config.rs)), edited in the Settings
   window ([src/ui/settings.rs](src/ui/settings.rs)), where new options go. `BARFOO_LIBRARY`, `BARFOO_DEVICE`,
-  `BARFOO_RENDERER`, `BARFOO_ATMOS` and `BARFOO_OUTPUT` override them. Everything else is fixed in code.
+  `BARFOO_RENDERER`, `BARFOO_ATMOS`, `BARFOO_THREADED` and `BARFOO_OUTPUT` override them. Everything else is fixed in code.
 - Files are read through `vfs::File`, `vfs::read`, `vfs::exists`, never `std::fs`, so that shares work.
 - Keep the file headers of ported code and the `COPYING.*` files; all packages include them. `src/dts` is LGPL 2.1 or
   later, the rest isn't.
@@ -189,6 +189,8 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
   `next` and `seek` wait for it. A seek must work after the end was decoded, as that is still to be heard.
 - Heavy work is shared out over up to four threads by `spread`, only where `Decoder::spread` or `DsfStream::spread` was called: by the engine and
   the media server, never by the converter. What comes out must be the same with any number: `threads_change_nothing`, `dsd_threads_change_nothing`.
+- The setting `threaded` (Settings window, the app's Player settings, `BARFOO_THREADED=off`) keeps that work on one thread: `spread::threads` is then 1.
+  On is the default. The thread that decodes ahead stays.
 - DSD to PCM ([src/dsdpcm.rs](src/dsdpcm.rs)) has a decoder and a resampler for each channel, whatever the number of threads. With more channels
   than threads the stretch is cut into parts, so that no thread is idle.
 - Where DSD is unpacked first, the next stretch is while the one before is converted (`convert_dsd`), as neither can use all threads all the time.

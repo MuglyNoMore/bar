@@ -128,6 +128,15 @@ fun SettingsScreen(remote: Remote, sources: () -> Unit, iso: () -> Unit, test: (
             Text("What Atmos in TrueHD is rendered for, from the next track: headphones, or the speakers there are. A bitstream sent over HDMI leaves Atmos to the amp either way.", Modifier.padding(start = 12.dp), style = MaterialTheme.typography.bodySmall)
         }
         HorizontalDivider()
+        var threaded by remember { mutableStateOf(Engine.threaded(context)) }
+        Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            PlainButton(onClick = {
+                threaded = !threaded
+                Engine.saveThreaded(context, threaded)
+            }) { Text("Threaded playback: " + if (threaded) "On" else "Off", style = MaterialTheme.typography.titleMedium) }
+            Text("Shares the heavy work of DSD out over up to four cores, from the next track. It sounds the same either way, but some devices are too slow for it on one core.", Modifier.padding(start = 12.dp), style = MaterialTheme.typography.bodySmall)
+        }
+        HorizontalDivider()
         listOf(
             Triple("Music sources…", "SMB and NFS shares, and folders on this device", sources),
             Triple("ISO Track Loading…", "Which versions of SACD, DVD-Audio and Blu-ray discs are added", iso),

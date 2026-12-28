@@ -7,8 +7,11 @@ use std::sync::Mutex;
 /// More threads than this gain little: most work comes in as many parts as there are channels.
 const MOST: usize = 4;
 
-/// How many threads one track may use on this machine.
+/// How many threads one track may use on this machine: one where the settings say so.
 pub fn threads() -> usize {
+    if !crate::config::threaded() {
+        return 1;
+    }
     std::thread::available_parallelism().map_or(1, |n| n.get()).min(MOST)
 }
 

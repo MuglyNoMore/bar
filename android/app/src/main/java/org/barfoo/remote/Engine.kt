@@ -87,13 +87,22 @@ object Engine {
         "5.1.2" to "5.1.2", "5.1.4" to "5.1.4", "7.1.2" to "7.1.2", "7.1.4" to "7.1.4",
     )
 
-    fun atmos(context: Context): String =
-        (configFile(context).takeIf { it.exists() }?.readLines() ?: listOf())
-            .lastOrNull { it.substringBefore('=').trim().equals("atmos", ignoreCase = true) }
-            ?.substringAfter('=', "")?.trim() ?: ""
+    fun atmos(context: Context): String = value(context, "atmos")
 
     fun saveAtmos(context: Context, layout: String) =
         replace(context, setOf("atmos"), if (layout.isEmpty()) listOf() else listOf("atmos = $layout"))
+
+    /** Whether playing a track may use several cores. */
+    fun threaded(context: Context): Boolean = !value(context, "threaded").equals("off", ignoreCase = true)
+
+    fun saveThreaded(context: Context, on: Boolean) =
+        replace(context, setOf("threaded"), if (on) listOf() else listOf("threaded = off"))
+
+    /** What barfoo's settings file has for this key, "" for nothing. */
+    private fun value(context: Context, key: String): String =
+        (configFile(context).takeIf { it.exists() }?.readLines() ?: listOf())
+            .lastOrNull { it.substringBefore('=').trim().equals(key, ignoreCase = true) }
+            ?.substringAfter('=', "")?.trim() ?: ""
 
     /** Put lines in the place of those with these keys, and have the engine read the settings again. */
     private fun replace(context: Context, keys: Set<String>, lines: List<String>) {
