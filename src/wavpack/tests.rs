@@ -764,6 +764,32 @@ fn hybrid_files_come_back() {
     }
 }
 
+/// With so many bits that some samples have no limit and are exact in the .wv itself: one channel's, or both,
+/// beside others that aren't.
+#[test]
+fn hybrid_files_with_exact_samples_come_back() {
+    let file = Fixture::new("wv-hybrid-exact");
+    for layout in [&[2][..], &[0, 1]] {
+        // One channel quiet, then the other, at bitrates from few to all samples exact.
+        let mut samples = music(40_000, layout.len(), 24);
+        for (i, frame) in samples.chunks_exact_mut(layout.len()).enumerate() {
+            let c = i / 9000 % 3;
+            if let Some(v) = frame.get_mut(c) {
+                *v = *v >> 14 << 8;
+            }
+        }
+        for kbps in [500, 900, 1300, 1800] {
+            file.hybrid(&samples, layout, 24, 1, kbps, true);
+            let mut d = file.open();
+            let mut got = Vec::new();
+            while d.read().unwrap() {
+                got.append(&mut d.data);
+            }
+            assert!(d.is_lossless() && d.damage().is_empty() && got == samples, "{} channels, {kbps} kbps", layout.len());
+        }
+    }
+}
+
 /// Where the correction file is damaged or has a block missing the sound is still there, and the
 /// rest stays lossless. One that is another file's is left alone.
 #[test]

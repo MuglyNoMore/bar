@@ -397,7 +397,8 @@ std::arch::global_asm!(
     "ldr r12, [r0, #{missing}]",
     "mov r11, #0",
     "add r12, r12, r1",
-    "str r11, [r12, #4*\\c]",
+    // In brackets, as the channel may be given as `n-1`.
+    "str r11, [r12, #4*(\\c)]",
     ".endif",
     "b 54b",
     ".endm",

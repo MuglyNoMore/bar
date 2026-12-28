@@ -254,7 +254,7 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 - Damaged blocks play as silence, so what follows keeps its time.
 - A DSD track is listed as 8-bit at 352,800 Hz or more (`Track::is_dsd_wavpack`). The converter keeps DSD as DSD when the target is
   WavPack and bits, rate, channels and gain are left as they are ([src/dsdsrc.rs](src/dsdsrc.rs)); qualities above Normal take the high mode.
-- Tests: `vectors_do_as_the_loops_do`, `same_words`, `reference_presets`, `reference_hybrid`, `damaged_corrections`, `vectors_encode_as_pairs_do`, `nothing_lost_is_as_lossless`,
+- Tests: `vectors_do_as_the_loops_do`, `same_words`, `reference_presets`, `reference_hybrid`, `damaged_corrections`, `hybrid_files_with_exact_samples_come_back`, `vectors_encode_as_pairs_do`, `nothing_lost_is_as_lossless`,
   `usual_files_as_all_others`, `weights_as_the_exact_ones`, `reference_dsd`, `dsd_together_as_one_by_one`,
   `dsd_encoders_agree`. Run ARM's on a large and a small core.
 - 32-bit ARM decodes eight blocks of the high mode at once, in assembly. Its filters stay in memory and shifting bytes out is a function of its own, as
