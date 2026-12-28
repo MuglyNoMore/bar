@@ -308,6 +308,8 @@ fn write_flac(path: &str, changes: &Fields) -> Result<()> {
 fn edit_flac(path: &str, padding: Padding, edit: impl FnOnce(&mut Metadata) -> Result<()>) -> Result<()> {
     // The file itself: replacing a link would leave the music behind it as it was.
     let real = std::fs::canonicalize(path).with_context(|| format!("open {path}"))?;
+    // The file's date is kept, so what is remembered of it could look current.
+    crate::filecache::forget(path);
     let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&real).with_context(|| format!("open {path} for writing"))?;
     let before = file.metadata()?;
     let keep_time = |f: &std::fs::File| {

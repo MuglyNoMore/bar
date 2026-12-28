@@ -5,6 +5,9 @@ use crate::track::Track;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 
+/// "1" while a window is open.
+const WINDOW_OPEN: &str = "ui.window_open";
+
 pub struct Db {
     conn: Connection,
     /// The highest id of a playlist deleted since the start. SQLite would give it to the next one
@@ -14,7 +17,11 @@ pub struct Db {
 
 impl Db {
     pub fn open() -> Result<Self> {
-        let conn = Connection::open(crate::config::data_dir().join("barfoo.db"))?;
+        Self::open_at(&crate::config::data_dir().join("barfoo.db"))
+    }
+
+    fn open_at(file: &std::path::Path) -> Result<Self> {
+        let conn = Connection::open(file)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -44,6 +51,7 @@ impl Db {
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN track_peak TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN album_gain TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN album_peak TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE playlists ADD COLUMN clear_on_close INTEGER NOT NULL DEFAULT 0", []);
         // Row order within a playlist (sorting); rows added later go after, by id.
         if conn.execute("ALTER TABLE tracks ADD COLUMN pos INTEGER", []).is_ok() {
             conn.execute("UPDATE tracks SET pos=id", [])?;
@@ -116,7 +124,9 @@ impl Db {
 
     /// Append tracks, filling in their ids.
     pub fn add_tracks(&mut self, playlist: i64, tracks: &mut [Track]) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        // The right to write from the start: got only after the reading below, it would be refused at once if
+        // another connection (`OrderSaver`) wrote in between, however long the time to wait.
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !tx.prepare("SELECT 1 FROM playlists WHERE id=?1")?.exists([playlist])? {
             anyhow::bail!("the playlist is gone");
         }
@@ -126,6 +136,7 @@ impl Db {
                      genre, composer, comment, bitrate, size, track_gain, track_peak, album_gain, album_peak)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
             )?;
+            let mut place = tx.prepare("UPDATE tracks SET pos=id WHERE id=?1")?;
             for t in tracks.iter_mut() {
                 st.execute(params![
                     playlist, t.path, t.title, t.artist, t.album, t.track_no, t.year, t.duration, t.codec, t.rate,
@@ -133,7 +144,7 @@ impl Db {
                     t.genre, t.composer, t.comment, t.bitrate, t.size as i64, t.track_gain, t.track_peak, t.album_gain, t.album_peak
                 ])?;
                 t.id = tx.last_insert_rowid();
-                tx.execute("UPDATE tracks SET pos=id WHERE id=?1", [t.id])?;
+                place.execute([t.id])?;
             }
         }
         tx.commit()?;
@@ -251,6 +262,53 @@ impl Db {
         Ok(())
     }
 
+    /// Is this playlist cleared when the window closes? Ticked in its tab's menu.
+    pub fn clears_on_close(&self, playlist: i64) -> bool {
+        self.conn.query_row("SELECT clear_on_close FROM playlists WHERE id=?1", [playlist], |r| r.get(0)).unwrap_or(false)
+    }
+
+    pub fn set_clears_on_close(&self, playlist: i64, on: bool) -> Result<()> {
+        self.conn.execute("UPDATE playlists SET clear_on_close=?2 WHERE id=?1", params![playlist, on])?;
+        Ok(())
+    }
+
+    /// Take every track out of the playlists that are cleared on close, and forget how far down they were
+    /// scrolled, and what was playing if it was in one: track ids are used again, so another track
+    /// would answer to it.
+    fn clear_ticked(&self) -> Result<()> {
+        // Undone if it fails: left open, it would keep everything after it from being saved.
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "DELETE FROM tracks WHERE playlist_id IN (SELECT id FROM playlists WHERE clear_on_close);
+             DELETE FROM settings WHERE key IN (SELECT 'ui.scroll.' || id FROM playlists WHERE clear_on_close)
+                 OR (key='ui.resume' AND EXISTS (SELECT 1 FROM playlists WHERE clear_on_close AND value LIKE id || ':%'));",
+        )?;
+        tx.commit()?;
+        let _ = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        Ok(())
+    }
+
+    /// The window opens. If the last one never got to close (a crash, the computer shutting down), the
+    /// clearing it owes is done now.
+    pub fn window_opens(&self) {
+        if self.setting(WINDOW_OPEN).as_deref() == Some("1") {
+            if let Err(e) = self.clear_ticked() {
+                eprintln!("barfoo: the playlists weren't cleared: {e:#}");
+            }
+        }
+        self.set_setting(WINDOW_OPEN, "1");
+    }
+
+    /// The window closes, after `housekeeping` (which keeps the pictures of what is in the playlists).
+    pub fn window_closes(&self) {
+        if let Err(e) = self.clear_ticked() {
+            // Still marked as open: next time, then.
+            eprintln!("barfoo: the playlists weren't cleared: {e:#}");
+            return;
+        }
+        self.set_setting(WINDOW_OPEN, "0");
+    }
+
     /// Save a playlist's row order (track ids, top to bottom).
     pub fn set_order(&mut self, ids: &[i64]) -> Result<()> {
         let tx = self.conn.transaction()?;
@@ -262,5 +320,201 @@ impl Db {
         }
         tx.commit()?;
         Ok(())
+    }
+}
+
+/// Saves playlists' row orders (`Db::set_order`) on a thread of its own, one after another, so sorting
+/// a long playlist doesn't hold up the window.
+pub struct OrderSaver {
+    shared: std::sync::Arc<Shared>,
+    thread: std::cell::RefCell<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    /// Orders waiting, one per playlist (a newer one replaces it), and whether barfoo is closing.
+    waiting: std::sync::Mutex<(Vec<(i64, Vec<i64>)>, bool)>,
+    news: std::sync::Condvar,
+}
+
+impl OrderSaver {
+    pub fn new() -> Self {
+        Self::with(Db::open)
+    }
+
+    fn with(open: impl Fn() -> Result<Db> + Send + 'static) -> Self {
+        let shared = std::sync::Arc::new(Shared::default());
+        let s = shared.clone();
+        let work = move || {
+            let mut db: Option<Db> = None;
+            loop {
+                let (playlist, ids) = {
+                    let mut w = s.waiting.lock().unwrap();
+                    loop {
+                        if !w.0.is_empty() {
+                            break w.0.remove(0);
+                        }
+                        if w.1 {
+                            return;
+                        }
+                        w = s.news.wait(w).unwrap();
+                    }
+                };
+                let r = match &mut db {
+                    Some(d) => d.set_order(&ids),
+                    None => open().and_then(|d| db.insert(d).set_order(&ids)),
+                };
+                if let Err(e) = r {
+                    eprintln!("barfoo: the order of playlist {playlist} wasn't saved: {e:#}");
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("save order".into()).spawn(work).ok();
+        OrderSaver { shared, thread: std::cell::RefCell::new(thread) }
+    }
+
+    pub fn save(&self, playlist: i64, ids: Vec<i64>) {
+        let mut w = self.shared.waiting.lock().unwrap();
+        w.0.retain(|(p, _)| *p != playlist);
+        w.0.push((playlist, ids));
+        self.shared.news.notify_one();
+    }
+
+    /// Wait until everything is saved (barfoo is closing).
+    pub fn finish(&self) {
+        self.shared.waiting.lock().unwrap().1 = true;
+        self.shared.news.notify_one();
+        if let Some(t) = self.thread.borrow_mut().take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticked_playlists_are_cleared_when_the_window_closes() {
+        let file = std::env::temp_dir().join(format!("barfoo-clear-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut db = Db::open_at(&file).unwrap();
+        let [kept, ticked] = ["x", "y"].map(|n| db.create_playlist(n).unwrap());
+        assert!(!db.clears_on_close(kept) && !db.clears_on_close(ticked));
+        db.set_clears_on_close(ticked, true).unwrap();
+        // It is kept with the playlist.
+        drop(db);
+        db = Db::open_at(&file).unwrap();
+        assert!(!db.clears_on_close(kept) && db.clears_on_close(ticked));
+
+        let add = |db: &mut Db, p: i64| {
+            db.add_tracks(p, &mut [Track { path: "a".into(), ..Default::default() }]).unwrap();
+            db.set_setting(&format!("ui.scroll.{p}"), "90");
+            db.set_setting("ui.resume", &format!("{p}:0:1:5.0:0"));
+        };
+        let left = |db: &Db| [kept, ticked].map(|p| (db.tracks(p).unwrap().len(), db.setting(&format!("ui.scroll.{p}")).is_some()));
+        db.window_opens();
+        add(&mut db, kept);
+        add(&mut db, ticked);
+        db.window_closes();
+        assert_eq!((left(&db), db.playlists().unwrap().len()), ([(1, true), (0, false)], 2));
+        assert_eq!(db.setting("ui.resume"), None);
+        // What came in without a window (the daemon) stays when one opens.
+        add(&mut db, ticked);
+        add(&mut db, kept);
+        db.window_opens();
+        assert_eq!(left(&db), [(2, true), (1, true)]);
+        // That window never closed. What was playing is in the playlist that stays.
+        db.window_opens();
+        assert_eq!((left(&db), db.setting("ui.resume").is_some()), ([(2, true), (0, false)], true));
+        // The tick taken off again.
+        db.set_clears_on_close(ticked, false).unwrap();
+        add(&mut db, ticked);
+        db.window_closes();
+        assert_eq!((left(&db), db.setting("ui.resume").is_some()), ([(2, true), (1, true)], true));
+        drop(db);
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+        }
+    }
+
+    /// Another program is writing just then: the clearing fails, and what comes after it is still saved.
+    #[test]
+    fn a_failed_clearing_leaves_nothing_open() {
+        let file = std::env::temp_dir().join(format!("barfoo-clear-busy-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut db = Db::open_at(&file).unwrap();
+        let p = db.create_playlist("x").unwrap();
+        db.set_clears_on_close(p, true).unwrap();
+        db.conn.busy_timeout(std::time::Duration::from_millis(1)).unwrap();
+        let other = Connection::open(&file).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(db.clear_ticked().is_err());
+        assert!(db.conn.is_autocommit());
+        other.execute_batch("COMMIT").unwrap();
+        db.add_tracks(p, &mut [Track { path: "a".into(), ..Default::default() }]).unwrap();
+        assert_eq!(db.tracks(p).unwrap().len(), 1);
+        drop((db, other));
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+        }
+    }
+
+    /// Tracks added while another connection writes wait for it.
+    #[test]
+    fn adding_waits_for_another_writer() {
+        let file = std::env::temp_dir().join(format!("barfoo-add-busy-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut db = Db::open_at(&file).unwrap();
+        let p = db.create_playlist("x").unwrap();
+        let other = Db::open_at(&file).unwrap();
+        other.conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO settings(key, value) VALUES('k', '1');").unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            other.conn.execute_batch("COMMIT").unwrap();
+        });
+        let added = db.add_tracks(p, &mut [Track { path: "a".into(), ..Default::default() }]);
+        writer.join().unwrap();
+        added.unwrap();
+        assert_eq!(db.tracks(p).unwrap().len(), 1);
+        drop(db);
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+        }
+    }
+
+    #[test]
+    fn orders_are_saved_behind() {
+        let file = std::env::temp_dir().join(format!("barfoo-order-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut db = Db::open_at(&file).unwrap();
+        let p = db.create_playlist("x").unwrap();
+        let q = db.create_playlist("y").unwrap();
+        let mut a: Vec<Track> = (0..3000).map(|i| Track { path: i.to_string(), ..Default::default() }).collect();
+        let mut b = a.clone();
+        db.add_tracks(p, &mut a).unwrap();
+        db.add_tracks(q, &mut b).unwrap();
+        let f = file.clone();
+        let saver = OrderSaver::with(move || Db::open_at(&f));
+        let mut ids: Vec<i64> = a.iter().map(|t| t.id).collect();
+        for turn in 0..7 {
+            ids.rotate_left(turn * 100 + 1);
+            saver.save(p, ids.clone());
+            // The window goes on using the database meanwhile.
+            db.set_setting("k", &turn.to_string());
+        }
+        let back: Vec<i64> = b.iter().rev().map(|t| t.id).collect();
+        saver.save(q, back.clone());
+        // Rows added after a sort go to the end.
+        let mut late = vec![Track { path: "late".into(), ..Default::default() }];
+        db.add_tracks(p, &mut late).unwrap();
+        ids.push(late[0].id);
+        saver.finish();
+        let order = |p| db.tracks(p).unwrap().iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!((order(p), order(q)), (ids, back));
+        drop(db);
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+        }
     }
 }

@@ -47,6 +47,9 @@ pub fn source(path: &str, subtrack: u32) -> String {
         return format!("{path} · subtrack {subtrack} (file not found)");
     }
     let which = if path.to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(path) {
+        if let Some((title, stream, chapter)) = crate::dvdv::locate(subtrack).filter(|_| crate::dvdv::is_dvd_video(path)) {
+            return format!("{path} (title {title}, audio stream {stream}, chapter {chapter})");
+        }
         if crate::bluray::is_bluray(path) {
             let (playlist, stream, chapter) = crate::bluray::locate(subtrack);
             format!("track {chapter} (playlist {playlist:05}, audio stream {})", stream + 1)
@@ -63,8 +66,18 @@ pub fn source(path: &str, subtrack: u32) -> String {
     format!("{path} · {which}")
 }
 
+thread_local! {
+    static HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many problems this thread has reported.
+pub fn reported_here() -> usize {
+    HERE.with(|h| h.get())
+}
+
 /// Record a problem with `source` (see `source`).
 pub fn report(source: &str, what: &str) {
+    HERE.with(|h| h.set(h.get() + 1));
     eprintln!("barfoo: {source}: {what}");
     let line = format!("{}  {source}\n    {what}\n", now());
     let path = log_path();

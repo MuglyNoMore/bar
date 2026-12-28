@@ -20,13 +20,18 @@ mod dst;
 mod dts;
 mod dtssrc;
 mod dvda;
+mod dvdv;
 mod engine;
 mod errlog;
+mod filecache;
 // The whole of libFLAC's coding is here, whether barfoo calls it or not.
 #[allow(dead_code, unused_imports)]
 mod flac;
 mod flacsrc;
 mod isoformat;
+mod m3u;
+mod readers;
+mod xmllist;
 mod lossy;
 mod metabase;
 mod mlp;
@@ -35,7 +40,11 @@ mod mp3fix;
 #[cfg(target_os = "android")]
 mod nfs;
 #[cfg(feature = "gui")]
+mod discogs;
+#[cfg(feature = "gui")]
 mod musicbrainz;
+#[cfg(feature = "gui")]
+mod xmltags;
 mod fileops;
 mod formattest;
 mod httpd;
@@ -69,7 +78,7 @@ use std::sync::Arc;
 
 fn usage() {
     eprintln!(
-        "barfoo                      start the player\n\
+        "barfoo [paths...]           start the player, adding files/folders to the playlist\n\
          barfoo daemon               run without a window, controlled by the companion app\n\
          barfoo play <paths...>      play files/folders without the GUI\n\
          barfoo verify <paths...>    decode FLAC and WavPack files and compare with their stored MD5\n\
@@ -97,11 +106,12 @@ fn main() {
     }
     decode::init();
     isoformat::load();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // (A name that isn't valid Unicode must not end the program.)
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let paths = || args[1..].iter().map(PathBuf::from).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
         #[cfg(feature = "gui")]
-        None => ui::run(),
+        None => ui::run(&[]),
         // convert <flac|wv|mp3|m4a> <quality> <bits|-> <rate|-> <layout index|-> <folder> <paths...>
         Some("convert") if args.len() > 7 => {
             let codec = convert::CODECS.iter().find(|(c, _)| c.ext() == args[1]).expect("codec").0;
@@ -461,6 +471,14 @@ fn main() {
                 println!("{}  {}", p.device, state);
             }
             println!("selected: {}", config::device());
+        }
+        // "Open with", or files dropped on the program: every one has to be there, or it may be a
+        // mistyped command.
+        #[cfg(feature = "gui")]
+        Some(_) if args.iter().all(|a| std::path::Path::new(a).exists()) => {
+            // In full: the barfoo already running may have been started in another folder.
+            let files: Vec<PathBuf> = args.iter().map(|a| std::path::absolute(a).unwrap_or_else(|_| a.into())).collect();
+            ui::run(&files)
         }
         _ => usage(),
     }

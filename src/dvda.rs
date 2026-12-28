@@ -9,17 +9,17 @@ use std::io::{Read, Seek, SeekFrom};
 const SECTOR: usize = 2048;
 const MLP_SYNC: [u8; 4] = [0xf8, 0x72, 0x6f, 0xbb];
 
-fn be16(d: &[u8], o: usize) -> usize {
+pub(crate) fn be16(d: &[u8], o: usize) -> usize {
     u16::from_be_bytes([d[o], d[o + 1]]) as usize
 }
-fn be32(d: &[u8], o: usize) -> u32 {
+pub(crate) fn be32(d: &[u8], o: usize) -> u32 {
     u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
 }
-fn le32(d: &[u8], o: usize) -> u32 {
+pub(crate) fn le32(d: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
 }
 
-fn read_at(f: &mut File, lsn: u64, sectors: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_at(f: &mut File, lsn: u64, sectors: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; sectors * SECTOR];
     f.seek(SeekFrom::Start(lsn * SECTOR as u64))?;
     f.read_exact(&mut buf)?;
@@ -27,7 +27,7 @@ fn read_at(f: &mut File, lsn: u64, sectors: usize) -> Result<Vec<u8>> {
 }
 
 /// ISO 9660 directory listing: upper-cased name -> (extent, size, is_dir).
-fn list_dir(f: &mut File, extent: u32, size: u32) -> Result<Vec<(String, u32, u32, bool)>> {
+pub(crate) fn list_dir(f: &mut File, extent: u32, size: u32) -> Result<Vec<(String, u32, u32, bool)>> {
     let d = read_at(f, extent as u64, (size as usize).div_ceil(SECTOR).clamp(1, 64))?;
     let (mut o, mut out) = (0, Vec::new());
     while o + 34 <= d.len() {
@@ -682,19 +682,19 @@ impl Reader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A disc image in the temporary folder, removed when the test ends (also when it fails).
-    struct Temp(std::path::PathBuf);
+    pub(crate) struct Temp(std::path::PathBuf);
 
     impl Temp {
-        fn new(tag: &str, data: &[u8]) -> Self {
+        pub(crate) fn new(tag: &str, data: &[u8]) -> Self {
             let p = std::env::temp_dir().join(format!("barfoo-dvda-{tag}-{}.iso", std::process::id()));
             std::fs::write(&p, data).unwrap();
             Temp(p)
         }
-        fn path(&self) -> String {
+        pub(crate) fn path(&self) -> String {
             self.0.to_string_lossy().into_owned()
         }
     }
@@ -725,13 +725,18 @@ mod tests {
     /// An ISO image whose AUDIO_TS holds the files given as (name, size its directory entry
     /// claims, contents), each from a sector of its own after the directories.
     fn image(files: &[(&str, u32, Vec<u8>)]) -> Vec<u8> {
+        image_with("AUDIO_TS", files)
+    }
+
+    /// The same with another folder.
+    pub(crate) fn image_with(folder: &str, files: &[(&str, u32, Vec<u8>)]) -> Vec<u8> {
         let (pvd, root, audio_ts) = (16 * SECTOR, 18u32, 19u32);
         let mut img = vec![0u8; 20 * SECTOR];
         img[pvd] = 1;
         img[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
         img[pvd + 158..pvd + 162].copy_from_slice(&root.to_le_bytes());
         img[pvd + 166..pvd + 170].copy_from_slice(&(SECTOR as u32).to_le_bytes());
-        let r = record("AUDIO_TS", audio_ts, SECTOR as u32, true);
+        let r = record(folder, audio_ts, SECTOR as u32, true);
         img[root as usize * SECTOR..][..r.len()].copy_from_slice(&r);
         let mut dir = Vec::new();
         for (name, size, data) in files {
@@ -827,6 +832,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Asking which versions to add reads the disc itself: what `metabase` keeps of it doesn't tell them,
+    /// and without them every version would be added.
+    #[test]
+    fn versions_are_told_of_a_disc_read_before() {
+        let d = disc("versions", ats_ifo(1, &[(256, &[(0, 1), (2, 3)])]), 4);
+        let kept = crate::isoformat::every(|| crate::decode::probe(&d.path())).unwrap();
+        let (tracks, versions) = crate::decode::probe_versions(&d.path()).unwrap();
+        assert_eq!((kept.len(), tracks.len(), versions.len()), (2, 2, 1));
+        assert!(versions[0].picked && tracks.iter().all(|t| versions[0].has(t.subtrack)));
     }
 
     /// A title count larger than the table's one sector holds: the search pointers stop at

@@ -132,6 +132,18 @@ struct DiscInfo {
     bdplus_handled: u8,
 }
 
+/// libbluray's open file (`struct bd_file_s` in filesystem.h).
+#[repr(C)]
+struct BdFile {
+    internal: *mut c_void,
+    close: unsafe extern "C" fn(*mut BdFile),
+    seek: unsafe extern "C" fn(*mut BdFile, i64, i32) -> i64,
+    tell: unsafe extern "C" fn(*mut BdFile) -> i64,
+    eof: Option<unsafe extern "C" fn(*mut BdFile) -> c_int>,
+    read: unsafe extern "C" fn(*mut BdFile, *mut u8, i64) -> i64,
+    write: Option<unsafe extern "C" fn(*mut BdFile, *const u8, i64) -> i64>,
+}
+
 #[repr(C)]
 struct Bluray {
     _private: [u8; 0],
@@ -151,7 +163,7 @@ extern "C" {
     fn bd_get_disc_info(bd: *mut Bluray) -> *const DiscInfo;
     fn bd_get_meta(bd: *mut Bluray) -> *const MetaDl;
     fn bd_set_debug_mask(mask: u32);
-    fn bd_read_file(bd: *mut Bluray, path: *const c_char, data: *mut *mut c_void, size: *mut i64) -> c_int;
+    fn bd_open_file_dec(bd: *mut Bluray, path: *const c_char) -> *mut BdFile;
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn bd_init() -> *mut Bluray;
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -287,15 +299,26 @@ impl Handle {
         unsafe { CStr::from_ptr(p) }.to_string_lossy().trim().to_string()
     }
 
+    /// A (small) file of the disc. Read into barfoo's own memory: `bd_read_file` hands over
+    /// memory to be released with the C library's `free`, which on Windows ends the program
+    /// at once when barfoo and libbluray's DLL use different C libraries.
     fn read_file(&self, name: &str) -> Option<Vec<u8>> {
         let name = CString::new(name).ok()?;
-        let (mut data, mut size) = (std::ptr::null_mut(), 0i64);
-        if unsafe { bd_read_file(self.0, name.as_ptr(), &mut data, &mut size) } == 0 || data.is_null() {
+        let f = unsafe { bd_open_file_dec(self.0, name.as_ptr()) };
+        if f.is_null() {
             return None;
         }
-        let out = unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) }.to_vec();
-        unsafe { libc::free(data) };
-        Some(out)
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16384];
+        let ok = loop {
+            match unsafe { ((*f).read)(f, buf.as_mut_ptr(), buf.len() as i64) } {
+                0 => break true,
+                n if n < 0 => break false,
+                n => out.extend_from_slice(&buf[..(n as usize).min(buf.len())]),
+            }
+        };
+        unsafe { ((*f).close)(f) };
+        (ok && !out.is_empty()).then_some(out)
     }
 }
 

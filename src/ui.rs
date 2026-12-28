@@ -19,6 +19,9 @@ use std::time::Duration;
 mod actions;
 mod artview;
 mod changes;
+mod channels;
+#[cfg(any(windows, test))]
+mod handover;
 mod search;
 mod dialogs;
 mod isoload;
@@ -26,6 +29,7 @@ mod settings;
 mod lookup;
 mod profiler;
 mod problems;
+mod versions;
 
 /// Called on a right-click in a playlist row: row, widget clicked, position within it.
 type MenuFn = Rc<dyn Fn(u32, &gtk::Widget, f64, f64)>;
@@ -76,9 +80,14 @@ struct Ui {
     seek: gtk::Scale,
     tabs: RefCell<Vec<Tab>>,
     db: RefCell<Db>,
+    /// Saves sorted orders in the background.
+    order: crate::db::OrderSaver,
     player: Player,
     scan_tx: Sender<(i64, Vec<Track>)>,
     scan_rx: Receiver<(i64, Vec<Track>)>,
+    /// Discs being added that have several versions, for asking which to add.
+    offer_tx: Sender<crate::scan::Offer>,
+    offer_rx: Receiver<crate::scan::Offer>,
     /// Playlist id and row of the track being played. The row is another track's once the
     /// playing one has been taken out of the playlist: `playing_track` says which it is.
     playing: Cell<Option<(i64, u32)>>,
@@ -97,6 +106,8 @@ struct Ui {
     /// Set while `output` is refilled, when its selection changes by itself.
     refilling: Cell<bool>,
     gain: gtk::DropDown,
+    /// Volume per channel of the track playing (local PCM output only).
+    channels: Rc<channels::Channels>,
     /// The amp's volume and mute (DLNA output only).
     volume: gtk::Scale,
     mute: gtk::ToggleButton,
@@ -267,6 +278,7 @@ impl Ui {
         self.gain.set_sensitive(c.out == Out::PipeWire);
         self.volume.set_sensitive(c.out == Out::Dlna);
         self.mute.set_sensitive(c.out == Out::Dlna);
+        self.channels.set_available(matches!(c.out, Out::Hdmi | Out::PipeWire));
         if let Some(d) = &c.device {
             self.player.send(Cmd::Renderer(d.clone()));
             self.db.borrow().set_setting("ui.output.device", &d.id);
@@ -469,7 +481,7 @@ impl Ui {
             if paths.is_empty() {
                 return false;
             }
-            ui.scans.borrow_mut().push(crate::scan::spawn(paths, id, ui.scan_tx.clone()));
+            ui.scans.borrow_mut().push(crate::scan::spawn(paths, id, ui.scan_tx.clone(), Some(ui.offer_tx.clone())));
             true
         });
         scroll.add_controller(drop);
@@ -541,10 +553,10 @@ impl Ui {
         let total = paths.len();
         let queue = Arc::new(std::sync::Mutex::new(paths));
         let (tx, rx) = channel::<(String, Vec<Track>)>();
-        // Up to MAX readers; only the first `active` work. The number is tuned as it goes:
-        // more while that makes it faster, fewer when it stops helping.
-        const MAX: usize = 24;
-        let active = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        // Up to MAX readers; only the first `active` work. The number is tuned as it goes.
+        use crate::readers::MAX;
+        let begin = crate::readers::start(queue.lock().unwrap().iter().map(String::as_str));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(begin));
         for n in 0..MAX {
             let (queue, tx, active) = (queue.clone(), tx.clone(), active.clone());
             std::thread::spawn(move || loop {
@@ -573,10 +585,7 @@ impl Ui {
         drop(tx);
         let weak = Rc::downgrade(self);
         let mut done = 0usize;
-        // Tuning: files per second over each 4-second window, compared with the last one.
-        let mut window = (std::time::Instant::now(), 0usize);
-        let mut last_rate = 0.0f64;
-        let mut step: i32 = 1;
+        let mut tuner = crate::readers::Tuner::new();
         let mut rate_shown = 0.0f64;
         glib::timeout_add_local(Duration::from_millis(700), move || {
             let Some(ui) = weak.upgrade() else { return glib::ControlFlow::Break };
@@ -586,7 +595,6 @@ impl Ui {
                 match rx.try_recv() {
                     Ok((p, fresh)) => {
                         done += 1;
-                        window.1 += 1;
                         batch.insert(p, fresh);
                         if batch.len() >= 5000 {
                             break;
@@ -614,19 +622,8 @@ impl Ui {
                 }
                 return glib::ControlFlow::Break;
             }
-            let secs = window.0.elapsed().as_secs_f64();
-            if secs >= 4.0 {
-                let rate = window.1 as f64 / secs;
-                let n = active.load(std::sync::atomic::Ordering::Relaxed) as i32;
-                // Hill-climb: keep going the same way while it helps, turn round when it doesn't.
-                if last_rate > 0.0 && rate < last_rate * 0.97 {
-                    step = -step;
-                }
-                let next = (n + step).clamp(1, MAX as i32);
-                active.store(next as usize, std::sync::atomic::Ordering::Relaxed);
-                last_rate = rate;
+            if let Some(rate) = tuner.update(done, &active) {
                 rate_shown = rate;
-                window = (std::time::Instant::now(), 0);
             }
             let n = active.load(std::sync::atomic::Ordering::Relaxed);
             let speed = if rate_shown > 0.0 { format!(" · {rate_shown:.0} files/s") } else { String::new() };
@@ -984,7 +981,12 @@ impl Ui {
         let add = gio::Menu::new();
         add.append(Some("Add file(s)…"), Some("app.add-files"));
         add.append(Some("Add folder(s)…"), Some("app.add-folder"));
+        add.append(Some("Open playlist file (.m3u, .xml)…"), Some("app.open-m3u"));
         add.append(Some("Clear playlist"), Some("app.clear"));
+        add.append(Some("Clear playlist on close"), Some("app.clear-on-close"));
+        if let Some(a) = self.win.application().and_then(|app| app.lookup_action("clear-on-close")).and_downcast::<gio::SimpleAction>() {
+            a.set_state(&self.db.borrow().clears_on_close(playlist).to_variant());
+        }
         menu.append_section(None, &add);
         let settings = gio::Menu::new();
         settings.append(Some("Settings…"), Some("app.settings"));
@@ -1203,10 +1205,7 @@ impl Ui {
         };
         let mut chosen: Vec<Arc<Track>> = places.iter().map(|&i| rows[i].clone()).collect();
         match how {
-            Sorting::By(key, descending) => chosen.sort_by(|a, b| {
-                let o = crate::sort::compare(key, a, b);
-                if descending { o.reverse() } else { o }
-            }),
+            Sorting::By(key, descending) => crate::sort::sort(key, descending, &mut chosen),
             Sorting::Randomize => crate::sort::shuffle(&mut chosen),
             Sorting::Reverse => chosen.reverse(),
         }
@@ -1215,7 +1214,7 @@ impl Ui {
         }
         let items: Vec<glib::BoxedAnyObject> = rows.iter().cloned().map(glib::BoxedAnyObject::new).collect();
         tab.store.splice(0, n, &items);
-        let _ = self.db.borrow_mut().set_order(&rows.iter().map(|t| t.id).collect::<Vec<_>>());
+        self.order.save(playlist, rows.iter().map(|t| t.id).collect());
         if self.playing.get().is_some_and(|(p, _)| p == playlist) {
             self.sync_queue(tab);
         }
@@ -1247,7 +1246,7 @@ impl Ui {
     fn add_paths(&self, paths: Vec<PathBuf>) {
         let Some(i) = self.current_tab() else { return };
         let id = self.tabs.borrow()[i].id;
-        self.scans.borrow_mut().push(crate::scan::spawn(paths, id, self.scan_tx.clone()));
+        self.scans.borrow_mut().push(crate::scan::spawn(paths, id, self.scan_tx.clone(), Some(self.offer_tx.clone())));
     }
 
     fn pick(self: &Rc<Self>, folders: bool) {
@@ -1265,6 +1264,25 @@ impl Ui {
         } else {
             dialog.open_multiple(Some(&self.win), gio::Cancellable::NONE, done);
         }
+    }
+
+    /// Add what a playlist file names. Add file(s) and dropping one on the window do the same;
+    /// this one shows only playlist files.
+    fn pick_m3u(self: &Rc<Self>) {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Playlist files (.m3u, .m3u8, .xml)"));
+        filter.add_suffix("m3u");
+        filter.add_suffix("m3u8");
+        filter.add_suffix("xml");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        let dialog = gtk::FileDialog::builder().title("Open playlist file").modal(true).filters(&filters).build();
+        let ui = self.clone();
+        dialog.open(Some(&self.win), gio::Cancellable::NONE, move |res| {
+            if let Some(p) = res.ok().and_then(|f| f.path()) {
+                ui.add_paths(vec![p]);
+            }
+        });
     }
 
     fn new_playlist(self: &Rc<Self>) {
@@ -1437,7 +1455,7 @@ impl Ui {
             }
             Call::Add(id, paths) => {
                 self.tab_index(id)?;
-                self.scans.borrow_mut().push(crate::scan::spawn(paths, id, self.scan_tx.clone()));
+                self.scans.borrow_mut().push(crate::scan::spawn(paths, id, self.scan_tx.clone(), None));
                 ok
             }
             Call::Remove(id, ids) => {
@@ -1566,7 +1584,10 @@ impl Ui {
             let _ = req.reply.send(self.remote(req.call));
         }
         self.show_progress();
-        while let Ok((playlist, mut tracks)) = self.scan_rx.try_recv() {
+        // Not all at once when there are thousands: the window has to stay responsive.
+        let until = std::time::Instant::now() + Duration::from_millis(25);
+        while std::time::Instant::now() < until {
+            let Ok((playlist, mut tracks)) = self.scan_rx.try_recv() else { break };
             self.changed();
             let tabs = self.tabs.borrow();
             let Some(tab) = tabs.iter().find(|t| t.id == playlist) else { continue };
@@ -1579,6 +1600,9 @@ impl Ui {
             }
             let items: Vec<glib::BoxedAnyObject> = arcs.into_iter().map(glib::BoxedAnyObject::new).collect();
             tab.store.extend_from_slice(&items);
+        }
+        while let Ok(offer) = self.offer_rx.try_recv() {
+            versions::ask(self, offer);
         }
         let mut last_pos = None;
         while let Ok(ev) = self.player.events.try_recv() {
@@ -1612,6 +1636,7 @@ impl Ui {
                     last_pos = None;
                 }
                 Event::Output(name) => self.status.set_text(&format!("Stopped | output: {name}")),
+                Event::Channels(list) => self.channels.show(list),
                 Event::Phone(p) => *self.phone.borrow_mut() = p,
                 Event::Volume(v, m) => {
                     self.amp_volume.set(Some((v, m)));
@@ -1788,7 +1813,7 @@ fn context_model(read_only: bool) -> gio::Menu {
         ("Sanitize tags…", "app.sanitize"),
         ("Copy name(s)", "app.copy-names"),
     ], &[
-        ("Look up on MusicBrainz…", "app.mb-lookup"),
+        ("Look up tags (MusicBrainz, Discogs or XML)…", "app.mb-lookup"),
     ]]);
     sub("Utilities", &[&[
         ("Optimize file layout", "app.optimize"),
@@ -1802,9 +1827,13 @@ fn context_model(read_only: bool) -> gio::Menu {
     menu
 }
 
-fn build(app: &gtk::Application) {
+/// `only`: there is certainly no other barfoo window, whose playlists these would be too.
+fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
     gtk::Window::set_default_icon_name(APP_ID);
     let db = Db::open().expect("open playlist database");
+    if only {
+        db.window_opens();
+    }
     let win = gtk::ApplicationWindow::builder()
         .application(app)
         .title("barfoo")
@@ -1845,6 +1874,10 @@ fn build(app: &gtk::Application) {
     volume.set_valign(gtk::Align::Center);
     volume.set_margin_end(6);
     toolbar.append(&volume);
+    // One volume per channel of the track playing, for the local outputs.
+    let player = Player::new(crate::config::device(), crate::config::BUFFER_MS);
+    let channels = channels::Channels::new(player.sender(), &db.setting(channels::SETTING).unwrap_or_default());
+    toolbar.append(&channels.button);
     for (icon, action) in [
         ("media-playback-stop-symbolic", "app.stop"),
         ("media-playback-start-symbolic", "app.play"),
@@ -1950,6 +1983,7 @@ fn build(app: &gtk::Application) {
     win.set_child(Some(&root));
 
     let (scan_tx, scan_rx) = channel();
+    let (offer_tx, offer_rx) = channel();
     // Columns chosen last time (ids that still exist), or the default set.
     let db_columns: Option<Vec<String>> = db
         .setting("ui.columns")
@@ -1967,9 +2001,12 @@ fn build(app: &gtk::Application) {
         seek: seek.clone(),
         tabs: RefCell::new(Vec::new()),
         db: RefCell::new(db),
-        player: Player::new(crate::config::device(), crate::config::BUFFER_MS),
+        order: crate::db::OrderSaver::new(),
+        player,
         scan_tx,
         scan_rx,
+        offer_tx,
+        offer_rx,
         playing: Cell::new(None),
         now: RefCell::new(None),
         queue_list: Cell::new(None),
@@ -1981,6 +2018,7 @@ fn build(app: &gtk::Application) {
         outputs: RefCell::new(outputs),
         refilling: Cell::new(false),
         gain: gain.clone(),
+        channels: channels.clone(),
         volume: volume.clone(),
         mute: mute.clone(),
         volume_sync: Cell::new(false),
@@ -2039,8 +2077,24 @@ fn build(app: &gtk::Application) {
         app.set_accels_for_action(&format!("app.{name}"), accel);
     };
     action("add-files", &["<Ctrl>o"], Box::new(|ui| ui.pick(false)));
+    action("open-m3u", &[], Box::new(|ui| ui.pick_m3u()));
     action("search", &["<Ctrl>f"], Box::new(|ui| search::open(ui)));
     action("refresh-playlist", &["F5"], Box::new(|ui| ui.refresh_playlist()));
+    {
+        // Its tick is set when the menu opens (`playlist_menu`).
+        let a = gio::SimpleAction::new_stateful("clear-on-close", None, &false.to_variant());
+        let u = ui.clone();
+        a.connect_activate(move |a, _| {
+            let Some(id) = u.current_tab().map(|i| u.tabs.borrow()[i].id) else { return };
+            let on = !u.db.borrow().clears_on_close(id);
+            let saved = u.db.borrow().set_clears_on_close(id, on);
+            match saved {
+                Ok(()) => a.set_state(&on.to_variant()),
+                Err(e) => eprintln!("barfoo: not saved: {e:#}"),
+            }
+        });
+        app.add_action(&a);
+    }
     {
         let a = gio::SimpleAction::new("art-choose", Some(glib::VariantTy::STRING));
         let u = ui.clone();
@@ -2160,10 +2214,19 @@ fn build(app: &gtk::Application) {
         let g = saved("ui.replaygain").and_then(|v| Gain::from_key(&v)).unwrap_or(Gain::Off);
         gain.set_selected(Gain::ALL.iter().position(|x| *x == g).unwrap_or(0) as u32);
         ui.player.send(Cmd::ReplayGain(g));
+        ui.player.send(Cmd::ChannelGain(ui.channels.initial()));
+        {
+            // Kept for next time once the panel is closed.
+            let u = ui.clone();
+            if let Some(p) = ui.channels.button.popover() {
+                p.connect_closed(move |_| u.db.borrow().set_setting(channels::SETTING, &u.channels.saved()));
+            }
+        }
         gain.set_sensitive(ui.choice().out == Out::PipeWire);
         let dlna = ui.choice().out == Out::Dlna;
         ui.volume.set_sensitive(dlna);
         ui.mute.set_sensitive(dlna);
+        ui.channels.set_available(matches!(ui.choice().out, Out::Hdmi | Out::PipeWire));
         // Slider moves are gathered for 150 ms, so a drag sends a few changes, not dozens.
         let pending: Rc<Cell<Option<u32>>> = Rc::default();
         let u = ui.clone();
@@ -2216,9 +2279,13 @@ fn build(app: &gtk::Application) {
             }
             // The window goes first; the database is tidied after.
             w.set_visible(false);
+            u.order.finish();
             match db.housekeeping() {
                 Ok(done) => eprintln!("barfoo: database: {done}"),
                 Err(e) => eprintln!("barfoo: database housekeeping: {e:#}"),
+            }
+            if only {
+                db.window_closes();
             }
             glib::Propagation::Proceed
         });
@@ -2248,6 +2315,7 @@ fn build(app: &gtk::Application) {
     ui.fill_details();
     win.present();
     ui.resume();
+    ui
 }
 
 const APP_ID: &str = "org.barfoo.Player";
@@ -2292,17 +2360,79 @@ fn install_desktop_entry() {
     }
 }
 
-pub fn run() {
+/// Start the window with these files and folders added ("Open with"). When barfoo is running already,
+/// they go to that one, and its window comes forward.
+pub fn run(files: &[PathBuf]) {
     #[cfg(windows)]
     leave_console();
+    #[cfg(windows)]
+    let (first, flags) = {
+        use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+        // The program just started may come to the front: pass that on to the one running.
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        match handover::begin(&crate::config::data_dir(), files, Duration::from_secs(30)) {
+            Ok(Some(first)) => (Some(first), gio::ApplicationFlags::NON_UNIQUE),
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("barfoo: can't tell whether barfoo is open already: {e}");
+                (None, gio::ApplicationFlags::NON_UNIQUE)
+            }
+        }
+    };
+    #[cfg(windows)]
+    let only = first.is_some();
+    // Elsewhere GTK sees to it that there is one.
+    #[cfg(not(windows))]
+    let (only, flags) = (true, gio::ApplicationFlags::empty());
     #[cfg(not(windows))]
     install_desktop_entry();
-    let app = gtk::Application::builder().application_id(APP_ID).build();
+    let app = gtk::Application::builder().application_id(APP_ID).flags(flags | gio::ApplicationFlags::HANDLES_OPEN).build();
     // Launching barfoo again activates the running copy: bring its window forward rather than
-    // building a second one (which would also open the remote-control port a second time).
-    app.connect_activate(|app| match app.windows().first() {
-        Some(w) => w.present(),
-        None => build(app),
+    // building a second one (which also tried to open the remote-control port twice).
+    let shown: Rc<RefCell<std::rc::Weak<Ui>>> = Rc::default();
+    let show = {
+        let shown = shown.clone();
+        move |app: &gtk::Application| -> Rc<Ui> {
+            let running = shown.borrow().upgrade().filter(|_| !app.windows().is_empty());
+            match running {
+                Some(ui) => {
+                    ui.win.present();
+                    ui
+                }
+                None => {
+                    let ui = build(app, only);
+                    shown.replace(Rc::downgrade(&ui));
+                    ui
+                }
+            }
+        }
+    };
+    let s = show.clone();
+    app.connect_activate(move |app| {
+        s(app);
     });
-    app.run_with_args::<&str>(&[]);
+    app.connect_open(move |app, files, _| {
+        show(app).add_paths(files.iter().filter_map(|f| f.path()).collect());
+    });
+    // Windows: with the files of the others that are being opened just now.
+    #[cfg(windows)]
+    let files: &[PathBuf] = {
+        let mut arriving = handover::Arriving::new(files);
+        let shown = shown.clone();
+        glib::timeout_add_local(Duration::from_millis(100), move || {
+            // Closing: left for the next barfoo.
+            let Some(ui) = shown.borrow().upgrade().filter(|ui| ui.win.is_visible()) else { return glib::ControlFlow::Continue };
+            if let Some(files) = first.as_ref().and_then(|f| f.take()) {
+                ui.win.present();
+                arriving.add(files);
+            }
+            if let Some(files) = arriving.ready() {
+                ui.add_paths(files);
+            }
+            glib::ControlFlow::Continue
+        });
+        &[]
+    };
+    let args: Vec<String> = std::iter::once("barfoo".to_string()).chain(files.iter().map(|f| f.to_string_lossy().into_owned())).collect();
+    app.run_with_args(&args);
 }

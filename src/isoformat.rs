@@ -8,6 +8,7 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -102,6 +103,8 @@ impl Format {
 pub struct Prefs {
     /// List every version of each disc, ignoring the lists.
     pub all: bool,
+    /// With `all`: the lossy copies of a Blu-ray's lossless streams too.
+    pub lossy: bool,
     /// List the best stereo version as well as the best multichannel one.
     pub both: bool,
     /// Format labels, best first.
@@ -110,7 +113,10 @@ pub struct Prefs {
 }
 
 pub const KEY_ALL: &str = "iso.all";
+pub const KEY_LOSSY: &str = "iso.lossy";
 pub const KEY_BOTH: &str = "iso.both";
+/// Ask which versions to add ("0": don't).
+pub const KEY_ASK: &str = "iso.ask";
 pub const KEY_MULTI: &str = "iso.multi";
 pub const KEY_STEREO: &str = "iso.stereo";
 /// The Android app's single list (multi-channel and stereo together): where each kind sits.
@@ -119,6 +125,7 @@ pub const KEY_ORDER: &str = "iso.order";
 pub const KEY_KNOWN: &str = "iso.known";
 
 static PREFS: RwLock<Option<Prefs>> = RwLock::new(None);
+static ASK: AtomicBool = AtomicBool::new(true);
 /// Formats seen (labels), and how many disc versions in each, since barfoo started.
 static KNOWN: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
 static COUNTS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
@@ -142,16 +149,35 @@ pub fn load() {
     let Some(c) = db() else { return };
     let p = Prefs {
         all: setting(&c, KEY_ALL).as_deref() == Some("1"),
+        lossy: setting(&c, KEY_LOSSY).as_deref() == Some("1"),
         both: setting(&c, KEY_BOTH).as_deref() == Some("1"),
         multi: lines(setting(&c, KEY_MULTI)),
         stereo: lines(setting(&c, KEY_STEREO)),
     };
     *PREFS.write().unwrap() = Some(p);
+    ASK.store(setting(&c, KEY_ASK).as_deref() != Some("0"), Ordering::Relaxed);
     *KNOWN.lock().unwrap() = Some(lines(setting(&c, KEY_KNOWN)).into_iter().collect());
 }
 
 pub fn prefs() -> Prefs {
     PREFS.read().unwrap().clone().unwrap_or_default()
+}
+
+/// Does the window ask which versions of a disc to add? (The setting itself; see `asking`.)
+pub fn ask() -> bool {
+    ASK.load(Ordering::Relaxed)
+}
+
+pub fn save_ask(on: bool) {
+    if let Some(c) = db() {
+        let _ = c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)", rusqlite::params![KEY_ASK, if on { "1" } else { "0" }]);
+    }
+    ASK.store(on, Ordering::Relaxed);
+}
+
+/// Is there anything to ask: not when every version is wanted anyway.
+pub fn asking() -> bool {
+    ask() && !prefs().all
 }
 
 pub fn set_prefs(p: Prefs) {
@@ -182,6 +208,8 @@ pub fn save_combined(all: bool, both: bool, order: Vec<String>) {
     let kind = |l: &String, multi: bool| Format::parse(l).is_some_and(|f| f.multichannel() == multi);
     let p = Prefs {
         all,
+        // The app doesn't show it.
+        lossy: prefs().lossy,
         both,
         multi: order.iter().filter(|l| kind(l, true)).cloned().collect(),
         stereo: order.iter().filter(|l| kind(l, false)).cloned().collect(),
@@ -199,6 +227,7 @@ pub fn save(p: Prefs) {
             let _ = c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)", rusqlite::params![k, v]);
         };
         set(KEY_ALL, if p.all { "1" } else { "0" });
+        set(KEY_LOSSY, if p.lossy { "1" } else { "0" });
         set(KEY_BOTH, if p.both { "1" } else { "0" });
         set(KEY_MULTI, &p.multi.join("\n"));
         set(KEY_STEREO, &p.stereo.join("\n"));
@@ -221,8 +250,18 @@ pub fn counts() -> BTreeMap<String, usize> {
     COUNTS.lock().unwrap().clone()
 }
 
+thread_local! {
+    static NOTED: std::cell::RefCell<Vec<Format>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The formats noted on this thread since the last call.
+pub fn take_noted() -> Vec<Format> {
+    NOTED.with(|n| std::mem::take(&mut *n.borrow_mut()))
+}
+
 /// Formats a disc offers: remembered (and saved, when new) so the lists can show them.
 pub fn note(formats: &[Format]) {
+    NOTED.with(|n| n.borrow_mut().extend_from_slice(formats));
     let mut counts = COUNTS.lock().unwrap();
     for f in formats {
         *counts.entry(f.label()).or_default() += 1;
@@ -301,13 +340,103 @@ pub fn every<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Is a disc being read by `every`, rather than listed for a playlist?
+pub fn reading_every() -> bool {
+    EVERY.with(|e| e.get())
+}
+
+/// Are the lossy copies of lossless streams listed too: when a disc is read by `every`, or when the user
+/// wants them along with all tracks?
+pub fn listing_copies() -> bool {
+    let p = prefs();
+    reading_every() || (p.all && p.lossy)
+}
+
+/// One version of a disc's music, as offered when the disc is added.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Version {
+    /// Its songs' subtrack numbers: `count` of them from `first`.
+    pub first: u32,
+    pub count: u32,
+    pub seconds: f64,
+    pub format: Format,
+    /// The stream's language ("eng"), where the disc says.
+    pub lang: String,
+    /// Which of the disc's programmes (Blu-ray playlist, DVD title) it belongs to, from 1.
+    pub programme: usize,
+    /// ISO Track Loading would have picked it.
+    pub picked: bool,
+}
+
+impl Version {
+    pub fn has(&self, subtrack: u32) -> bool {
+        (self.first..self.first + self.count).contains(&subtrack)
+    }
+
+    fn layout(&self) -> (u8, u8) {
+        (self.format.main, self.format.lfe)
+    }
+}
+
+thread_local! {
+    static OFFERED: std::cell::RefCell<Vec<Version>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The versions of the disc just read on this thread (called while it is read).
+pub fn offer(versions: Vec<Version>) {
+    OFFERED.with(|o| *o.borrow_mut() = versions);
+}
+
+pub fn take_offer() -> Vec<Version> {
+    OFFERED.with(|o| std::mem::take(&mut *o.borrow_mut()))
+}
+
+/// What ISO Track Loading picks.
+pub fn usual(versions: &[Version]) -> Vec<usize> {
+    (0..versions.len()).filter(|&i| versions[i].picked).collect()
+}
+
+/// The choice made for one disc carried over to another: the same formats, or where it lacks
+/// one, its best version with the same channels. Choices of one format in several programmes go to
+/// as many, the first with a match; otherwise only the first counts, so bonus material isn't added
+/// unseen. With no match at all, the usual pick.
+pub fn like(chosen: &[Version], versions: &[Version]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut taken: Vec<(&Version, usize)> = Vec::new();
+    for c in chosen {
+        let same = |i: &usize| versions[*i].format == c.format;
+        let close = |i: &usize| versions[*i].layout() == c.layout();
+        // Not one taken for a choice of the same format, and in the same programme as that or not, as here.
+        let free = |i: &usize| {
+            taken.iter().filter(|(t, _)| t.format == c.format).all(|&(t, j)| *i != j && (t.programme == c.programme) == (versions[*i].programme == versions[j].programme))
+        };
+        let all = 0..versions.len();
+        let hit = if all.clone().any(|i| same(&i)) {
+            all.filter(same).find(free)
+        } else {
+            all.filter(close).filter(free).min_by_key(|&i| (versions[i].programme, versions[i].format.default_key(), i))
+        };
+        if let Some(i) = hit {
+            taken.push((c, i));
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+    }
+    if out.is_empty() {
+        return usual(versions);
+    }
+    out.sort();
+    out
+}
+
 pub fn choose_with(p: &Prefs, versions: &[Format]) -> Vec<usize> {
     let multi = best_of(p, versions, true);
     let stereo = if p.both || multi.is_none() { best_of(p, versions, false) } else { None };
     multi.into_iter().chain(stereo).collect()
 }
 
-/// The disc images in the playlists (SACD and DVD-Audio ISOs, Blu-ray ISOs and folders).
+/// The disc images in the playlists (SACD and DVD ISOs, Blu-ray ISOs and folders).
 pub fn library_discs() -> Vec<String> {
     let Some(c) = db() else { return Vec::new() };
     let Ok(mut st) = c.prepare("SELECT DISTINCT path FROM tracks WHERE subtrack > 0 ORDER BY path") else { return Vec::new() };
@@ -353,6 +482,31 @@ mod tests {
         assert_eq!(Format::layout_of(6), (5, 1));
         assert!(!f("PCM / 24bit / 96kHz / 2.0").multichannel());
         assert!(f("PCM / 24bit / 48kHz / 2.1").multichannel());
+    }
+
+    #[test]
+    fn same_choice_for_the_next_disc() {
+        let v = |label: &str, programme, picked| Version { first: 1, count: 1, seconds: 60.0, format: f(label), lang: String::new(), programme, picked };
+        let chosen = [v("TrueHD / 24bit / 96kHz / 5.1", 1, true)];
+        // The same format, wherever it is; else the same channels, lossless first; else the usual.
+        let a = [v("PCM / 24bit / 96kHz / 2.0", 1, false), v("TrueHD / 24bit / 96kHz / 5.1", 1, true)];
+        assert_eq!(like(&chosen, &a), [1]);
+        let b = [v("AC-3 / lossy / 48kHz / 5.1", 1, false), v("DTS-HD MA / 24bit / 48kHz / 5.1", 1, false), v("PCM / 24bit / 96kHz / 7.1", 1, true)];
+        assert_eq!(like(&chosen, &b), [1]);
+        let c = [v("PCM / 16bit / 48kHz / 2.0", 1, true), v("PCM / 24bit / 96kHz / 7.1", 2, false)];
+        assert_eq!(like(&chosen, &c), [0]);
+        assert_eq!(like(&[chosen[0].clone(), chosen[0].clone()], &a), [1]);
+        // An album in two titles, each with a stereo version too: both titles, on the next disc as well.
+        let (ac3, dts, pcm) = ("AC-3 / lossy / 48kHz / 5.1", "DTS / lossy / 48kHz / 5.1", "PCM / 16bit / 48kHz / 2.0");
+        let two = [v(ac3, 1, true), v(ac3, 2, true)];
+        assert_eq!(like(&two, &[v(ac3, 1, true), v(pcm, 1, false), v(ac3, 2, true), v(pcm, 2, false)]), [0, 2]);
+        // No version of a title twice in its place, and no second title for a second stream of one.
+        assert_eq!(like(&two, &[v(ac3, 1, true), v(dts, 1, false)]), [0]);
+        let dtses = [v(dts, 1, true), v("DTS-HD MA / 24bit / 48kHz / 5.1", 1, false), v(dts, 2, true)];
+        assert_eq!(like(&two, &dtses), [1, 2]);
+        assert_eq!(like(&[v(ac3, 1, true), v(ac3, 1, false)], &[v(ac3, 1, true), v(ac3, 2, true)]), [0]);
+        assert_eq!(like(&[v(ac3, 1, true), v(ac3, 1, false)], &[v(ac3, 1, true), v(ac3, 1, false)]), [0, 1]);
+        assert!(v("PCM / 16bit / 48kHz / 2.0", 1, true).has(1) && !v("PCM / 16bit / 48kHz / 2.0", 1, true).has(2));
     }
 
     #[test]

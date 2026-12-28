@@ -381,7 +381,7 @@ pub fn survey(progress: &dyn Fn(usize) -> bool) -> Result<Vec<Group>> {
     }
     if tracks.is_empty() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let scan = crate::scan::spawn(crate::config::library(), (), tx);
+        let scan = crate::scan::spawn(crate::config::library(), (), tx, None);
         loop {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok((_, batch)) => tracks.extend(batch),

@@ -133,7 +133,7 @@ fun SettingsScreen(remote: Remote, sources: () -> Unit, iso: () -> Unit, test: (
             PlainButton(onClick = {
                 threaded = !threaded
                 Engine.saveThreaded(context, threaded)
-            }) { Text("Threaded playback: " + if (threaded) "On" else "Off", style = MaterialTheme.typography.titleMedium) }
+            }) { Text("DSD Threaded Playback: " + if (threaded) "On" else "Off", style = MaterialTheme.typography.titleMedium) }
             Text("Shares the heavy work of DSD out over up to four cores, from the next track. It sounds the same either way, but some devices are too slow for it on one core.", Modifier.padding(start = 12.dp), style = MaterialTheme.typography.bodySmall)
         }
         HorizontalDivider()

@@ -432,7 +432,7 @@ fn iso_set(body: &Value) -> Reply {
     if body["order"].is_array() {
         crate::isoformat::save_combined(all, both, list("order"));
     } else {
-        crate::isoformat::save(crate::isoformat::Prefs { all, both, multi: list("multi"), stereo: list("stereo") });
+        crate::isoformat::save(crate::isoformat::Prefs { all, lossy: crate::isoformat::prefs().lossy, both, multi: list("multi"), stereo: list("stereo") });
     }
     Ok(iso_json())
 }
@@ -639,7 +639,7 @@ pub fn run_headless() -> anyhow::Result<()> {
                 Event::Position(p) => h.position = p,
                 Event::Paused(p) => h.paused = p,
                 Event::Stopped => (h.now, h.index, h.position, h.paused) = (None, None, 0.0, false),
-                Event::Output(_) => {}
+                Event::Output(_) | Event::Channels(_) => {}
                 Event::Volume(v, m) => h.volume = Some((v, m)),
                 Event::Phone(p) => h.phone = p,
                 Event::Error(e) => {
@@ -759,7 +759,7 @@ impl Headless {
             }
             Call::Add(id, paths) => {
                 let (tx, rx) = channel();
-                crate::scan::spawn(paths, id, tx);
+                crate::scan::spawn(paths, id, tx, None);
                 self.adding += 1;
                 pass_on(rx, &self.wake, |(id, tracks)| Wake::Scanned(id, tracks), Some(Wake::Added));
                 return ok;
