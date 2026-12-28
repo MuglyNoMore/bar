@@ -1,8 +1,8 @@
 //! Blu-ray discs (ISO images, or a folder holding BDMV/), read with libbluray: which playlists
 //! hold the music, their chapters (the songs) and audio streams. The audio itself is demuxed
-//! by FFmpeg through its `bluray:` protocol, which uses libbluray too. An ISO on an SMB share
-//! (Android) is read block by block through `bd_open_stream`, and FFmpeg reads its playlist
-//! from barfoo (`BdStream`) instead.
+//! by FFmpeg through its `bluray:` protocol, which uses libbluray too. An ISO on an SMB or NFS
+//! share (Android) is read block by block through `bd_open_stream`, and FFmpeg reads its
+//! playlist from barfoo (`BdStream`) instead.
 //!
 //! A barfoo track is one chapter of one audio stream of one playlist; its subtrack number is
 //! `playlist·4000 + stream·100 + chapter` (stream counted from 0 in the playlist's audio
@@ -363,6 +363,15 @@ impl Title {
         clip.map(|c| c.in_time - c.start).unwrap_or(0.0)
     }
 
+    /// From where on the sound at `secs` was encoded in one go: the start of its clip, or of an
+    /// earlier one whose timestamps go on in it. A clip encoded by itself owes nothing to the one
+    /// before, whose last packet may reach past the junction.
+    pub fn encoded_from(&self, secs: f64) -> f64 {
+        let offset = self.offset_at(secs);
+        let before = self.clips.iter().rev().skip_while(|c| c.start > secs + 0.001);
+        before.take_while(|c| (c.in_time - c.start - offset).abs() < 0.001).last().map_or(0.0, |c| c.start)
+    }
+
     /// Songs: the chapters, with a stub of under two seconds at the end folded into the one
     /// before. A playlist without chapters is one song. At most 99 (the subtrack numbering).
     pub fn songs(&self) -> Vec<(f64, f64)> {
@@ -424,6 +433,10 @@ pub fn is_bluray(path: &str) -> bool {
         return known;
     }
     let yes = Handle::open(path).is_ok();
+    // An image that can't be reached now (its share isn't mounted, say) may be one after all.
+    if !yes && crate::vfs::File::open(path).is_err() {
+        return false;
+    }
     KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_string(), yes);
     yes
 }
@@ -531,7 +544,7 @@ impl Seeker {
     /// The byte position to read from for `secs` (an entry point at or before it), and the
     /// timestamp offset there.
     pub fn locate(&mut self, secs: f64) -> Result<(i64, f64)> {
-        let pos = unsafe { bd_seek_time(self.bd.0, (secs.max(0.0) * 90000.0) as u64) };
+        let pos = unsafe { bd_seek_time(self.bd.0, (secs.max(0.0) * 90000.0).round() as u64) };
         if pos < 0 {
             bail!("seek failed");
         }
@@ -584,6 +597,14 @@ impl std::io::Seek for BdStream {
     }
 }
 
+fn options(playlist: u32) -> ffmpeg_next::Dictionary<'static> {
+    let mut opts = ffmpeg_next::Dictionary::new();
+    opts.set("playlist", &playlist.to_string());
+    // A clip whose times are lower than the first one's isn't one whose clock has run over.
+    opts.set("correct_ts_overflow", "0");
+    opts
+}
+
 /// FFmpeg input on one playlist of a disc (all its streams).
 pub fn ffmpeg_input(path: &str, playlist: u32) -> Result<ffmpeg_next::format::context::Input> {
     if crate::vfs::is_remote(path) {
@@ -594,11 +615,9 @@ pub fn ffmpeg_input(path: &str, playlist: u32) -> Result<ffmpeg_next::format::co
             bail!("playlist {playlist:05} can't be selected");
         }
         let io = ffmpeg_next::format::context::StreamIo::from_read_seek(BdStream(bd)).map_err(|e| anyhow!("open {path}: {e}"))?;
-        return ffmpeg_next::format::input_from_stream(io, None, None).map_err(|e| anyhow!("open {path}: {e}"));
+        return ffmpeg_next::format::input_from_stream(io, None, Some(options(playlist))).map_err(|e| anyhow!("open {path}: {e}"));
     }
-    let mut opts = ffmpeg_next::Dictionary::new();
-    opts.set("playlist", &playlist.to_string());
-    ffmpeg_next::format::input_with_dictionary(&url(path), opts).map_err(|e| anyhow!("open {path}: {e}"))
+    ffmpeg_next::format::input_with_dictionary(&url(path), options(playlist)).map_err(|e| anyhow!("open {path}: {e}"))
 }
 
 /// FFmpeg input on one playlist, and the stream carrying one of its audio streams (by PID;
@@ -621,7 +640,19 @@ pub fn open_input(path: &str, playlist: u32, pid: u16) -> Result<(ffmpeg_next::f
 
 #[cfg(test)]
 mod tests {
-    use super::encryption_reason;
+    use super::{encryption_reason, Clip, Title};
+
+    #[test]
+    fn clips_encoded_by_themselves() {
+        let clip = |start, in_time| Clip { start, in_time, id: String::new() };
+        // The third goes on where the second ends, the others begin anew.
+        let clips = vec![clip(0.0, 600.0), clip(100.0, 600.0), clip(150.0, 650.0), clip(300.0, 600.0)];
+        let t = Title { playlist: 0, duration: 400.0, clips, chapters: vec![], audio: vec![] };
+        let from = [(0.0, 0.0), (99.0, 0.0), (100.0, 100.0), (149.0, 100.0), (150.0, 100.0), (299.0, 100.0), (300.0, 300.0), (399.0, 300.0)];
+        for (secs, start) in from {
+            assert_eq!(t.encoded_from(secs), start, "{secs}");
+        }
+    }
 
     #[test]
     fn encryption_reasons() {

@@ -24,19 +24,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
  * Plays barfoo's phone output on this phone. A foreground service, so it keeps playing with
- * the screen off or the app in the background: it holds a CPU wake lock (through the
- * MediaPlayer) and a Wi-Fi lock while it plays.
+ * the screen off or the app in the background: it holds a CPU wake lock and a
+ * Wi-Fi lock while it plays.
  *
- * barfoo decides what plays. The service reads the player's state every half second, loads
- * each new stream it names for this app, follows pause, and reports its position and the end
- * of each track, which is when barfoo moves on to the next one.
+ * barfoo decides what plays. The service reads the player's state every half second (every two
+ * with the screen off, and at once after telling it something), loads each new stream it names
+ * for this app, follows pause, and reports its position and the end of each track, which is
+ * when barfoo moves on to the next one.
  */
 class PhonePlayback : Service() {
     companion object {
@@ -45,6 +48,10 @@ class PhonePlayback : Service() {
         private const val ACTION_TOGGLE = "org.barfoo.remote.TOGGLE"
         private const val ACTION_NEXT = "org.barfoo.remote.NEXT"
         private const val ACTION_STOP = "org.barfoo.remote.STOP"
+
+        /** Milliseconds between looks at the player's state, by whether the screen is on. */
+        private const val LOOK_ON = 500L
+        private const val LOOK_OFF = 2000L
 
         /** Whether the service is running, for the screen to know. */
         @Volatile var running = false
@@ -70,6 +77,8 @@ class PhonePlayback : Service() {
     private var player: Player? = null
     private var api: Api? = null
     private var loop: Job? = null
+    /** Has [follow] look again without waiting. */
+    private val look = Channel<Unit>(Channel.CONFLATED)
     private lateinit var me: String
 
     private var mp: MediaPlayer? = null
@@ -82,12 +91,14 @@ class PhonePlayback : Service() {
     private var wantPaused = false
 
     private var wifi: WifiManager.WifiLock? = null
+    /** Between tracks too, when no MediaPlayer holds one. */
+    private var wake: PowerManager.WakeLock? = null
     private var focus: AudioFocusRequest? = null
 
     /** Headphones pulled out: pause, as every player does. */
     private val noisy = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (mp?.isPlaying == true) send { it.pause() }
+            pauseHere()
         }
     }
 
@@ -137,7 +148,19 @@ class PhonePlayback : Service() {
     /** Ask barfoo to do something (pause, next...), off the main thread. */
     private fun send(block: (Api) -> Unit) {
         val a = api ?: return
-        scope.launch { runCatching { withContext(Dispatchers.IO) { block(a) } } }
+        scope.launch {
+            runCatching { withContext(Dispatchers.IO) { block(a) } }
+            look.trySend(Unit)
+        }
+    }
+
+    /** Silent at once, and then in barfoo, so everything shows it. */
+    private fun pauseHere() {
+        val m = mp ?: return
+        if (!prepared || !m.isPlaying) return
+        m.pause()
+        wantPaused = true
+        send { it.pause() }
     }
 
     private suspend fun follow() {
@@ -148,7 +171,7 @@ class PhonePlayback : Service() {
                 withContext(Dispatchers.IO) { a.status() }.also { lost = 0 }
             } catch (e: Exception) {
                 if (lost == 0) Log.w("barfoo", "no answer from ${player?.host}: $e")
-                // A minute without an answer: barfoo has gone, so stop.
+                // 120 tries without an answer (a minute or more): barfoo has gone, so stop.
                 if (++lost >= 120) return quit()
                 delay(500)
                 continue
@@ -168,7 +191,8 @@ class PhonePlayback : Service() {
                 keepUp(s)
                 report(a)
             }
-            delay(500)
+            val on = getSystemService(PowerManager::class.java).isInteractive
+            withTimeoutOrNull(if (on) LOOK_ON else LOOK_OFF) { look.receive() }
         }
     }
 
@@ -198,7 +222,6 @@ class PhonePlayback : Service() {
             setAudioAttributes(
                 AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
             )
-            setWakeMode(this@PhonePlayback, PowerManager.PARTIAL_WAKE_LOCK)
             setOnPreparedListener { p ->
                 if (stream?.gen != st.gen) return@setOnPreparedListener
                 prepared = true
@@ -220,7 +243,16 @@ class PhonePlayback : Service() {
     private fun finished(st: Stream, state: String) {
         if (ended == st.gen || stream?.gen != st.gen) return
         ended = st.gen
-        send { it.report(me, st.gen, position(), state) }
+        val at = position()
+        val a = api ?: return
+        // Until barfoo has heard it, or it no longer matters: without it the next track never comes.
+        scope.launch {
+            while (stream?.gen == st.gen) {
+                if (runCatching { withContext(Dispatchers.IO) { a.report(me, st.gen, at, state) } }.isSuccess) break
+                delay(1000)
+            }
+            look.trySend(Unit)
+        }
     }
 
     /** Follow barfoo's pause state, and keep the notification up to date. */
@@ -228,7 +260,10 @@ class PhonePlayback : Service() {
         val m = mp ?: return
         if (prepared && ended != stream?.gen) {
             if (wantPaused && m.isPlaying) m.pause()
-            if (!wantPaused && !m.isPlaying) m.start()
+            if (!wantPaused && !m.isPlaying) {
+                acquire()
+                m.start()
+            }
         }
         showNote(title, artist.ifEmpty { s.info }, playing = !wantPaused)
     }
@@ -255,8 +290,14 @@ class PhonePlayback : Service() {
         return if (st.seekable) inStream else st.start + inStream
     }
 
-    /** Keep Wi-Fi awake and hold audio focus while something plays. */
+    /** Keep the CPU and Wi-Fi awake and hold audio focus while something plays. */
     private fun acquire() {
+        if (wake == null) {
+            wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "barfoo:playback").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
         if (wifi == null) {
             val wm = applicationContext.getSystemService(WifiManager::class.java)
             @Suppress("DEPRECATION")
@@ -270,10 +311,10 @@ class PhonePlayback : Service() {
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
                 .setOnAudioFocusChangeListener { change ->
-                    // A call or another player: pause in barfoo, so everything shows it.
-                    if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                        if (mp?.isPlaying == true) send { it.pause() }
-                    }
+                    // A call or another player.
+                    if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) pauseHere()
+                    // Lost for good: to be asked for again when playing goes on.
+                    if (change == AudioManager.AUDIOFOCUS_LOSS) focus = null
                 }
                 .build()
             am.requestAudioFocus(req)
@@ -288,6 +329,8 @@ class PhonePlayback : Service() {
         stream = null
         wifi?.release()
         wifi = null
+        wake?.release()
+        wake = null
         focus?.let { getSystemService(AudioManager::class.java).abandonAudioFocusRequest(it) }
         focus = null
     }
@@ -325,6 +368,7 @@ class PhonePlayback : Service() {
     }
 
     private fun goForeground() {
+        shown = null
         val n = note(title, "Playing on this phone")
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTE, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)

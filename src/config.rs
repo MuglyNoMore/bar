@@ -1,9 +1,8 @@
 //! Configuration. Choices that depend on the machine and the network (the music folders, the
 //! ALSA device, the DLNA renderer) are set in the Settings window (right-click > Settings)
 //! and kept in `$XDG_CONFIG_HOME/barfoo/config` (normally `~/.config/barfoo/config`; on Windows
-//! `%APPDATA%\barfoo\config`), one
-//! `key = value` per line. Environment variables override them: BARFOO_LIBRARY,
-//! BARFOO_DEVICE, BARFOO_RENDERER. The rest of the settings below are fixed: change them here
+//! `%APPDATA%\barfoo\config`), one `key = value` per line. Environment variables override them:
+//! BARFOO_LIBRARY, BARFOO_DEVICE, BARFOO_RENDERER, BARFOO_ATMOS. The rest of the settings below are fixed: change them here
 //! and rebuild.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
@@ -18,16 +17,15 @@ pub const BUFFER_MS: u32 = 500;
 /// false = always decode.
 pub const PASSTHROUGH: bool = true;
 
-
 /// TCP port barfoo serves tracks to the renderer on (must be reachable from the renderer).
 pub const DLNA_PORT: u16 = 8973;
 
 /// Highest PCM rate sent over DLNA. Faster material is divided down by a whole number to fit
-/// (renderers tested so far are silent above 192 kHz). HDMI output is never resampled.
+/// (a Sony TA-AN1000 is silent above 192 kHz). HDMI output is never resampled.
 pub const DLNA_MAX_RATE: u32 = 192_000;
 
-/// Over DLNA, send SACD ISO tracks and DST-compressed DFF files as native DSD (unpacked and
-/// packaged as DSF on the fly) instead of converting them to PCM.
+/// Over DLNA, send SACD ISO tracks, DST-compressed DFF files and DSD64 in WavPack as native DSD
+/// (unpacked and packaged as DSF on the fly) instead of converting them to PCM.
 pub const DLNA_NATIVE_DSD: bool = true;
 
 /// PCM rate for DSD sources (DSD64 and up, 44.1 kHz family; the 48 kHz family gets 192000).
@@ -39,7 +37,8 @@ pub const DSD_GAIN_DB: f64 = 0.0;
 
 /// ALSA device for the System output: PipeWire's ALSA plugin, which hands the stream to
 /// PipeWire to convert for whatever the desktop's sink is. On Windows, its default
-/// device through its mixer (the device name "default" is the same one, used exclusively).
+/// device through its mixer (the device name "default" is the same one, used exclusively). On
+/// Android, AAudio's shared stream.
 pub const PIPEWIRE_DEVICE: &str = if cfg!(windows) { "system" } else { "pipewire" };
 
 /// Port of the remote-control API used by the companion app (advertised over mDNS).
@@ -77,7 +76,7 @@ pub struct Settings {
     pub library: Vec<String>,
     /// ALSA device. Empty: the HDMI output whose ELD advertises the most capability.
     pub device: String,
-    /// DLNA renderer name or model: the one last chosen as the output. Empty: the first found.
+    /// DLNA renderer name or model: the one last chosen as the output in the window. Empty: the first found.
     pub dlna_renderer: String,
     /// The renderers found by searching the network, each offered as an output.
     pub dlna_devices: Vec<crate::dlna::Device>,
@@ -88,30 +87,40 @@ pub struct Settings {
     pub smb_logins: Vec<(String, String, String)>,
     /// NFS exports read by barfoo itself (Android): `//server/export`.
     pub nfs_exports: Vec<String>,
+    /// What Dolby Atmos in TrueHD is rendered for, as in `atmos::LAYOUTS`. Empty: it isn't, and the
+    /// stream's ordinary channels are played.
+    pub atmos: String,
+    /// Playing a track keeps to one thread, instead of sharing heavy work out over several.
+    pub one_thread: bool,
 }
 
 impl Settings {
     fn from_text(text: &str) -> Self {
         let mut s = Settings::default();
-        for (k, v) in parse(text) {
+        for (k, raw) in parse(text) {
+            let v = raw.trim_end().to_string();
             match k.as_str() {
                 "library" if !v.is_empty() => s.library.push(v),
                 "device" => s.device = v,
                 "dlna_renderer" => s.dlna_renderer = v,
+                "atmos" if crate::atmos::known(&v) => s.atmos = v,
+                "threaded" => s.one_thread = is_off(&v),
                 "nfs_export" if !v.is_empty() => s.nfs_exports.push(v),
+                // These end in a field that may be empty or end in a space (a password, a
+                // name): split as written, before anything is trimmed from the end.
                 "smb_login" => {
-                    let mut f = v.splitn(3, " | ");
+                    let mut f = raw.splitn(3, " | ");
                     if let (Some(share), Some(user), Some(pw)) = (f.next(), f.next(), f.next()) {
                         s.smb_logins.push((share.into(), user.into(), pw.into()));
                     }
                 }
                 "dlna_device" => {
-                    if let Some((id, name)) = v.split_once(" | ") {
+                    if let Some((id, name)) = raw.split_once(" | ") {
                         s.dlna_devices.push(crate::dlna::Device { id: id.into(), name: name.into() });
                     }
                 }
                 "dlna_name" => {
-                    if let Some((id, name)) = v.split_once(" | ") {
+                    if let Some((id, name)) = raw.split_once(" | ") {
                         s.dlna_names.push((id.into(), name.into()));
                     }
                 }
@@ -131,6 +140,12 @@ impl Settings {
         }
         if !self.dlna_renderer.is_empty() {
             t += &format!("dlna_renderer = {}\n", self.dlna_renderer);
+        }
+        if !self.atmos.is_empty() {
+            t += &format!("atmos = {}\n", self.atmos);
+        }
+        if self.one_thread {
+            t += "threaded = off\n";
         }
         // Ids and names come from the network: nothing in them may start a line of its own.
         let pair = |id: &str, name: &str| format!("{id} | {name}").replace(|c: char| c.is_control(), " ");
@@ -157,9 +172,9 @@ pub fn settings() -> Settings {
     if let Some(s) = SETTINGS.read().unwrap().as_ref() {
         return s.clone();
     }
-    let s = std::fs::read_to_string(path()).map(|t| Settings::from_text(&t)).unwrap_or_default();
-    *SETTINGS.write().unwrap() = Some(s.clone());
-    s
+    // Locked while reading, so that an older text can't replace what `save` puts here meanwhile.
+    let mut kept = SETTINGS.write().unwrap();
+    kept.get_or_insert_with(|| std::fs::read_to_string(path()).map(|t| Settings::from_text(&t)).unwrap_or_default()).clone()
 }
 
 /// Read the settings file again the next time they are asked for (another program, the
@@ -182,16 +197,47 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
     Ok(())
 }
 
+thread_local! {
+    static ATMOS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What Atmos is to be rendered for; empty when it isn't.
+pub fn atmos() -> String {
+    if let Some(a) = ATMOS.with_borrow(Clone::clone) {
+        return a;
+    }
+    overridden("BARFOO_ATMOS").filter(|a| a.is_empty() || crate::atmos::known(a)).unwrap_or_else(|| settings().atmos)
+}
+
+/// Do something with this instead of the setting, on this thread.
+pub fn with_atmos<T>(layout: &str, f: impl FnOnce() -> T) -> T {
+    let before = ATMOS.replace(Some(layout.to_string()));
+    let result = f();
+    ATMOS.set(before);
+    result
+}
+
+/// Whether playing a track may use several threads.
+pub fn threaded() -> bool {
+    overridden("BARFOO_THREADED").map_or_else(|| !settings().one_thread, |v| !is_off(&v))
+}
+
+fn is_off(value: &str) -> bool {
+    value.eq_ignore_ascii_case("off")
+}
+
 /// The environment variable overriding a setting, when it is set.
 pub fn overridden(env: &str) -> Option<String> {
     std::env::var(env).ok()
 }
 
+/// The `key = value` lines: keys in lower case, each value from its first character after
+/// the `=` to the end of the line as written.
 fn parse(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim_start().to_string()))
         .filter(|(k, _)| !k.is_empty())
         .collect()
 }
@@ -316,11 +362,23 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())], nfs_exports: vec!["//nas/srv/music".into()] };
+        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())], nfs_exports: vec!["//nas/srv/music".into()], atmos: "7.1.4".into(), one_thread: true };
         assert_eq!(Settings::from_text(&s.to_text()), s);
         let odd = Settings { dlna_devices: vec![crate::dlna::Device { id: "a".into(), name: "b\ndevice = c".into() }], ..Default::default() };
         assert_eq!(Settings::from_text(&odd.to_text()).device, "");
         assert_eq!(Settings::from_text(&Settings::default().to_text()), Settings::default());
+        // A last field that is empty or ends in a space comes back as it went.
+        let ends = Settings {
+            dlna_devices: vec![crate::dlna::Device { id: "uuid:3".into(), name: "".into() }],
+            dlna_names: vec![("uuid:3".into(), "Den ".into())],
+            smb_logins: vec![("//nas/a".into(), "me".into(), "".into()), ("//nas/b".into(), "".into(), " pw ".into())],
+            ..Default::default()
+        };
+        assert_eq!(Settings::from_text(&ends.to_text()), ends);
+        assert_eq!(Settings::from_text("library = /mnt/a  \n").library, ["/mnt/a"]);
+        assert_eq!(Settings::from_text("atmos = 9.9\n").atmos, "");
+        assert!(Settings::from_text("threaded = off\n").one_thread);
+        assert!(!Settings::from_text("threaded = on\n").one_thread);
     }
     #[test]
     fn expands_home() {

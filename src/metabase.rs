@@ -5,13 +5,13 @@
 //!
 //! ```text
 //! <?xml version="1.0" encoding="utf-8"?><!--SACD metabase file--><root>
-//!   <store id="<MD5 of master TOC sectors 510-519, upper-case hex>" type="SACD" version="1.1">
+//!   <store id="<MD5 of master TOC sectors 510-519, upper-case hex>" type="SACD" version="1.2">
 //!     <track id="2"><meta name="TITLE" value="…"/><replaygain name="replaygain_track_gain" value="+1.15 dB"/></track>
 //! ```
 //!
 //! SACD track ids number the stereo area's tracks first, then the multichannel area's. Several
-//! values in one field are separated by ';'. Anything else in the file (album art, unknown
-//! elements) is kept as it is.
+//! values in one field are separated by ';'. Other elements in the file (album art, unknown ones)
+//! are kept as they are.
 //!
 //! DVD-Audio has no such reference format: barfoo uses the same layout with type "DVDA", the
 //! MD5 of AUDIO_TS.IFO as the store id and its own track numbering (titleset·10000 +
@@ -36,6 +36,8 @@ use crate::titlefmt::Fields;
 use crate::track::Track;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -82,7 +84,7 @@ enum Item {
     Raw(String),
 }
 
-/// One disc image's XML, loaded.
+/// The metabase of one disc image or file, loaded.
 pub struct Metabase {
     path: PathBuf,
     kind: Kind,
@@ -100,8 +102,92 @@ pub struct Metabase {
     bd_links: Vec<Vec<u32>>,
 }
 
+/// What the disc itself says about which XML and track ids are its own.
+struct Identity {
+    kind: Kind,
+    store_id: String,
+    /// See `Metabase::areas` and `Metabase::bd_links`.
+    areas: (u32, u32),
+    bd_links: Vec<Vec<u32>>,
+}
+
+/// A disc read before. Reading one is slow (every playlist of a Blu-ray is opened), and
+/// converting, tagging or playing an album asks once or more per track. The XML isn't kept: it
+/// is read each time, as foobar2000 may change it too.
+struct Disc {
+    stamp: (u64, Option<SystemTime>),
+    read: Instant,
+    /// Held while the disc is read, so that several threads asking read it once.
+    identity: Mutex<Option<Arc<Identity>>>,
+    tracks: Mutex<Option<Arc<Vec<Track>>>>,
+}
+
+/// Discs kept, the latest asked for last, and for how long: a share gives no time of change,
+/// and a Blu-ray folder can change without its index.bdmv changing.
+static DISCS: Mutex<Vec<(String, Arc<Disc>)>> = Mutex::new(Vec::new());
+const DISCS_KEPT: usize = 16;
+const DISC_FOR: Duration = Duration::from_secs(600);
+
+impl Disc {
+    fn of(path: &str) -> Result<Arc<Disc>> {
+        let stamp = crate::vfs::stamp(path).with_context(|| format!("can't read {path}"))?;
+        let mut discs = DISCS.lock().unwrap();
+        let known = discs.iter().position(|(p, _)| p == path).map(|i| discs.remove(i).1);
+        let disc = known.filter(|d| d.stamp == stamp && d.read.elapsed() < DISC_FOR).unwrap_or_else(|| {
+            Arc::new(Disc { stamp, read: Instant::now(), identity: Mutex::default(), tracks: Mutex::default() })
+        });
+        discs.push((path.to_string(), disc.clone()));
+        if discs.len() > DISCS_KEPT {
+            discs.remove(0);
+        }
+        Ok(disc)
+    }
+
+    /// What `slot` holds, read first when it holds nothing. A failure isn't kept.
+    fn get<T>(slot: &Mutex<Option<Arc<T>>>, read: impl FnOnce() -> Result<T>) -> Result<Arc<T>> {
+        // A panic while reading leaves the slot empty, so it is as good as before.
+        let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(v) = slot.as_ref() {
+            return Ok(v.clone());
+        }
+        let v = Arc::new(read()?);
+        *slot = Some(v.clone());
+        Ok(v)
+    }
+
+    fn identity(path: &str) -> Result<Arc<Identity>> {
+        Self::get(&Self::of(path)?.identity, || identity(path))
+    }
+
+    /// Every track of every version on the disc, as the disc itself describes them.
+    fn tracks(path: &str) -> Result<Arc<Vec<Track>>> {
+        Self::get(&Self::of(path)?.tracks, || crate::isoformat::every(|| crate::decode::probe_disc(path)))
+    }
+}
+
+/// Read what kind of disc `path` is and its identity. Fails when it is none barfoo knows.
+fn identity(path: &str) -> Result<Identity> {
+    let sacd = if crate::bluray::is_folder_disc(path) { None } else { crate::sacd::Image::open(path).ok() };
+    if let Some(mut img) = sacd {
+        let toc = img.master_toc()?;
+        let disc = img.disc()?;
+        let count = |a: &Option<crate::sacd::Area>| a.as_ref().map(|a| a.tracks.len() as u32).unwrap_or(0);
+        return Ok(Identity { kind: Kind::Sacd, store_id: hex_md5(&toc), areas: (count(&disc.stereo), count(&disc.multi)), bd_links: Vec::new() });
+    }
+    if crate::bluray::is_bluray(path) {
+        let (store_id, bd_links) = bluray_identity(path)?;
+        return Ok(Identity { kind: Kind::Bluray, store_id, areas: (0, 0), bd_links });
+    }
+    if crate::dvdv::is_dvd_video(path) {
+        let store_id = hex_md5(&crate::dvdv::video_ts_ifo(path)?);
+        let bd_links = crate::dvdv::open_disc(path)?.iter().map(|t| (0..t.audio.len()).map(|si| crate::dvdv::subtrack(t.number, si, 0)).collect()).collect();
+        return Ok(Identity { kind: Kind::Dvdv, store_id, areas: (0, 0), bd_links });
+    }
+    Ok(Identity { kind: Kind::Dvda, store_id: hex_md5(&crate::dvda::audio_ts_ifo(path)?), areas: (0, 0), bd_links: Vec::new() })
+}
+
 /// A disc: an ISO image, or a Blu-ray folder (added by its BDMV/index.bdmv).
-fn is_iso(path: &str) -> bool {
+pub fn is_iso(path: &str) -> bool {
     path.to_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(path)
 }
 
@@ -138,10 +224,15 @@ fn hex_md5(data: &[u8]) -> String {
     Md5::digest(data).iter().map(|b| format!("{b:02X}")).collect()
 }
 
-fn unescape_value(v: &str) -> String {
-    v.to_string()
+/// A character XML 1.0 allows: nothing below U+0020 other than tab, LF and CR, and not
+/// U+FFFE or U+FFFF. Not even a character reference may stand for the others.
+pub fn xml_char(c: char) -> bool {
+    !matches!(c, '\0'..='\x08' | '\x0B' | '\x0C' | '\x0E'..='\x1F' | '\u{FFFE}' | '\u{FFFF}')
 }
 
+/// An attribute value. Characters XML doesn't allow are left out: one of them (from a
+/// damaged tag, say) would make the whole file unreadable, and with it the tags of every file
+/// in the folder.
 fn escape(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
     for c in v.chars() {
@@ -152,44 +243,25 @@ fn escape(v: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\r' => out.push_str("&#13;"),
             '\n' => out.push_str("&#10;"),
+            c if !xml_char(c) => {}
             c => out.push(c),
         }
     }
     out
 }
 
-/// What a disc or file is, the id its XML carries, an SACD's track counts and a Blu-ray's linked
-/// track ids (see `Metabase`).
-type Identity = (Kind, String, (u32, u32), Vec<Vec<u32>>);
-
-fn identify(path: &str) -> Result<Identity> {
-    let mut bd_links = Vec::new();
-    let (kind, store_id, areas) = if !is_iso(path) {
-        (Kind::File, file_name(path), (0, 0))
-    } else if crate::bluray::is_folder_disc(path) || (crate::sacd::Image::open(path).is_err() && crate::bluray::is_bluray(path)) {
-        let (id, links) = bluray_identity(path)?;
-        bd_links = links;
-        (Kind::Bluray, id, (0, 0))
-    } else if let Ok(mut img) = crate::sacd::Image::open(path) {
-        let toc = img.master_toc()?;
-        let disc = img.disc()?;
-        let count = |a: &Option<crate::sacd::Area>| a.as_ref().map(|a| a.tracks.len() as u32).unwrap_or(0);
-        (Kind::Sacd, hex_md5(&toc), (count(&disc.stereo), count(&disc.multi)))
-    } else if crate::dvdv::is_dvd_video(path) {
-        let id = hex_md5(&crate::dvdv::video_ts_ifo(path)?);
-        bd_links = crate::dvdv::open_disc(path)?.iter().map(|t| (0..t.audio.len()).map(|si| crate::dvdv::subtrack(t.number, si, 0)).collect()).collect();
-        (Kind::Dvdv, id, (0, 0))
-    } else {
-        (Kind::Dvda, hex_md5(&crate::dvda::audio_ts_ifo(path)?), (0, 0))
-    };
-    Ok((kind, store_id, areas, bd_links))
-}
-
 impl Metabase {
-    /// Load (or start) the metabase of an image or file. Fails when an image is neither an
-    /// SACD nor a DVD-Audio disc, or when the XML beside it belongs to another disc.
+    /// Load (or start) the metabase of an image or file. Fails when an image is not an SACD,
+    /// a DVD-Audio or a Blu-ray disc, or when the XML beside it belongs to another disc.
     pub fn open(path: &str) -> Result<Self> {
-        let (kind, store_id, areas, bd_links) = identify(path)?;
+        let (kind, store_id, areas, bd_links) = if is_iso(path) {
+            let id = Disc::identity(path)?;
+            (id.kind, id.store_id.clone(), id.areas, id.bd_links.clone())
+        } else {
+            // The file's name as the XML holds it, without the characters `escape` leaves out,
+            // so that its store is found again.
+            (Kind::File, file_name(path).chars().filter(|c| xml_char(*c)).collect(), (0, 0), Vec::new())
+        };
         let xml = xml_path(path);
         let mut mb = Metabase {
             path: xml.clone(),
@@ -202,8 +274,15 @@ impl Metabase {
             areas,
             bd_links,
         };
-        let Ok(text) = crate::vfs::read_to_string(&xml.to_string_lossy()) else { return Ok(mb) };
+        // One that is there and can't be read is not to be written over.
+        if !crate::vfs::exists(&xml.to_string_lossy()) {
+            return Ok(mb);
+        }
+        let text = crate::vfs::read_to_string(&xml.to_string_lossy()).with_context(|| format!("read {}", xml.display()))?;
         let doc = roxmltree::Document::parse(&text).with_context(|| format!("read {}", xml.display()))?;
+        if !doc.root_element().has_tag_name("root") {
+            bail!("{} is another program's file", xml.display());
+        }
         let mut found = false;
         for node in doc.root_element().children().filter(|n| n.is_element()) {
             let (id, ty) = (node.attribute("id").unwrap_or(""), node.attribute("type").unwrap_or(""));
@@ -236,7 +315,7 @@ impl Metabase {
                             (Some(n), Some(v)) if e.has_tag_name("meta") || e.has_tag_name("replaygain") => entries.push(Entry {
                                 tag: e.tag_name().name().to_string(),
                                 name: n.to_string(),
-                                value: unescape_value(v),
+                                value: v.to_string(),
                             }),
                             _ => extra.push(text[e.range()].to_string()),
                         }
@@ -260,6 +339,7 @@ impl Metabase {
 
     /// The same track in the other area, when both areas hold the same tracks (the plugin's
     /// "linked tags": titles typed for the stereo track show on the multichannel one too).
+    /// For a Blu-ray, the same chapter of the other streams and playlists holding the same songs.
     fn linked_ids(&self, id: u32) -> Vec<u32> {
         if matches!(self.kind, Kind::Bluray | Kind::Dvdv) {
             let (base, chapter) = (id - id % 100, id % 100);
@@ -493,13 +573,18 @@ fn meta_name(field: &str) -> String {
     field.to_uppercase()
 }
 
+/// Every track of every version on a disc, as the disc itself describes them (see `Disc`).
+pub fn disc_tracks(path: &str) -> Result<Vec<Track>> {
+    Ok(Disc::tracks(path)?.to_vec())
+}
+
 /// What the disc itself says about a track (its text, track number and count): where a
 /// track's tags start before anything is edited.
 fn disc_fields(t: &Track) -> Fields {
     let mut f = Fields::new();
-    let Ok(tracks) = crate::isoformat::every(|| crate::decode::probe_disc(&t.path)) else { return f };
+    let Ok(tracks) = Disc::tracks(&t.path) else { return f };
     // Tracks in this track's part of the disc (SACD area, DVD-Audio title, Blu-ray stream).
-    let total = tracks.iter().filter(|d| d.subtrack / 100 == t.subtrack / 100).count();
+    let total = tracks.iter().filter(|d| crate::sort::disc_part(d) == crate::sort::disc_part(t)).count();
     let Some(d) = tracks.iter().find(|d| d.subtrack == t.subtrack) else { return f };
     // "Track 3" / "Title 1.2 Track 3" are barfoo's stand-ins for a disc without text, not titles.
     let placeholder = d.title == format!("Track {}", d.track_no) || (d.title.starts_with("Title ") && d.title.contains(" Track "));
@@ -511,7 +596,7 @@ fn disc_fields(t: &Track) -> Fields {
             f.insert(k.into(), v.clone());
         }
     }
-    if !d.artist.is_empty() && crate::sacd::Image::open(&t.path).is_ok() {
+    if !d.artist.is_empty() && Disc::identity(&t.path).is_ok_and(|i| i.kind == Kind::Sacd) {
         f.insert("performer".into(), d.artist.clone());
     }
     f.insert("totaltracks".into(), total.to_string());
@@ -579,7 +664,31 @@ pub fn write(t: &Track, changes: &Fields) -> Result<()> {
 
 /// The id a disc's XML carries. None when the image can't be read.
 pub fn store_id(path: &str) -> Option<String> {
-    identify(path).ok().map(|(_, id, _, _)| id)
+    is_iso(path).then(|| Disc::identity(path).ok()).flatten().map(|id| id.store_id.clone())
+}
+
+/// A file whose tags are kept in barfoo.xml was moved, renamed or (`copied`) copied from `from`
+/// to `to`: its store goes along, under its new name in its new folder's barfoo.xml, and
+/// unless it was copied leaves the old one.
+pub fn follow(from: &str, to: &str, copied: bool) -> Result<()> {
+    if !sidecar(from) || !sidecar(to) {
+        return Ok(());
+    }
+    let old = Metabase::open(from)?;
+    if old.items.is_empty() {
+        return Ok(());
+    }
+    let mut new = Metabase::open(to)?;
+    new.version = old.version;
+    new.items = old.items;
+    new.save()?;
+    if !copied {
+        // Read again: within one folder the file now holds the new store as well.
+        let mut old = Metabase::open(from)?;
+        old.items.clear();
+        old.save()?;
+    }
+    Ok(())
 }
 
 /// The metabase of an image or file, when there is an XML for it.
@@ -594,5 +703,60 @@ pub fn load(path: &str) -> Option<Metabase> {
 pub fn overlay(path: &str, tracks: &mut [Track]) {
     if let Some(mb) = load(path) {
         tracks.iter_mut().for_each(|t| mb.apply(t));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disc_is_read_once_until_it_changes() {
+        let p = std::env::temp_dir().join(format!("barfoo-disc-{}.iso", std::process::id()));
+        let path = p.to_string_lossy().into_owned();
+        std::fs::write(&p, b"one").unwrap();
+        let reads = std::cell::Cell::new(0);
+        let read = |ok: bool| {
+            Disc::get(&Disc::of(&path).unwrap().tracks, || {
+                reads.set(reads.get() + 1);
+                if ok { Ok(Vec::new()) } else { bail!("not now") }
+            })
+        };
+        assert!(read(false).is_err());
+        assert!(read(true).is_ok(), "a failure isn't kept");
+        assert!(read(true).is_ok());
+        assert_eq!(reads.get(), 2);
+        std::fs::write(&p, b"another").unwrap();
+        assert!(read(true).is_ok());
+        assert_eq!(reads.get(), 3);
+        std::fs::remove_file(&p).unwrap();
+        assert!(Disc::of(&path).is_err());
+    }
+
+    #[test]
+    fn control_characters_left_out() {
+        let dir = std::env::temp_dir().join(format!("barfoo-metabase-controls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let track = |name: &str, title: &str| Track { path: path(name), title: title.into(), ..Default::default() };
+        let genre = |g: &str| Fields::from([("genre".to_string(), g.to_string())]);
+        let tags = |name: &str| {
+            let f = load(&path(name)).expect("barfoo.xml reads").fields(0);
+            (f.get("title").cloned(), f.get("genre").cloned())
+        };
+        let want = |title: &str, genre: &str| (Some(title.to_string()), Some(genre.to_string()));
+        // Another file's tags in the folder's barfoo.xml.
+        write(&track("one.dts", "One"), &genre("Jazz")).unwrap();
+        // A damaged title, copied in on the first edit, and a damaged value typed in.
+        write(&track("two.dts", "T\x01wo\u{FFFF}"), &genre("Ro\x1Fck")).unwrap();
+        // A file whose name holds a control character, edited twice.
+        write(&track("th\x02ree.dts", "Three"), &genre("Pop")).unwrap();
+        write(&track("th\x02ree.dts", "Three"), &genre("Folk")).unwrap();
+        assert_eq!(tags("one.dts"), want("One", "Jazz"));
+        assert_eq!(tags("two.dts"), want("Two", "Rock"));
+        assert_eq!(tags("th\x02ree.dts"), want("Three", "Folk"));
+        let xml = std::fs::read_to_string(dir.join("barfoo.xml")).unwrap();
+        assert_eq!(xml.matches("<store ").count(), 3, "one store for each file: {xml}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

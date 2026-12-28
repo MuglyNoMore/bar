@@ -11,6 +11,9 @@ const WINDOW_OPEN: &str = "ui.window_open";
 
 pub struct Db {
     conn: Connection,
+    /// The highest id of a playlist deleted since the start. SQLite would give it to the next one
+    /// made, and tracks still being added to the old one would land there.
+    deleted: std::cell::Cell<i64>,
 }
 
 impl Db {
@@ -34,11 +37,10 @@ impl Db {
              CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS art(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, data BLOB NOT NULL);",
         )?;
-        // Added after the first schema; fails harmlessly when the column exists.
+        // Columns the CREATE above doesn't have: adding one fails harmlessly when it exists.
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN subtrack INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN start_s REAL NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN end_s REAL NOT NULL DEFAULT 0", []);
-        // Row order within a playlist (sorting); rows added later go after, by id.
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN disc TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN album_artist TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN genre TEXT NOT NULL DEFAULT ''", []);
@@ -50,10 +52,11 @@ impl Db {
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN track_peak TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN album_gain TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN album_peak TEXT NOT NULL DEFAULT ''", []);
+        // Row order within a playlist (sorting); rows added later go after, by id.
         if conn.execute("ALTER TABLE tracks ADD COLUMN pos INTEGER", []).is_ok() {
             conn.execute("UPDATE tracks SET pos=id", [])?;
         }
-        Ok(Db { conn })
+        Ok(Db { conn, deleted: Default::default() })
     }
 
     pub fn playlists(&self) -> Result<Vec<(i64, String)>> {
@@ -63,7 +66,8 @@ impl Db {
     }
 
     pub fn create_playlist(&self, name: &str) -> Result<i64> {
-        self.conn.execute("INSERT INTO playlists(name) VALUES(?1)", [name])?;
+        let next = "INSERT INTO playlists(id, name) SELECT max(ifnull(max(id), 0), ?2) + 1, ?1 FROM playlists";
+        self.conn.execute(next, params![name, self.deleted.get()])?;
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -75,6 +79,7 @@ impl Db {
     pub fn delete_playlist(&self, id: i64) -> Result<()> {
         self.conn.execute("DELETE FROM tracks WHERE playlist_id=?1", [id])?;
         self.conn.execute("DELETE FROM playlists WHERE id=?1", [id])?;
+        self.deleted.set(self.deleted.get().max(id));
         Ok(())
     }
 
@@ -120,6 +125,9 @@ impl Db {
     /// Append tracks, filling in their ids.
     pub fn add_tracks(&mut self, playlist: i64, tracks: &mut [Track]) -> Result<()> {
         let tx = self.conn.transaction()?;
+        if !tx.prepare("SELECT 1 FROM playlists WHERE id=?1")?.exists([playlist])? {
+            anyhow::bail!("the playlist is gone");
+        }
         {
             let mut st = tx.prepare(
                 "INSERT INTO tracks(playlist_id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s, disc, album_artist,
@@ -164,21 +172,7 @@ impl Db {
         Ok(())
     }
 
-    /// A file's tags changed: refresh the cached columns of its entries.
-    pub fn update_meta(&self, t: &Track) -> Result<()> {
-        self.conn.execute(
-            "UPDATE tracks SET title=?2, artist=?3, album=?4, track_no=?5, year=?6, disc=?8, album_artist=?9,
-             genre=?10, composer=?11, comment=?12, track_gain=?13, track_peak=?14, album_gain=?15, album_peak=?16,
-             bitrate=?17, size=?18
-             WHERE path=?1 AND subtrack=?7",
-            params![t.path, t.title, t.artist, t.album, t.track_no, t.year, t.subtrack, t.disc, t.album_artist,
-                    t.genre, t.composer, t.comment, t.track_gain, t.track_peak, t.album_gain, t.album_peak,
-                    t.bitrate, t.size as i64],
-        )?;
-        Ok(())
-    }
-
-    /// `update_meta` for many tracks in one transaction.
+    /// Files' tags changed: refresh the cached columns of their entries, in one transaction.
     pub fn update_meta_many(&mut self, tracks: &[Track]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
@@ -199,6 +193,11 @@ impl Db {
     }
 
     /// Remembered dialog choices.
+    /// The file that a playlist's entry plays.
+    pub fn path_of(&self, id: i64) -> Option<String> {
+        self.conn.query_row("SELECT path FROM tracks WHERE id=?1", [id], |r| r.get(0)).ok()
+    }
+
     pub fn setting(&self, key: &str) -> Option<String> {
         self.conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).ok()
     }

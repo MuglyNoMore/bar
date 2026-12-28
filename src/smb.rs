@@ -5,6 +5,7 @@
 //! file and each folder listing has its own connection: libsmb2 contexts aren't shared between
 //! threads, and adding files reads many at once.
 
+use crate::vfs::Failure;
 use anyhow::{anyhow, bail, Result};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
@@ -42,6 +43,9 @@ extern "C" {
     fn smb2_set_timeout(smb2: *mut Context, seconds: c_int);
     fn smb2_connect_share(smb2: *mut Context, server: *const c_char, share: *const c_char, user: *const c_char) -> c_int;
     fn smb2_get_error(smb2: *mut Context) -> *const c_char;
+    fn smb2_set_error(smb2: *mut Context, format: *const c_char, ...);
+    fn smb2_get_nterror(smb2: *mut Context) -> c_int;
+    fn nterror_to_errno(status: u32) -> c_int;
     fn smb2_open(smb2: *mut Context, path: *const c_char, flags: c_int) -> *mut c_void;
     fn smb2_close(smb2: *mut Context, fh: *mut c_void) -> c_int;
     fn smb2_pread(smb2: *mut Context, fh: *mut c_void, buf: *mut u8, count: u32, offset: u64) -> c_int;
@@ -55,7 +59,7 @@ extern "C" {
 pub const PREFIX: &str = "smb://";
 
 pub fn is_smb(path: &str) -> bool {
-    path.len() > PREFIX.len() && path[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    crate::vfs::has_scheme(path, PREFIX)
 }
 
 /// `smb://server/share/a/b` → ("server", "share", "a/b").
@@ -121,6 +125,18 @@ impl Conn {
         let p = unsafe { smb2_get_error(self.0) };
         if p.is_null() { "unknown error".into() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() }
     }
+
+    /// Before a call whose failure `failure` explains: libsmb2 keeps the server's last status
+    /// until the next one, so an old "not found" would stand in for a lost connection.
+    fn clear_error(&self) {
+        unsafe { smb2_set_error(self.0, c"".as_ptr()) };
+    }
+
+    /// Why a call that gives no error number of its own (open, opendir) failed. The server's
+    /// status is 0 when it didn't answer.
+    fn failure(&self, error: anyhow::Error) -> Failure {
+        Failure::new(unsafe { nterror_to_errno(smb2_get_nterror(self.0) as u32) }, error)
+    }
 }
 
 /// An open file on a share. Positions and read-ahead are `vfs::Remote`'s. Its connection
@@ -140,23 +156,21 @@ impl File {
         let (server, share, inner) = split(path)?;
         let key = format!("{server}/{share}");
         let p = CString::new(inner)?;
-        let try_open = |conn: Conn| -> Result<Self, (Conn, String)> {
+        POOL.with_owned(&key, || Conn::open(server, share), |conn| {
+            conn.clear_error();
             let fh = unsafe { smb2_open(conn.0, p.as_ptr(), libc::O_RDONLY) };
             if fh.is_null() {
-                let e = conn.error();
+                let e = conn.failure(anyhow!("open {path}: {}", conn.error()));
                 return Err((conn, e));
             }
             let mut st = Stat::default();
-            let size = if unsafe { smb2_fstat(conn.0, fh, &mut st) } == 0 { st.size } else { 0 };
-            Ok(File { conn: Some(conn), key: key.clone(), fh, size, broken: false })
-        };
-        // A pooled connection the server has dropped fails here: then a new one.
-        if let Some(conn) = POOL.take(&key) {
-            if let Ok(f) = try_open(conn) {
-                return Ok(f);
+            if unsafe { smb2_fstat(conn.0, fh, &mut st) } != 0 {
+                let e = conn.failure(anyhow!("open {path}: {}", conn.error()));
+                unsafe { smb2_close(conn.0, fh) };
+                return Err((conn, e));
             }
-        }
-        try_open(Conn::open(server, share)?).map_err(|(_, e)| anyhow!("open {path}: {e}"))
+            Ok(File { conn: Some(conn), key: key.clone(), fh, size: st.size, broken: false })
+        })
     }
 
     fn conn(&self) -> *mut Context {
@@ -169,8 +183,8 @@ impl crate::vfs::Source for File {
         self.size
     }
 
-    /// One read from the server, up to 1 MiB (libsmb2 splits it into the server's maximum
-    /// itself). Reading past the end is an error over SMB, so `vfs::Remote` never asks to.
+    /// One read from the server, up to 1 MiB (libsmb2 cuts it to the server's maximum, so
+    /// fewer bytes may come). Reading past the end is an error over SMB, so `vfs::Remote` never asks to.
     fn pread(&mut self, buf: &mut [u8], at: u64) -> Result<usize> {
         if self.broken {
             bail!("read: the connection failed earlier");
@@ -204,10 +218,11 @@ pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
     POOL.with(&format!("{server}/{share}"), || Conn::open(server, share), |conn| list_on(conn, &p, path))
 }
 
-fn list_on(conn: &Conn, p: &CStr, path: &str) -> Result<Vec<(String, bool)>> {
+fn list_on(conn: &Conn, p: &CStr, path: &str) -> Result<Vec<(String, bool)>, Failure> {
+    conn.clear_error();
     let dir = unsafe { smb2_opendir(conn.0, p.as_ptr()) };
     if dir.is_null() {
-        bail!("list {path}: {}", conn.error());
+        return Err(conn.failure(anyhow!("list {path}: {}", conn.error())));
     }
     let mut out = Vec::new();
     loop {
@@ -235,8 +250,9 @@ pub fn stat(path: &str) -> Option<(bool, u64)> {
             return Ok((true, 0));
         }
         let mut st = Stat::default();
-        if unsafe { smb2_stat(conn.0, p.as_ptr(), &mut st) } != 0 {
-            bail!("{}", conn.error());
+        let r = unsafe { smb2_stat(conn.0, p.as_ptr(), &mut st) };
+        if r != 0 {
+            return Err(Failure::new(-r, anyhow!("{}", conn.error())));
         }
         Ok((st.kind == TYPE_DIRECTORY, st.size))
     })

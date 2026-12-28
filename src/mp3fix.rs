@@ -14,7 +14,6 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use anyhow::{bail, Context, Result};
-use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Header {
@@ -108,9 +107,10 @@ pub fn audio_region(d: &[u8]) -> (usize, usize) {
     }
     loop {
         if end >= start + 32 && &d[end - 32..end - 24] == b"APETAGEX" {
+            // The size counts the 32-byte footer, so a smaller one is damage, not a tag.
             let size = le32(&d[end - 20..end - 16]) as usize;
             let header = if le32(&d[end - 12..end - 8]) & 0x8000_0000 != 0 { 32 } else { 0 };
-            if size + header <= end - start {
+            if size >= 32 && size + header <= end - start {
                 end -= size + header;
                 continue;
             }
@@ -348,6 +348,17 @@ pub fn rebuild(d: &[u8]) -> Result<(Vec<u8>, Report)> {
                 continue;
             }
         }
+        // Where three frames of another kind follow one another, it is audio and not junk.
+        if let (Some(s), Some(h)) = (stream, Header::parse(&d[pos..end])) {
+            let (mut at, mut run) = (pos, 0);
+            while run < 3 && Header::parse(&d[at..end]).is_some_and(|n| n.same_stream(&h) && at + n.len() <= end) {
+                at += Header::parse(&d[at..end]).unwrap().len();
+                run += 1;
+            }
+            if run == 3 && !s.same_stream(&h) {
+                bail!("the file joins audio of different kinds (another sample rate, say); left alone");
+            }
+        }
         pos += 1;
         junk += 1;
     }
@@ -405,13 +416,7 @@ pub fn repair(path: &str) -> Result<Report> {
     let d = std::fs::read(path).with_context(|| format!("read {path}"))?;
     let (out, report) = rebuild(&d)?;
     if report.changed {
-        let p = Path::new(path);
-        let tmp = p.with_file_name(format!(".{}.barfoo-tmp.mp3", p.file_stem().unwrap_or_default().to_string_lossy()));
-        std::fs::write(&tmp, &out).context("write the repaired file")?;
-        if let Ok(meta) = std::fs::metadata(path) {
-            let _ = std::fs::set_permissions(&tmp, meta.permissions());
-        }
-        std::fs::rename(&tmp, path).with_context(|| format!("replace {path}"))?;
+        crate::tags::replace(path, |_, to| std::fs::write(to, &out).context("write the repaired file"))?;
     }
     Ok(report)
 }
@@ -420,7 +425,7 @@ pub fn repair(path: &str) -> Result<Report> {
 mod tests {
     use super::*;
 
-    /// A Layer III frame header: MPEG-1, 44.1 kHz, stereo, no CRC.
+    /// A Layer III frame: MPEG-1, 44.1 kHz, stereo, no CRC.
     fn frame(kbps_index: u8, fill: u8) -> Vec<u8> {
         let hb = [0xff, 0xfb, kbps_index << 4, 0x00];
         let h = Header::parse(&hb).unwrap();
@@ -561,6 +566,20 @@ mod tests {
         d.extend(b"TAG");
         d.extend(vec![0u8; 125]);
         assert_eq!(audio_region(&d), (0, ape_start));
+    }
+
+    #[test]
+    fn damaged_ape_footer_is_audio() {
+        // A footer whose size is too small to count itself (0 here): not a tag, and no loop.
+        let mut d = frame(9, 0x55);
+        let mut footer = b"APETAGEX".to_vec();
+        footer.extend(2000u32.to_le_bytes());
+        footer.extend(0u32.to_le_bytes());
+        footer.extend(0u32.to_le_bytes());
+        footer.extend(0u32.to_le_bytes());
+        footer.extend([0u8; 8]);
+        d.extend(&footer);
+        assert_eq!(audio_region(&d), (0, d.len()));
     }
 }
 

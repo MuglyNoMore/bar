@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 const AVT: &str = "urn:schemas-upnp-org:service:AVTransport:1";
 const RC: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
 
+/// Text for an XML element. Characters XML doesn't allow are left out: one of them (from a
+/// damaged tag, say) would make a renderer refuse the whole request.
 fn esc(s: &str) -> String {
+    let s: String = s.chars().filter(|c| crate::metabase::xml_char(*c)).collect();
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 fn unesc(s: &str) -> String {
@@ -23,12 +26,18 @@ fn tag(xml: &str, name: &str) -> Option<String> {
     Some(unesc(xml[start..end].trim()))
 }
 
+/// Longest reply taken from a renderer: its SOAP answers and device description are far smaller.
+const MAX_REPLY: u64 = 1 << 20;
+
 fn http(addr: SocketAddr, request: &str) -> Result<(u16, String)> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     s.write_all(request.as_bytes())?;
     let mut raw = Vec::new();
-    s.read_to_end(&mut raw)?;
+    s.take(MAX_REPLY + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_REPLY {
+        bail!("{addr} sent a reply of more than {MAX_REPLY} bytes");
+    }
     let text = String::from_utf8_lossy(&raw).into_owned();
     let status = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
     let body = text.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default();
@@ -113,7 +122,7 @@ pub fn merge(s: &mut crate::config::Settings, found: Vec<Renderer>) -> usize {
     new
 }
 
-/// Every renderer that answers within a few seconds, for the Settings window.
+/// Every renderer that answers within a few seconds, for Settings here and in the app.
 pub fn devices() -> Result<Vec<Renderer>> {
     let mut all: Vec<Renderer> = Vec::new();
     for r in scan(None)? {
@@ -165,10 +174,20 @@ fn scan(wanted: Option<&dyn Fn(&Renderer) -> bool>) -> Result<Vec<Renderer>> {
     Ok(found)
 }
 
+/// The path a control URL names on its device: some give the whole address. One without a slash in
+/// front counts from the root.
+fn local_path(url: &str) -> String {
+    let path = match url.strip_prefix("http://") {
+        Some(rest) => rest.split_once('/').map_or("", |(_, path)| path),
+        None => url.trim_start_matches('/'),
+    };
+    format!("/{path}")
+}
+
 fn describe(location: &str) -> Result<Renderer> {
     let rest = location.strip_prefix("http://").ok_or_else(|| anyhow!("unsupported location"))?;
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let addr: SocketAddr = host.parse()?;
+    let addr: SocketAddr = if host.contains(':') { host.parse()? } else { format!("{host}:80").parse()? };
     let (status, xml) = http(addr, &format!("GET /{path} HTTP/1.0\r\nHost: {host}\r\n\r\n"))?;
     if status != 200 {
         bail!("description fetch failed");
@@ -177,16 +196,8 @@ fn describe(location: &str) -> Result<Renderer> {
         .split("<service>")
         .find(|s| s.contains(AVT))
         .ok_or_else(|| anyhow!("renderer has no AVTransport service"))?;
-    let mut control = tag(service, "controlURL").ok_or_else(|| anyhow!("no control URL"))?;
-    if !control.starts_with('/') {
-        control.insert(0, '/');
-    }
-    let rendering = xml.split("<service>").find(|s| s.contains(RC)).and_then(|s| tag(s, "controlURL")).map(|mut c| {
-        if !c.starts_with('/') {
-            c.insert(0, '/');
-        }
-        c
-    });
+    let control = local_path(&tag(service, "controlURL").ok_or_else(|| anyhow!("no control URL"))?);
+    let rendering = xml.split("<service>").find(|s| s.contains(RC)).and_then(|s| tag(s, "controlURL")).map(|c| local_path(&c));
     let model = tag(&xml, "modelName").unwrap_or_default();
     let name = tag(&xml, "friendlyName").filter(|n| !n.is_empty()).unwrap_or_else(|| model.clone());
     let probe = UdpSocket::bind("0.0.0.0:0")?;
@@ -301,5 +312,46 @@ impl Renderer {
     pub fn position(&self) -> Result<Position> {
         let r = self.soap("GetPositionInfo", &[])?;
         Ok(Position { uri: tag(&r, "TrackURI").unwrap_or_default(), secs: parse_hms(&tag(&r, "RelTime").unwrap_or_default()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn control_characters_left_out() {
+        assert_eq!(esc("T\x01wo\0 & <\u{FFFF}é>\t"), "Two &amp; &lt;é&gt;\t");
+    }
+
+    #[test]
+    fn replies_over_the_limit_are_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let head = b"HTTP/1.0 200 OK\r\n\r\n";
+        // A renderer on 127.0.0.1 whose replies are this many bytes in all.
+        let sizes = [head.len() + 100, MAX_REPLY as usize, 4 << 20];
+        std::thread::spawn(move || {
+            for size in sizes {
+                let (mut c, _) = listener.accept().unwrap();
+                let (mut request, mut buf) = (Vec::new(), [0u8; 1024]);
+                while !request.ends_with(b"\r\n\r\n") {
+                    match c.read(&mut buf) {
+                        Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let mut reply = head.to_vec();
+                reply.resize(size, b'x');
+                let _ = c.write_all(&reply);
+            }
+        });
+        let get = || http(addr, "GET / HTTP/1.0\r\n\r\n");
+        let (status, body) = get().unwrap();
+        assert_eq!((status, body.len()), (200, 100));
+        let (status, body) = get().unwrap();
+        assert_eq!((status, body.len()), (200, MAX_REPLY as usize - head.len()));
+        assert!(get().is_err());
     }
 }

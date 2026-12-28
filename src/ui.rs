@@ -1,4 +1,4 @@
-//! GTK4 interface in the DeaDBeeF / foobar2000 mould: menu bar, transport row with seek bar,
+//! GTK4 interface in the DeaDBeeF / foobar2000 mould: transport row with seek bar,
 //! tabbed playlists with columns, status bar.
 
 use crate::db::Db;
@@ -68,6 +68,8 @@ struct Ui {
     notebook: gtk::Notebook,
     status: gtk::Label,
     progress: gtk::Label,
+    /// Files are being read for a window about to open (`actions::read_first`).
+    reading: Cell<bool>,
     /// Decode problems: a warning in the status bar while there are new ones.
     problems: problems::Indicator,
     /// What the playlist refresh says in the progress label (adds report beside it).
@@ -85,9 +87,15 @@ struct Ui {
     /// Discs being added that have several versions, for asking which to add.
     offer_tx: Sender<crate::scan::Offer>,
     offer_rx: Receiver<crate::scan::Offer>,
-    /// Playlist id and row of the track being played.
+    /// Playlist id and row of the track being played. The row is another track's once the
+    /// playing one has been taken out of the playlist: `playing_track` says which it is.
     playing: Cell<Option<(i64, u32)>>,
     playing_track: Rc<Cell<i64>>,
+    /// The track being played, as it was when it started.
+    now: RefCell<Option<Arc<Track>>>,
+    /// The playlist the engine's queue was loaded from. It stays when playback stops, so a
+    /// track the engine starts by itself (switching to the phone carries on there) is found.
+    queue_list: Cell<Option<i64>>,
     info: RefCell<String>,
     duration: Cell<f64>,
     paused: Cell<bool>,
@@ -504,9 +512,9 @@ impl Ui {
         tab.page.downcast_ref::<gtk::ScrolledWindow>().map(|s| s.vadjustment())
     }
 
-    /// Entries added before barfoo kept bitrate, size, ReplayGain and the other column data
-    /// (bitrate 0) are read again from their files in the background, two at a time, and
-    /// their rows and saved entries filled in, in batches. The status bar counts down.
+    /// Entries saved without bitrate, size, ReplayGain and the other column data (bitrate 0)
+    /// are read again from their files in the background, and their rows and saved entries
+    /// filled in, in batches. The status bar counts down.
     fn fill_details(self: &Rc<Self>) {
         let mut seen = std::collections::HashSet::new();
         let mut paths: Vec<String> = Vec::new();
@@ -559,7 +567,15 @@ impl Ui {
                     continue;
                 }
                 let Some(p) = queue.lock().unwrap().pop() else { return };
-                let fresh = crate::decode::probe_every(&p).unwrap_or_default();
+                // A fault in barfoo's own reading of one file mustn't end this reader: the
+                // others may be waiting their turn behind it.
+                let fresh = match std::panic::catch_unwind(|| crate::decode::probe_every(&p)) {
+                    Ok(r) => r.unwrap_or_default(),
+                    Err(e) => {
+                        crate::errlog::report(&p, &format!("not read again: barfoo failed reading it ({})", crate::errlog::panic_text(&*e)));
+                        Vec::new()
+                    }
+                };
                 if tx.send((p, fresh)).is_err() {
                     return;
                 }
@@ -594,10 +610,14 @@ impl Ui {
             if finished {
                 ui.refresh_text.borrow_mut().clear();
                 ui.show_progress();
-                // Rows on screen were updated in place: have them drawn again.
+                // Rows on screen were updated in place: have them drawn again. The player gets the
+                // new details too.
                 for tab in ui.tabs.borrow().iter() {
                     let n = tab.store.n_items();
                     tab.store.items_changed(0, n, n);
+                    if ui.playing.get().is_some_and(|(p, _)| p == tab.id) {
+                        ui.sync_queue(tab);
+                    }
                 }
                 return glib::ControlFlow::Break;
             }
@@ -727,14 +747,16 @@ impl Ui {
     /// Remember the current tab and how far down each playlist is scrolled.
     fn save_view(&self) {
         let db = self.db.borrow();
-        // What is playing and where, to carry on from at the next start ("" when stopped).
-        let resume = match self.playing.get() {
-            Some((playlist, row)) => {
-                let id = self.tabs.borrow().iter().find(|t| t.id == playlist).and_then(|t| t.store.item(row)).map(|o| track_of(&o).id).unwrap_or(0);
-                format!("{playlist}:{row}:{id}:{:.1}:{}", self.seek.value(), self.paused.get() as u8)
-            }
-            None => String::new(),
-        };
+        // What is playing and where, to carry on from at the next start: "" when stopped, or
+        // when the track playing was taken out of its playlist.
+        let resume = self
+            .playing
+            .get()
+            .and_then(|(playlist, row)| {
+                let id = self.tabs.borrow().iter().find(|t| t.id == playlist).and_then(|t| t.store.item(row)).map(|o| track_of(&o).id)?;
+                (id == self.playing_track.get()).then(|| format!("{playlist}:{row}:{id}:{:.1}:{}", self.seek.value(), self.paused.get() as u8))
+            })
+            .unwrap_or_default();
         if db.setting("ui.resume").as_deref() != Some(resume.as_str()) {
             db.set_setting("ui.resume", &resume);
         }
@@ -840,7 +862,7 @@ impl Ui {
             self.apply_mode();
         }
         // Nested: submenus open beside the menu, as on the desktop, and each is sized to its own
-        // items (the default sliding style squeezed the top level into a scrolled box).
+        // items (the default sliding style squeezes the top level into a scrolled box).
         let pop = gtk::PopoverMenu::from_model_full(&menu, gtk::PopoverMenuFlags::NESTED);
         // Anchored to the whole playlist area, so the menu has the window's room to open in.
         let anchor: gtk::Widget = self.notebook.clone().upcast();
@@ -849,7 +871,15 @@ impl Ui {
         pop.set_has_arrow(false);
         pop.set_position(gtk::PositionType::Bottom);
         pop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
-        pop.connect_closed(|p| {
+        let (app, read_only) = (self.win.application(), self.read_only.get());
+        pop.connect_closed(move |p| {
+            // The greying out was for this selection: the keyboard shortcuts work on whatever
+            // is selected next, within what the playlist's mode allows.
+            for name in BY_SELECTION {
+                if let Some(a) = app.as_ref().and_then(|app| app.lookup_action(name)).and_downcast::<gio::SimpleAction>() {
+                    a.set_enabled(!(read_only && WRITE_ACTIONS.contains(name)));
+                }
+            }
             let p = p.clone();
             glib::idle_add_local_once(move || p.unparent());
         });
@@ -874,27 +904,26 @@ impl Ui {
         self.changed();
     }
 
-    /// Fresh information read back from a file after it was changed.
-    fn apply_reprobe(&self, path: &str, fresh: &[Track]) {
-        // Saved playlists too, each row by its track (disc images have one per track).
-        for new in fresh {
-            let _ = self.db.borrow().update_meta(new);
+    /// Fresh information read back from files after they were changed, by path.
+    fn apply_reprobe(&self, fresh: &std::collections::HashMap<String, Vec<Track>>) {
+        if fresh.is_empty() {
+            return;
         }
+        // Saved playlists too, each row by its track (disc images have one per track).
+        let mut save: Vec<Track> = fresh.values().flatten().cloned().collect();
         // Cue-sheet tracks of a file tagged in barfoo.xml (the file read alone is one
-        // whole-file track): their rows with the XML on top.
-        let mb = if crate::metabase::sidecar(path) { crate::metabase::load(path) } else { None };
-        let cue_saved = std::cell::RefCell::new(std::collections::HashSet::new());
+        // whole-file track): their rows with the XML on top, read once per file.
+        let cue = RefCell::new((std::collections::HashMap::new(), std::collections::HashMap::new()));
         self.update_tracks(|t| {
-            if t.path != path {
-                return None;
-            }
-            let Some(new) = fresh.iter().find(|n| n.subtrack == t.subtrack) else {
-                let mb = mb.as_ref().filter(|_| t.subtrack > 0)?;
+            let Some(new) = fresh.get(&t.path)?.iter().find(|n| n.subtrack == t.subtrack) else {
+                if t.subtrack == 0 || !crate::metabase::sidecar(&t.path) {
+                    return None;
+                }
+                let (xml, saved) = &mut *cue.borrow_mut();
+                let mb = xml.entry(t.path.clone()).or_insert_with(|| crate::metabase::load(&t.path)).as_ref()?;
                 let mut n = t.clone();
                 mb.apply(&mut n);
-                if cue_saved.borrow_mut().insert(n.subtrack) {
-                    let _ = self.db.borrow().update_meta(&n);
-                }
+                saved.entry((n.path.clone(), n.subtrack)).or_insert_with(|| n.clone());
                 return Some(n);
             };
             Some(Track {
@@ -917,6 +946,8 @@ impl Ui {
                 ..t.clone()
             })
         });
+        save.extend(cue.into_inner().1.into_values());
+        let _ = self.db.borrow_mut().update_meta_many(&save);
     }
 
     /// Enable or disable the commands that change existing files, by the playlist mode (so
@@ -1144,18 +1175,12 @@ impl Ui {
 
     fn sync_queue(&self, tab: &Tab) {
         let q: Vec<Arc<Track>> = (0..tab.store.n_items()).filter_map(|i| tab.store.item(i)).map(|o| track_of(&o)).collect();
-        // If the playing track moved (rows removed above it, a sort), tell the player where
-        // it is now so "next" carries on from the right place.
-        let playing = self.playing_track.get();
-        let moved = if self.playing.get().is_some_and(|(p, _)| p == tab.id) && playing != 0 {
-            q.iter().position(|t| t.id == playing)
-        } else {
-            None
-        };
-        *self.player.queue.lock().unwrap() = q;
-        if let Some(i) = moved {
+        // The player is told where the playing track is now (rows removed above it, a sort),
+        // or where the track after it is when it was removed, so "next" carries on from there.
+        let here = self.playing.get().is_some_and(|(p, _)| p == tab.id);
+        let playing = if here { self.playing_track.get() } else { 0 };
+        if let Some(i) = self.player.requeue(q, playing) {
             self.playing.set(Some((tab.id, i as u32)));
-            self.player.send(Cmd::Current(i));
         }
     }
 
@@ -1195,6 +1220,7 @@ impl Ui {
         let tabs = self.tabs.borrow();
         let Some(tab) = tabs.iter().find(|t| t.id == playlist) else { return };
         self.sync_queue(tab);
+        self.queue_list.set(Some(playlist));
         self.playing.set(Some((playlist, pos)));
         self.player.send(Cmd::Play(pos as usize));
     }
@@ -1210,17 +1236,6 @@ impl Ui {
             (tabs[i].id, if sel.is_empty() { 0 } else { sel.minimum() })
         };
         self.play_row(id, pos);
-    }
-
-    /// Redraw the playing marker on a row.
-    fn refresh_row(&self, at: Option<(i64, u32)>) {
-        let Some((playlist, pos)) = at else { return };
-        let tabs = self.tabs.borrow();
-        if let Some(tab) = tabs.iter().find(|t| t.id == playlist) {
-            if pos < tab.store.n_items() {
-                tab.store.items_changed(pos, 1, 1);
-            }
-        }
     }
 
     fn add_paths(&self, paths: Vec<PathBuf>) {
@@ -1377,13 +1392,16 @@ impl Ui {
         match call {
             Call::State => {
                 let playing = self.playing.get();
-                let track = playing.and_then(|(p, row)| {
+                // The row, when it still holds the track playing, and that track as it is now.
+                let row = playing.and_then(|(p, row)| {
                     let tabs = self.tabs.borrow();
-                    tabs.iter().find(|t| t.id == p)?.store.item(row).map(|o| track_of(&o))
+                    let t = track_of(&tabs.iter().find(|t| t.id == p)?.store.item(row)?);
+                    (t.id == self.playing_track.get()).then_some((row as usize, t))
                 });
+                let now = self.now.borrow().clone();
                 Ok(remote::state_json(&remote::Snapshot {
-                    playing: playing.map(|(p, row)| (p, row as usize)),
-                    track: track.as_deref(),
+                    playing: playing.map(|(p, _)| (p, row.as_ref().map(|r| r.0))),
+                    track: row.as_ref().map(|r| &*r.1).or(now.as_deref()),
                     position: if playing.is_some() { self.seek.value() } else { 0.0 },
                     paused: self.paused.get(),
                     info: &self.info.borrow(),
@@ -1395,11 +1413,13 @@ impl Ui {
                     },
                     volume: self.amp_volume.get(),
                     shuffle: self.shuffle.is_active(),
+                    gain: Gain::ALL[(self.gain.selected() as usize).min(3)],
                     rev: self.rev.get(),
                     error: &self.error.borrow(),
                     phone: self.phone.borrow().as_ref(),
                 }))
             }
+            Call::File(id) => Ok(self.db.borrow().path_of(id).map_or(serde_json::Value::Null, serde_json::Value::from)),
             Call::Playlists => Ok(self
                 .tabs
                 .borrow()
@@ -1458,7 +1478,6 @@ impl Ui {
             Call::Next => { self.player.send(Cmd::Next); ok }
             Call::Prev => { self.player.send(Cmd::Prev); ok }
             Call::Seek(p) => { self.player.send(Cmd::Seek(p.clamp(0.0, self.duration.get()))); ok }
-            // Setting the widgets sends the command, exactly as a click would.
             Call::Output(o, phone, device) => {
                 if let Some((client, quality)) = phone {
                     self.player.send(Cmd::PhoneTarget { client, quality });
@@ -1480,6 +1499,7 @@ impl Ui {
                 self.player.send(Cmd::PhoneReport { client, gen, position, state });
                 ok
             }
+            Call::Gain(g) => { self.gain.set_selected(Gain::ALL.iter().position(|x| *x == g).unwrap_or(0) as u32); ok }
             Call::Shuffle(on) => { self.shuffle.set_active(on); ok }
             Call::Volume(level, muted) => {
                 if let Some(v) = level {
@@ -1519,7 +1539,7 @@ impl Ui {
     fn show_progress(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         let mut scans = self.scans.borrow_mut();
-        // An add is over once it has finished and every batch it sent is in the playlist.
+        // The last batches of one that has finished go into the playlist right after this.
         scans.retain(|s| !s.finished.load(Relaxed));
         let mut parts = Vec::new();
         if !scans.is_empty() {
@@ -1584,29 +1604,27 @@ impl Ui {
             match ev {
                 Event::TrackStarted(idx, info) => {
                     let track = self.player.queue.lock().unwrap().get(idx).cloned();
-                    let old = self.playing.get();
-                    let playlist = old.map(|(p, _)| p).unwrap_or(0);
+                    let playlist = self.queue_list.get().unwrap_or(0);
                     self.playing.set(Some((playlist, idx as u32)));
-                    if let Some(t) = track {
+                    if let Some(t) = &track {
                         self.playing_track.set(t.id);
                         self.duration.set(t.duration);
                         self.seek.set_range(0.0, t.duration.max(1.0));
                         self.win.set_title(Some(&format!("{} - {} - barfoo", t.artist, t.display_title())));
                     }
+                    *self.now.borrow_mut() = track;
                     *self.info.borrow_mut() = info;
                     self.error.borrow_mut().clear();
                     self.paused.set(false);
-                    self.refresh_row(old);
-                    self.refresh_row(self.playing.get());
                     last_pos = Some(0.0);
                 }
                 Event::Position(p) => last_pos = Some(p),
                 Event::Paused(p) => self.paused.set(p),
                 Event::Stopped => {
-                    let old = self.playing.take();
+                    self.playing.set(None);
                     self.playing_track.set(0);
+                    *self.now.borrow_mut() = None;
                     self.paused.set(false);
-                    self.refresh_row(old);
                     self.seek.set_value(0.0);
                     self.win.set_title(Some("barfoo"));
                     self.set_status(None);
@@ -1641,7 +1659,6 @@ impl Ui {
     }
 }
 
-/// The right-click menu, laid out as foobar2000's file commands.
 /// The visible column heading widgets with their left edge and width, in view order.
 fn header_title_widgets(view: &gtk::ColumnView) -> Option<Vec<(gtk::Widget, f64, f64)>> {
     let mut child = view.first_child();
@@ -1715,13 +1732,21 @@ fn sort_menu() -> gio::Menu {
     m
 }
 
-/// Commands that change existing files: hidden and disabled in read-only mode.
+/// Commands hidden and disabled in read-only mode: those that change existing files, and copying.
 const WRITE_ACTIONS: &[&str] = &[
     "fo-move", "fo-rename", "delete-files", "file-ops", "rg-tracks", "rg-album", "rg-tags", "rg-folders",
     "rg-remove", "auto-track", "format-fields", "fill-values", "optimize", "minimize", "rewrite-tags", "remove-tags",
     "sanitize", "optimize-mp4", "rebuild-mp3", "remove-pictures", "fo-copy", "reload-info",
 ];
 
+/// The actions the right-click menu greys out when the selection can't take them.
+const BY_SELECTION: &[&str] = &[
+    "optimize-mp4", "rebuild-mp3", "optimize", "minimize", "rewrite-tags", "remove-tags", "sanitize", "remove-pictures",
+    "rg-remove", "auto-track", "format-fields", "fill-values", "mb-lookup", "properties", "rg-tracks", "rg-tags",
+    "rg-folders", "rg-album", "fo-move", "fo-copy", "fo-rename", "file-ops",
+];
+
+/// The right-click menu, laid out as foobar2000's file commands.
 fn context_model(read_only: bool) -> gio::Menu {
     let menu = gio::Menu::new();
     let section = |items: &[(&str, &str)]| {
@@ -1877,7 +1902,7 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
     let css = gtk::CssProvider::new();
     css.load_from_string(
         "/* Padding inside the cell's label, not the cell, so a right-click anywhere on a row
-            reaches the track menu (cell padding left gaps that fell through). */
+            reaches the track menu (cell padding would leave gaps). */
          columnview listview row cell { padding: 0; }
          columnview listview row cell > label { padding: 3px 10px; }
          columnview header button { padding-left: 10px; padding-right: 10px; }
@@ -1912,7 +1937,7 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
     mode_box.append(&gtk::Label::new(Some("Playlist mode")));
     let mode = gtk::DropDown::from_strings(&["Read only", "Read / write"]);
     mode.set_valign(gtk::Align::Center);
-    mode.set_tooltip_text(Some("Read only hides every command that changes existing files (tags, ReplayGain, moving, renaming, deleting). Converting and copying still work."));
+    mode.set_tooltip_text(Some("Read only hides every command that changes existing files (tags, ReplayGain, moving, renaming, deleting). Converting still works."));
     mode_box.append(&mode);
     notebook.set_action_widget(&mode_box, gtk::PackType::Start);
     // Right-clicks nothing else took (the empty part of the tab bar, say) get the playlist
@@ -1966,6 +1991,7 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
         progress,
         problems,
         refresh_text: RefCell::new(String::new()),
+        reading: Cell::new(false),
         scans: RefCell::new(Vec::new()),
         seek: seek.clone(),
         tabs: RefCell::new(Vec::new()),
@@ -1977,6 +2003,8 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
         offer_tx,
         offer_rx,
         playing: Cell::new(None),
+        now: RefCell::new(None),
+        queue_list: Cell::new(None),
         playing_track: Rc::new(Cell::new(0)),
         info: RefCell::new(String::new()),
         duration: Cell::new(0.0),
@@ -2057,19 +2085,6 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
         });
         app.add_action(&a);
     }
-    // One ticked action per column, for the column-headings menu.
-    for c in crate::columns::ALL {
-        let shown = ui.visible_columns.borrow().iter().any(|v| v == c.id);
-        let a = gio::SimpleAction::new_stateful(&format!("col-{}", c.id), None, &shown.to_variant());
-        let (u, id) = (ui.clone(), c.id);
-        a.connect_activate(move |a, _| {
-            let on = !a.state().and_then(|s| s.get::<bool>()).unwrap_or(false);
-            if u.set_column_visible(id, on) {
-                a.set_state(&on.to_variant());
-            }
-        });
-        app.add_action(&a);
-    }
     {
         use crate::sort::Key;
         for (name, how) in [
@@ -2143,7 +2158,7 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
     // Last session's choices. BARFOO_OUTPUT, when set, still decides the output.
     let saved = |k: &str| ui.db.borrow().setting(k);
     if std::env::var("BARFOO_OUTPUT").is_err() {
-        // Saved by name; the older saves were 0 (HDMI) and 1 (DLNA).
+        // Saved by name; a save of 0 (HDMI) or 1 (DLNA) is read too.
         let o = saved("ui.output").and_then(|v| Out::from_key(&v).or(match v.as_str() { "1" => Some(Out::Dlna), "0" => Some(Out::Hdmi), _ => None }));
         if let Some(o) = o {
             let last = saved("ui.output.device");

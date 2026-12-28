@@ -1,6 +1,7 @@
 package org.barfoo.remote
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -8,6 +9,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -32,10 +34,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LocalRippleConfiguration
+import androidx.compose.material3.RippleConfiguration
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
@@ -46,16 +50,18 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material.ripple.RippleAlpha
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -63,15 +69,25 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
 fun time(seconds: Double): String {
@@ -112,57 +128,105 @@ private val DarkColors = darkColorScheme(
     onSecondaryContainer = Color(0xFFDCE6FF),
 )
 
+/** The interface is the one for televisions. */
+val LocalTv = staticCompositionLocalOf { false }
+
+/** On a television the remote begins here, and again each time that [key] changes, while [on]. */
+@Composable
+fun Modifier.begin(key: Any? = Unit, on: Boolean = true): Modifier {
+    if (!LocalTv.current) return this
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(key, on) {
+        delay(50)
+        if (on) runCatching { focus.requestFocus() }
+    }
+    return focusRequester(focus)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun App(discovery: Discovery, foreground: () -> Boolean) {
     val scope = rememberCoroutineScope()
     val remote = remember { Remote(scope, foreground) }
     val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("barfoo", Context.MODE_PRIVATE) }
+    // Of a television: what was chosen, else what this device looks like.
+    var tv by remember { mutableStateOf(if (prefs.contains("tv")) prefs.getBoolean("tv", false) else television(context)) }
+    fun interfaceIs(television: Boolean) {
+        prefs.edit().putBoolean("tv", television).apply()
+        tv = television
+    }
+    // A television's screen is all for the app; a box may have bars like a tablet's.
+    val view = LocalView.current
+    LaunchedEffect(tv) {
+        val bars = (context as? Activity)?.window?.let { WindowCompat.getInsetsController(it, view) } ?: return@LaunchedEffect
+        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (tv) bars.hide(WindowInsetsCompat.Type.systemBars()) else bars.show(WindowInsetsCompat.Type.systemBars())
+    }
     val dark = isSystemInDarkTheme()
     val colors = when {
-        dark -> DarkColors
+        dark || tv -> DarkColors
         else -> LightColors
     }
+    // On a television what the remote is on must be seen from across the room.
+    val ripple = if (tv) RippleConfiguration(PlayingColor, RippleAlpha(0.5f, 0.45f, 0.2f, 0.5f)) else LocalRippleConfiguration.current
     MaterialTheme(colorScheme = colors) {
-        Surface(Modifier.fillMaxSize()) {
-            Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-                // "remote": control a barfoo on the network. "player": barfoo runs on this device.
-                val prefs = remember { context.getSharedPreferences("barfoo", Context.MODE_PRIVATE) }
-                var mode by remember { mutableStateOf(prefs.getString("mode", null)) }
-                // 0 = playlists, 1 = adding music, 2 = search, 3 = format test, 4 = music sources,
-                // 5 = settings (Player mode), 6 = ISO Track Loading
-                var screen by remember { mutableStateOf(0) }
-                // The renderer a test from Player mode's Settings is for.
-                var testing by remember { mutableStateOf<Device?>(null) }
-                fun choose(m: String?) {
-                    prefs.edit().putString("mode", m).apply()
-                    remote.disconnect()
-                    if (m != "player") Engine.stop(context)
-                    screen = 0
-                    mode = m
-                }
-                val local = mode == "player"
-                LaunchedEffect(mode) {
-                    if (local) {
-                        Engine.start(context)
-                        remote.connect(Engine.player)
+        CompositionLocalProvider(LocalTv provides tv, LocalRippleConfiguration provides ripple) {
+            Surface(Modifier.fillMaxSize()) {
+                // Televisions may cut the picture's edges off.
+                Box(Modifier.fillMaxSize().safeDrawingPadding().then(if (tv) Modifier.padding(horizontal = 32.dp, vertical = 18.dp) else Modifier)) {
+                    // "remote": control a barfoo on the network. "player": barfoo runs on this device.
+                    var mode by remember { mutableStateOf(prefs.getString("mode", null)) }
+                    // 0 = playlists, 1 = adding music, 2 = search, 3 = format test, 4 = music sources,
+                    // 5 = settings (Player mode), 6 = ISO Track Loading
+                    var screen by remember { mutableStateOf(0) }
+                    // The renderer a test from Player mode's Settings is for.
+                    var testing by remember { mutableStateOf<Device?>(null) }
+                    // The engine's notification, with its Quit, needs permission on Android 13 and later.
+                    // One posted before the answer stays hidden, so the engine's service posts it again.
+                    val notify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                        if (granted && mode == "player") Engine.start(context)
                     }
-                }
-                when {
-                    mode == null -> ModeChoice { choose(it) }
-                    local && screen == 4 -> SourcesScreen { screen = 5 }
-                    remote.player == null -> PlayerList(discovery, remote) { choose(null) }
-                    local && screen == 5 -> SettingsScreen(
-                        remote, sources = { screen = 4 }, iso = { screen = 6 }, test = { testing = it; screen = 3 }, close = { screen = 0 },
-                    )
-                    local && screen == 6 -> IsoScreen(remote) { screen = 5 }
-                    screen == 1 -> Browser(remote) { screen = 0 }
-                    screen == 2 -> Search(remote) { screen = 0 }
-                    // In Player mode the format test opens from Settings, and goes back there.
-                    screen == 3 -> FormatTestScreen(remote, if (local) testing else null) { screen = if (local) 5 else 0 }
-                    else -> PlayerScreen(
-                        remote, browse = { screen = 1 }, search = { screen = 2 }, test = { screen = 3 },
-                        local = local, settings = { screen = 5 }, changeMode = { choose(null) },
-                    )
+                    fun choose(m: String?) {
+                        if (m == "player" && Build.VERSION.SDK_INT >= 33) notify.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        prefs.edit().putString("mode", m).apply()
+                        remote.disconnect()
+                        if (m != "player") Engine.stop(context)
+                        screen = 0
+                        mode = m
+                    }
+                    val local = mode == "player"
+                    LaunchedEffect(mode) {
+                        if (local) {
+                            Engine.start(context)
+                            remote.connect(Engine.player)
+                        }
+                    }
+                    // Back on screen after the engine was quit from its notification: start it again.
+                    LifecycleEventEffect(Lifecycle.Event.ON_START) {
+                        if (local && !EngineService.running) Engine.start(context)
+                    }
+                    when {
+                        mode == null -> ModeChoice { choose(it) }
+                        local && screen == 4 -> SourcesScreen { screen = 5 }
+                        remote.player == null -> PlayerList(discovery, remote) { choose(null) }
+                        local && screen == 5 -> SettingsScreen(
+                            remote, sources = { screen = 4 }, iso = { screen = 6 }, test = { testing = it; screen = 3 }, close = { screen = 0 },
+                        )
+                        local && screen == 6 -> IsoScreen(remote) { screen = 5 }
+                        screen == 1 -> if (tv) TvBrowser(remote) { screen = 0 } else Browser(remote) { screen = 0 }
+                        screen == 2 -> if (tv) TvSearch(remote) { screen = 0 } else Search(remote) { screen = 0 }
+                        // In Player mode the format test opens from Settings, and goes back there.
+                        screen == 3 -> FormatTestScreen(remote, if (local) testing else null) { screen = if (local) 5 else 0 }
+                        tv -> TvScreen(
+                            remote, local, browse = { screen = 1 }, search = { screen = 2 }, test = { screen = 3 }, settings = { screen = 5 },
+                            changeMode = { choose(null) }, phone = { interfaceIs(false) },
+                        )
+                        else -> PlayerScreen(
+                            remote, browse = { screen = 1 }, search = { screen = 2 }, test = { screen = 3 },
+                            local = local, settings = { screen = 5 }, changeMode = { choose(null) }, television = { interfaceIs(true) },
+                        )
+                    }
                 }
             }
         }
@@ -175,15 +239,15 @@ fun ModeChoice(choose: (String) -> Unit) {
     Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
         Text("barfoo", style = MaterialTheme.typography.headlineMedium)
         Spacer(Modifier.size(24.dp))
-        Button(onClick = { choose("remote") }, modifier = Modifier.fillMaxWidth()) { Text("Remote Control") }
+        MainButton(onClick = { choose("remote") }, modifier = Modifier.fillMaxWidth()) { Text("Remote Control") }
         Text(
             "Control barfoo on a computer, and play its music on this device if you like.",
             Modifier.padding(top = 4.dp, bottom = 20.dp),
             style = MaterialTheme.typography.bodySmall,
         )
-        Button(onClick = { choose("player") }, modifier = Modifier.fillMaxWidth()) { Text("Player") }
+        MainButton(onClick = { choose("player") }, modifier = Modifier.fillMaxWidth().begin()) { Text("Player") }
         Text(
-            "barfoo runs on this device: music from SMB shares and this device's storage, played here or on a DLNA amp.",
+            "barfoo runs on this device: music from SMB and NFS shares and this device's storage, played here or on a DLNA amp.",
             Modifier.padding(top = 4.dp),
             style = MaterialTheme.typography.bodySmall,
         )
@@ -195,10 +259,17 @@ fun ModeChoice(choose: (String) -> Unit) {
 fun PlayerList(discovery: Discovery, remote: Remote, changeMode: () -> Unit) {
     val prefs = LocalContext.current.getSharedPreferences("barfoo", Context.MODE_PRIVATE)
     var address by remember { mutableStateOf(prefs.getString("address", "") ?: "") }
+    fun connect() {
+        val text = address.trim()
+        val port = text.substringAfterLast(':', "").toIntOrNull()
+        val host = if (port != null) text.substringBeforeLast(':') else text
+        prefs.edit().putString("address", text).apply()
+        remote.connect(Player(host, host, port ?: DEFAULT_PORT))
+    }
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("barfoo players", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-            TextButton(onClick = changeMode) { Text("Change mode") }
+            PlainButton(onClick = changeMode, modifier = Modifier.begin()) { Text("Change mode") }
         }
         Spacer(Modifier.size(12.dp))
         if (discovery.players.isEmpty()) {
@@ -209,8 +280,8 @@ fun PlayerList(discovery: Discovery, remote: Remote, changeMode: () -> Unit) {
             }
         }
         LazyColumn(Modifier.weight(1f)) {
-            items(discovery.players, key = { it.name }) { p ->
-                Column(Modifier.fillMaxWidth().clickable { remote.connect(p) }.padding(vertical = 12.dp)) {
+            itemsIndexed(discovery.players, key = { _, p -> p.name }) { i, p ->
+                Column((if (i == 0) Modifier.begin() else Modifier).fillMaxWidth().clickable { remote.connect(p) }.padding(vertical = 12.dp)) {
                     Text(p.name, style = MaterialTheme.typography.titleMedium)
                     Text("${p.host}:${p.port}", style = MaterialTheme.typography.bodySmall)
                 }
@@ -224,22 +295,64 @@ fun PlayerList(discovery: Discovery, remote: Remote, changeMode: () -> Unit) {
                 onValueChange = { address = it },
                 label = { Text("Or enter an address") },
                 singleLine = true,
-                modifier = Modifier.weight(1f),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { if (address.isNotBlank()) connect() }),
+                modifier = Modifier.weight(1f).remoteField(),
             )
             Spacer(Modifier.width(8.dp))
-            Button(
+            MainButton(
                 enabled = address.isNotBlank(),
-                onClick = {
-                    val text = address.trim()
-                    val port = text.substringAfterLast(':', "").toIntOrNull()
-                    val host = if (port != null) text.substringBeforeLast(':') else text
-                    prefs.edit().putString("address", text).apply()
-                    remote.connect(Player(host, host, port ?: DEFAULT_PORT))
-                },
+                onClick = { connect() },
             ) { Text("Connect") }
         }
     }
 }
+
+/** An output to choose. */
+class Output(val label: String, val current: Boolean, val choose: () -> Unit)
+
+/** The outputs of the player, all but this phone. [local]: it is the one on this device. */
+fun outputs(remote: Remote, local: Boolean, context: Context): List<Output> {
+    val status = remote.status
+    val out = status?.output
+    fun own(label: String, key: String) = Output(label, out == key) {
+        if (local) Engine.saveHdmi(context, key == "hdmi")
+        if (out != key) remote.act { it.output(key) }
+    }
+    val list = mutableListOf(own(if (local) "System (Android)" else "System (PipeWire)", "pipewire"))
+    if (!local || out == "hdmi" || Hdmi.offered(context)) list += own("HDMI (bit-perfect)", "hdmi")
+    // In Player mode only the renderers found by a search (Settings), by name; the
+    // engine's stand-in for "whichever answers first" (no id) isn't offered.
+    val devices = (status?.devices ?: listOf()).filter { !local || it.id.isNotEmpty() }
+    devices.forEach { d ->
+        val current = out == "dlna" && status?.device == d
+        list += Output(d.name, current) { if (!current) remote.act { it.dlnaOutput(d) } }
+    }
+    // None found yet, or a barfoo too old to list them.
+    if (devices.isEmpty() && !local) list += Output("DLNA amp", out == "dlna") { if (out != "dlna") remote.act { it.output("dlna") } }
+    return list
+}
+
+/** The output in use, in a word or two. [mine]: it is a phone, this one. */
+fun outputName(status: Status?, mine: Boolean): String = when (status?.output) {
+    "dlna" -> status.device?.name ?: "DLNA amp"
+    "pipewire" -> "System"
+    "phone" -> when {
+        mine -> "This phone"
+        status.stream != null -> "Another phone"
+        else -> "Phone"
+    }
+    null -> "Output"
+    else -> "HDMI"
+}
+
+/** ReplayGain's modes: barfoo's names for them, those shown, and what they do. */
+val gainModes = listOf(
+    Triple("off", "Off", "Tracks play as they are."),
+    Triple("track", "Track", "Every track equally loud."),
+    Triple("album", "Album", "Albums equally loud, their tracks as they were made."),
+    Triple("auto", "By order", "Album gain in order, track gain on shuffle."),
+)
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -253,6 +366,8 @@ fun PlayerScreen(
     /** Player mode's Settings screen (DLNA devices, music sources, ISO Track Loading, format test). */
     settings: () -> Unit = {},
     changeMode: () -> Unit = {},
+    /** Go over to the television's interface. */
+    television: () -> Unit = {},
 ) {
     val status = remote.status
     val selected = remote.selected
@@ -264,6 +379,8 @@ fun PlayerScreen(
     var asking by remember { mutableStateOf(false) }
     // The list of outputs is open.
     var outputs by remember { mutableStateOf(false) }
+    // Choosing how ReplayGain is applied.
+    var gains by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val me = remember { PhonePlayback.clientId(context) }
     val onPhone = status?.output == "phone"
@@ -306,16 +423,7 @@ fun PlayerScreen(
                 AssistChip(
                     onClick = { outputs = true },
                     label = {
-                        val name = if (local && status?.output != "dlna") "This device" else when (status?.output) {
-                            "dlna" -> status.device?.name ?: "DLNA amp"
-                            "pipewire" -> "System"
-                            "phone" -> when {
-                                mine -> "This phone"
-                                status.stream != null -> "Another phone"
-                                else -> "Phone"
-                            }
-                            else -> "HDMI"
-                        }
+                        val name = outputName(status, mine)
                         Row {
                             Text(name, Modifier.widthIn(max = 110.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(" ▾")
@@ -328,32 +436,18 @@ fun PlayerScreen(
                         text = { Text(if (current) "$label ✓" else label) },
                         onClick = { outputs = false; choose() },
                     )
-                    val out = status?.output
-                    if (local) {
-                        choice("This device", out == "pipewire" || out == "hdmi") { if (out != "pipewire") remote.act { it.output("pipewire") } }
-                    } else {
-                        choice("System (PipeWire)", out == "pipewire") { if (out != "pipewire") remote.act { it.output("pipewire") } }
-                        choice("HDMI (bit-perfect)", out == "hdmi") { if (out != "hdmi") remote.act { it.output("hdmi") } }
-                    }
-                    // In Player mode only the renderers found by a search (Settings), by name; the
-                    // engine's stand-in for "whichever answers first" (no id) isn't offered.
-                    val devices = (status?.devices ?: listOf()).filter { !local || it.id.isNotEmpty() }
-                    devices.forEach { d ->
-                        val current = out == "dlna" && status?.device == d
-                        choice(d.name, current) { if (!current) remote.act { it.dlnaOutput(d) } }
-                    }
-                    // None found yet, or a barfoo too old to list them.
-                    if (devices.isEmpty() && !local) choice("DLNA amp", out == "dlna") { if (out != "dlna") remote.act { it.output("dlna") } }
+                    outputs(remote, local, context).forEach { choice(it.label, it.current, it.choose) }
                     if (!local) choice("This phone…", mine) { asking = true }
                 }
             }
             Box {
-                TextButton(onClick = { menu = true }) { Text("⋮", style = MaterialTheme.typography.titleLarge) }
+                PlainButton(onClick = { menu = true }) { Text("⋮", style = MaterialTheme.typography.titleLarge) }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     fun item(label: String, enabled: Boolean = true, action: () -> Unit) = Triple(label, enabled, action)
                     val name = remote.playlists.firstOrNull { it.id == selected }?.name ?: ""
                     (listOf(
                         item("Add music…", selected != null, browse),
+                        item("ReplayGain…", status?.gain != null) { gains = true },
                         item("New playlist") { naming = 1 },
                         item("Rename playlist", selected != null) { naming = 2 },
                         item("Clear playlist", selected != null) {
@@ -365,7 +459,7 @@ fun PlayerScreen(
                     ) + (
                         if (local) listOf(item("Settings…", action = settings), item("Change mode", action = changeMode))
                         else listOf(item("Test formats…", action = test), item("Disconnect") { remote.disconnect() })
-                    )).forEach { (label, enabled, action) ->
+                    ) + item("TV interface", action = television)).forEach { (label, enabled, action) ->
                         DropdownMenuItem(text = { Text(label) }, enabled = enabled, onClick = { menu = false; action() })
                     }
                 }
@@ -393,7 +487,7 @@ fun PlayerScreen(
             if (near) list.animateScrollToItem(target) else list.scrollToItem(target)
         }
         LazyColumn(Modifier.weight(1f), state = list) {
-            if (remote.tracks.isEmpty()) {
+            if (remote.tracks.isEmpty() && status != null) {
                 item {
                     Text(
                         "This playlist is empty. Use ⋮ → Add music… to fill it.",
@@ -444,7 +538,7 @@ fun PlayerScreen(
 
         HorizontalDivider()
         if (status?.testing == true) {
-            TextButton(onClick = test, modifier = Modifier.fillMaxWidth()) { Text("A format test is running: show it") }
+            PlainButton(onClick = test, modifier = Modifier.fillMaxWidth()) { Text("A format test is running: show it") }
         }
         remote.message?.let {
             Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.error)
@@ -489,15 +583,35 @@ fun PlayerScreen(
                 }
             },
             confirmButton = {},
-            dismissButton = { TextButton(onClick = { asking = false }) { Text("Cancel") } },
+            dismissButton = { PlainButton(onClick = { asking = false }) { Text("Cancel") } },
+        )
+    }
+    if (gains) {
+        AlertDialog(
+            onDismissRequest = { gains = false },
+            title = { Text("ReplayGain") },
+            text = {
+                Column {
+                    Text("On the System output only: the others play every sample as it is.")
+                    Spacer(Modifier.size(12.dp))
+                    gainModes.forEach { (key, label, about) ->
+                        QualityChoice(label, about, status?.gain == key) {
+                            gains = false
+                            remote.act { it.gain(key) }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { PlainButton(onClick = { gains = false }) { Text("Cancel") } },
         )
     }
     confirm?.let { (question, action) ->
         AlertDialog(
             onDismissRequest = { confirm = null },
             text = { Text(question) },
-            confirmButton = { TextButton(onClick = { confirm = null; action() }) { Text("Yes") } },
-            dismissButton = { TextButton(onClick = { confirm = null }) { Text("No") } },
+            confirmButton = { PlainButton(onClick = { confirm = null; action() }) { Text("Yes") } },
+            dismissButton = { PlainButton(onClick = { confirm = null }) { Text("No") } },
         )
     }
 }
@@ -523,20 +637,27 @@ fun NowPlaying(remote: Remote) {
     val position = (drag ?: (status?.position ?: 0.0).toFloat()).coerceIn(0f, duration)
 
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Text(
-            track?.title ?: "Stopped",
-            style = MaterialTheme.typography.titleMedium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            if (track == null) "" else listOf(track.artist, track.album).filter { it.isNotEmpty() }.joinToString(" · "),
-            style = MaterialTheme.typography.bodySmall,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (!stopped) {
-            Text(status?.info ?: "", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            remote.cover?.takeIf { !stopped }?.let {
+                Image(it, null, Modifier.padding(end = 12.dp).size(56.dp), contentScale = ContentScale.Fit)
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    track?.title ?: "Stopped",
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    if (track == null) "" else listOf(track.artist, track.album).filter { it.isNotEmpty() }.joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!stopped) {
+                    Text(status?.info ?: "", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
         Slider(
             value = position,
@@ -557,7 +678,7 @@ fun NowPlaying(remote: Remote) {
             var level by remember { mutableStateOf<Float?>(null) }
             val muted = status.muted == true
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { remote.act { it.mute(!muted) } }) {
+                PlainButton(onClick = { remote.act { it.mute(!muted) } }) {
                     Text(if (muted) "Unmute" else "Mute")
                 }
                 Slider(
@@ -632,13 +753,21 @@ fun Glyph(shape: Shape, box: Int = 64, onClick: () -> Unit) {
 
 @Composable
 fun NameDialog(title: String, initial: String, done: (String?) -> Unit) {
-    var name by remember { mutableStateOf(initial) }
+    // Begun after the name there is.
+    var field by remember { mutableStateOf(TextFieldValue(initial, TextRange(initial.length))) }
+    val name = field.text
     AlertDialog(
         onDismissRequest = { done(null) },
         title = { Text(title) },
-        text = { OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true) },
-        confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = { done(name.trim()) }) { Text("OK") } },
-        dismissButton = { TextButton(onClick = { done(null) }) { Text("Cancel") } },
+        text = {
+            OutlinedTextField(
+                value = field, onValueChange = { field = it }, singleLine = true, modifier = Modifier.begin().remoteField(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { if (name.isNotBlank()) done(name.trim()) }),
+            )
+        },
+        confirmButton = { PlainButton(enabled = name.isNotBlank(), onClick = { done(name.trim()) }) { Text("OK") } },
+        dismissButton = { PlainButton(onClick = { done(null) }) { Text("Cancel") } },
     )
 }
 
@@ -651,23 +780,34 @@ fun Browser(remote: Remote, close: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     val playlist = remote.selected
 
+    // The folder that was open before one that couldn't be read.
+    var before by remember { mutableStateOf("") }
+
     LaunchedEffect(path) {
         try {
             folder = remote.browse(path)
+            before = path
             error = null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            folder = null
             error = e.message ?: "Could not read the folder"
         }
     }
     val up = {
         val parent = folder?.parent
-        if (parent == null) close() else path = parent
+        when {
+            folder == null && path != before -> path = before
+            parent == null -> close()
+            else -> path = parent
+        }
     }
     BackHandler(onBack = up)
 
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = up) { Text("←", style = MaterialTheme.typography.titleLarge) }
+            PlainButton(onClick = up) { Text("←", style = MaterialTheme.typography.titleLarge) }
             Text(
                 if (path.isEmpty()) "Library" else path.substringAfterLast('/'),
                 style = MaterialTheme.typography.titleMedium,
@@ -676,14 +816,14 @@ fun Browser(remote: Remote, close: () -> Unit) {
                 modifier = Modifier.weight(1f),
             )
             if (path.isNotEmpty() && playlist != null) {
-                Button(onClick = {
+                MainButton(onClick = {
                     val folderPath = path
                     remote.act { it.add(playlist, listOf(folderPath)) }
                     Toast.makeText(context, "Adding ${folderPath.substringAfterLast('/')}", Toast.LENGTH_SHORT).show()
                     close()
                 }) { Text("Add folder") }
             }
-            TextButton(onClick = close) { Text("Done") }
+            PlainButton(onClick = close) { Text("Done") }
         }
         HorizontalDivider()
         error?.let { Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) }
@@ -741,6 +881,7 @@ fun Search(remote: Remote, close: () -> Unit) {
     LaunchedEffect(query, all, playlist) {
         if (query.isBlank()) {
             results = null
+            error = null
             return@LaunchedEffect
         }
         // Wait for a pause in the typing.
@@ -748,6 +889,8 @@ fun Search(remote: Remote, close: () -> Unit) {
         try {
             results = remote.search(query.trim(), if (all) null else playlist)
             error = null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = e.message ?: "Search failed"
         }
@@ -755,7 +898,7 @@ fun Search(remote: Remote, close: () -> Unit) {
 
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = close) { Text("←", style = MaterialTheme.typography.titleLarge) }
+            PlainButton(onClick = close) { Text("←", style = MaterialTheme.typography.titleLarge) }
             OutlinedTextField(
                 value = query,
                 onValueChange = { remote.query = it },

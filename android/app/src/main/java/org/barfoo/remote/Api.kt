@@ -1,5 +1,7 @@
 package org.barfoo.remote
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -36,6 +38,8 @@ data class Status(
     val name: String, val state: String, val playlist: Long?, val index: Int?, val track: Track?,
     val position: Double, val duration: Double, val info: String, val output: String,
     val shuffle: Boolean, val rev: Long, val error: String,
+    /** ReplayGain: "off", "track", "album" or "auto"; null from a barfoo too old to say. */
+    val gain: String?,
     /** The amp's volume (0-100) and mute, when the output is the DLNA amp and it answered. */
     val volume: Int?, val muted: Boolean?,
     /** Set while the output is a phone and something is playing. */
@@ -90,6 +94,15 @@ private fun <T> JSONArray.map(f: (JSONObject) -> T): List<T> = (0 until length()
 
 private fun entries(a: JSONArray) = a.map { Entry(it.getString("name"), it.getString("path")) }
 
+/** A picture no larger than it needs to be: at least [size] pixels a side, where it has them. */
+fun picture(data: ByteArray, size: Int = 400): Bitmap? = runCatching {
+    val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(data, 0, data.size, o)
+    var by = 1
+    while (minOf(o.outWidth, o.outHeight) / (by * 2) >= size) by *= 2
+    BitmapFactory.decodeByteArray(data, 0, data.size, BitmapFactory.Options().apply { inSampleSize = by })
+}.getOrNull()
+
 /** Blocking calls to barfoo's remote-control API; run them off the main thread. */
 class Api(private val player: Player) {
     private fun call(method: String, path: String, body: JSONObject? = null): String {
@@ -131,6 +144,7 @@ class Api(private val player: Player) {
             if (o.isNull("track")) null else track(o.getJSONObject("track")),
             o.getDouble("position"), o.getDouble("duration"), o.getString("info"),
             o.getString("output"), o.getBoolean("shuffle"), o.getLong("rev"), o.getString("error"),
+            if (o.isNull("gain")) null else o.getString("gain"),
             if (o.isNull("volume")) null else o.optInt("volume"),
             if (o.isNull("muted")) null else o.optBoolean("muted"),
             o.optJSONObject("stream")?.let {
@@ -143,6 +157,18 @@ class Api(private val player: Player) {
             devices,
             if (o.isNull("device")) null else devices.firstOrNull { it.id == o.getString("device") },
         )
+    }
+
+    /** A track's cover, as it is on the player's disk; null when it has none, or the player is too old to say. */
+    fun cover(track: Long): ByteArray? {
+        val c = URL("${player.base}/art/$track").openConnection() as HttpURLConnection
+        return try {
+            c.connectTimeout = 3000
+            c.readTimeout = 20000
+            if (c.responseCode == 200) c.inputStream.use { it.readBytes() } else null
+        } finally {
+            c.disconnect()
+        }
     }
 
     fun playlists(): List<Playlist> =
@@ -202,6 +228,7 @@ class Api(private val player: Player) {
 
     /** The address of a stream from the player. */
     fun streamUrl(s: Stream): String = "http://${if (player.host.contains(':')) "[${player.host}]" else player.host}:${s.port}${s.path}"
+    fun gain(mode: String) = post("gain", "gain" to mode)
     fun shuffle(on: Boolean) = post("shuffle", "on" to on)
     fun volume(level: Int) = post("volume", "level" to level)
     fun mute(on: Boolean) = post("volume", "muted" to on)
@@ -236,7 +263,7 @@ class Api(private val player: Player) {
             call(
                 "POST", "iso",
                 JSONObject().put("all", p.all).put("both", p.both).apply {
-                    // The one list when both kinds are loaded; the multi-channel list on its own otherwise.
+                    // The one list when both kinds are loaded; the two lists otherwise.
                     if (p.both) put("order", JSONArray(p.order)) else put("multi", JSONArray(p.multi)).put("stereo", JSONArray(p.stereo))
                 },
             ),

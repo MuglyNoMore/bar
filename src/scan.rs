@@ -19,7 +19,7 @@ pub fn is_audio(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// All audio files under the given paths, in natural (sorted) order.
+/// All audio files under the given paths, each folder's in file-name order.
 pub fn expand(paths: &[PathBuf]) -> Vec<String> {
     expand_counted(paths, &AtomicUsize::new(0))
 }
@@ -170,6 +170,17 @@ fn keep(mut tracks: Vec<Track>, versions: &[Version], chosen: &[usize]) -> Vec<T
 /// With `ask`, a disc with several versions is offered there, and those after it wait for the
 /// answer (they are read meanwhile); otherwise ISO Track Loading picks.
 pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(T, Vec<Track>)>, ask: Option<Sender<Offer>>) -> Arc<Progress> {
+    spawn_with(paths, tag, tx, ask, crate::filecache::probe)
+}
+
+/// `spawn`, reading each file with `probe`.
+fn spawn_with<T: Copy + Send + 'static>(
+    paths: Vec<PathBuf>,
+    tag: T,
+    tx: Sender<(T, Vec<Track>)>,
+    ask: Option<Sender<Offer>>,
+    probe: fn(&str, bool) -> (anyhow::Result<crate::filecache::Read>, bool),
+) -> Arc<Progress> {
     let ask = ask.filter(|_| crate::isoformat::asking());
     let progress = Arc::new(Progress::default());
     let p = progress.clone();
@@ -209,20 +220,29 @@ pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(
                     if i >= n {
                         return;
                     }
-                    let disc = files[i].to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(&files[i]);
-                    let (read, fresh) = crate::filecache::probe(&files[i], asking);
+                    let f = &files[i];
+                    let disc = f.to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(f);
+                    let (read, fresh) = match std::panic::catch_unwind(|| probe(f, asking)) {
+                        Ok((read, fresh)) => (Ok(read), fresh),
+                        Err(p) => (Err(p), true),
+                    };
                     if fresh {
                         p.fresh.fetch_add(1, Ordering::Relaxed);
                     }
                     let tracks = match read {
-                        Ok(r) => (r.tracks, r.versions),
-                        Err(e) => {
+                        Ok(Ok(r)) => (r.tracks, r.versions),
+                        Ok(Err(e)) => {
                             // A disc image that can't be read (copy protection, damage) is
                             // reported rather than left out without a word.
-                            let f = &files[i];
                             if disc {
                                 crate::errlog::report(f, &format!("not added: {e:#}"));
                             }
+                            Default::default()
+                        }
+                        // A file that trips a fault in barfoo's own reading is reported and
+                        // left out; the add waits for every file, so it must still count.
+                        Err(p) => {
+                            crate::errlog::report(f, &format!("not added: barfoo failed reading it ({})", crate::errlog::panic_text(&*p)));
                             Default::default()
                         }
                     };
@@ -310,5 +330,30 @@ mod tests {
         // In a folder they are passed over.
         assert_eq!(names(dir.clone()), ["1.mp3", "2.mp3", "a.flac", "b.flac"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_panics_is_left_out_and_the_add_ends() {
+        let dir = std::env::temp_dir().join(format!("barfoo-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["1.flac", "2.flac", "3.flac"] {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        let probe: fn(&str, bool) -> (anyhow::Result<crate::filecache::Read>, bool) = |p, _| {
+            if p.ends_with("2.flac") {
+                panic!("a damaged file");
+            }
+            (Ok(crate::filecache::Read { tracks: vec![Track { path: p.into(), ..Default::default() }], versions: Vec::new() }), true)
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let progress = spawn_with(vec![dir.clone()], (), tx, None, probe);
+        let mut got = Vec::new();
+        // The sender goes when the add is over.
+        while let Ok((_, tracks)) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            got.extend(tracks.into_iter().map(|t| t.path));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(progress.finished.load(Ordering::Relaxed), "the add never ended");
+        assert_eq!(got, [dir.join("1.flac"), dir.join("3.flac")].map(|p| p.to_string_lossy().into_owned()));
     }
 }

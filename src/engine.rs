@@ -1,8 +1,9 @@
-//! Playback thread: decodes the queue and feeds ALSA. Consecutive tracks with the same PCM
+//! Playback thread: feeds the output device with the queue, decoded ahead of it (see `ahead`), or hands
+//! the tracks to a DLNA renderer or the companion app's phone to play. Consecutive tracks with the same PCM
 //! format share one open device stream, which is what makes playback gapless.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
-use crate::decode::Stream;
+use crate::ahead::{Ahead, Opening};
 use crate::output::DeviceOut;
 use crate::track::Track;
 use crate::dlna::Renderer;
@@ -20,7 +21,7 @@ pub enum Cmd {
     Seek(f64),
     Next,
     Prev,
-    /// Switch output. Stops playback.
+    /// Switch output. Stops playback, except that a switch to the phone carries on there.
     Output(Out),
     /// The renderer the DLNA output plays on (until then, the one the settings name).
     Renderer(crate::dlna::Device),
@@ -40,6 +41,9 @@ pub enum Cmd {
     Mute(bool),
     /// The queue was reordered: the playing track is now at this index.
     Current(usize),
+    /// The queue changed and the playing track is no longer in it: it plays on, and the track
+    /// that took its place, which plays next, is at this index.
+    Gone(usize),
     /// The companion app that the phone output plays on, and the quality it asked for.
     /// Restarts the playing track (where it was) when the phone output is playing.
     PhoneTarget { client: String, quality: Quality },
@@ -127,9 +131,11 @@ impl Gain {
 /// Where the audio goes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Out {
-    /// Exclusive, bit-perfect ALSA HDMI device (with bitstream passthrough).
+    /// Exclusive, bit-perfect device with bitstream passthrough: the ALSA HDMI device, or
+    /// WASAPI exclusive mode on Windows.
     Hdmi,
-    /// The desktop's sound server: PipeWire converts rate, channels and format for the sink.
+    /// The system's sound server (PipeWire; shared mode on Windows; Android's mixer), which
+    /// converts rate, channels and format for the sink.
     PipeWire,
     /// The network renderer.
     Dlna,
@@ -154,6 +160,7 @@ impl Out {
             Out::Hdmi if cfg!(windows) => "Exclusive (bit-perfect)",
             Out::Hdmi => "HDMI (bit-perfect)",
             Out::PipeWire if cfg!(windows) => "System (Windows)",
+            Out::PipeWire if cfg!(target_os = "android") => "System (Android)",
             Out::PipeWire => "System (PipeWire)",
             Out::Dlna => "DLNA amp",
             Out::Phone => "Phone (barfoo app)",
@@ -219,13 +226,13 @@ impl Player {
             .spawn(move || {
                 let sink = crate::output::passthrough_codecs(&device);
                 let mut e = Engine {
-                    rx, etx, queue: q, hdmi: (device.clone(), sink.clone()), device, buffer_ms, cur: None, sink, out: None,
-                    paused: false, dlna: false, link: None, renderer: None, server: None, remote: None, shuffle: false, order: Vec::new(),
+                    rx, etx, queue: q, hdmi: (device.clone(), sink.clone()), device, buffer_ms, cur: None, next: None, sink, out: None,
+                    paused: false, toggled: None, dlna: false, link: None, renderer: None, remote: None, shuffle: false, order: Vec::new(),
                     pipewire: false, gain_mode: Gain::Off, gain: 1.0, gain_info: String::new(),
                     chan_db: Default::default(), chan_factor: Vec::new(),
                     volume: None, volume_check: Instant::now(),
                     phone: false, phone_client: String::new(), phone_quality: Quality::High, phone_server: None, phone_now: None,
-                    phone_gen: 0, last_pos: std::cell::Cell::new(0.0),
+                    phone_gen: 0, last_pos: std::cell::Cell::new(0.0), gone: std::cell::Cell::new(false),
                 };
                 e.select(Out::from_env().unwrap_or(Out::PipeWire));
                 e.run()
@@ -244,6 +251,27 @@ impl Player {
         let _ = self.tx.send(cmd);
     }
 
+    /// Put `tracks` in the queue in place of what is there, while the track with playlist
+    /// entry `playing` plays on (0: none does). The engine is told where that track is now or,
+    /// when it was taken out, where the track after it is. Returns its new index, if it has one.
+    pub fn requeue(&self, tracks: Vec<Arc<Track>>, playing: i64) -> Option<usize> {
+        let mut q = self.queue.lock().unwrap();
+        let place = placed(&q, &tracks, playing);
+        *q = tracks;
+        drop(q);
+        match place {
+            Some(Ok(i)) => {
+                self.send(Cmd::Current(i));
+                Some(i)
+            }
+            Some(Err(next)) => {
+                self.send(Cmd::Gone(next));
+                None
+            }
+            None => None,
+        }
+    }
+
     /// Silence the output straight away, waiting briefly for it to happen.
     pub fn quit(&self) {
         let (tx, rx) = channel();
@@ -253,26 +281,50 @@ impl Player {
     }
 }
 
+/// Where the track with playlist entry `playing` (0: none) is in `new`: `Ok` with its index or,
+/// when it was taken out, `Err` with the index of the first track after it in `old` that is
+/// still there (`new.len()` when none is). None when it wasn't in `old` either.
+fn placed(old: &[Arc<Track>], new: &[Arc<Track>], playing: i64) -> Option<Result<usize, usize>> {
+    if playing == 0 {
+        return None;
+    }
+    if let Some(i) = new.iter().position(|t| t.id == playing) {
+        return Some(Ok(i));
+    }
+    let at = old.iter().position(|t| t.id == playing)?;
+    let index: std::collections::HashMap<i64, usize> = new.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    Some(Err(old[at + 1..].iter().find_map(|t| index.get(&t.id).copied()).unwrap_or(new.len())))
+}
+
+/// Whether both are the same piece of the same file.
+fn same_audio(a: &Track, b: &Track) -> bool {
+    a.path == b.path && a.subtrack == b.subtrack && a.start == b.start && a.end == b.end
+}
+
 struct Engine {
     rx: Receiver<Cmd>,
     etx: Sender<Event>,
     queue: Queue,
-    /// The ALSA device in use: the HDMI device, or PipeWire's.
+    /// The output device in use: the HDMI device, or the System output's.
     device: String,
     /// The HDMI device and the bitstreams it accepts, kept while another output is chosen.
     hdmi: (String, Vec<String>),
     buffer_ms: u32,
-    cur: Option<(usize, Stream)>,
+    cur: Option<(usize, Ahead)>,
+    /// The track that comes next, opened while the end of the current one is still to be heard: opening
+    /// one can take longer than the device's buffer lasts.
+    next: Option<(Arc<Track>, Opening)>,
     /// Compressed formats the sink accepts as a bitstream.
     sink: Vec<String>,
     out: Option<DeviceOut>,
     paused: bool,
-    /// DLNA output selected; `link` is the renderer and our media server once found.
+    /// When pause was last changed here and the phone hasn't said yet that it followed.
+    toggled: Option<Instant>,
+    /// DLNA output selected; `link` is the renderer and the media server once found.
     dlna: bool,
-    link: Option<(Renderer, Server)>,
-    /// The renderer chosen, and our media server kept from the one before it.
+    link: Option<(Renderer, Arc<Server>)>,
+    /// The renderer chosen.
     renderer: Option<crate::dlna::Device>,
-    server: Option<Server>,
     remote: Option<Remote>,
     shuffle: bool,
     /// Random playing order (queue indices) while shuffle is on; rebuilt when stale.
@@ -294,17 +346,21 @@ struct Engine {
     phone: bool,
     phone_client: String,
     phone_quality: Quality,
-    /// Our media server, started the first time the phone output plays.
-    phone_server: Option<Server>,
+    /// The media server, once the phone output has played.
+    phone_server: Option<Arc<Server>>,
     phone_now: Option<OnPhone>,
     phone_gen: u64,
     /// The last position reported, whatever the output.
     last_pos: std::cell::Cell<f64>,
+    /// The playing track was taken out of the queue (`Cmd::Gone`): the current index is then
+    /// the track that took its place, which plays next. Over once a track starts.
+    gone: std::cell::Cell<bool>,
 }
 
 /// The track the phone is playing.
 struct OnPhone {
     idx: usize,
+    track: Arc<Track>,
     stream: PhoneStream,
     /// When the stream was handed over, and when the phone last reported on it.
     since: Instant,
@@ -317,21 +373,63 @@ struct OnPhone {
 /// then between reports.
 const PHONE_START: Duration = Duration::from_secs(30);
 const PHONE_SILENCE: Duration = Duration::from_secs(20);
+/// How long the phone may take to follow a pause or resume made here: it asks for the state every
+/// two seconds with its screen off.
+const PHONE_FOLLOWS: Duration = Duration::from_secs(4);
 
 /// What the renderer is playing on our behalf.
 struct Remote {
     idx: usize,
     /// Track queued as the gapless follow-on: queue index, URL path and its span.
     next: Option<(usize, String, Span)>,
-    /// When the renderer plays several SACD tracks as one stream: each track's queue index
-    /// and where it starts in the stream (seconds). Empty for a stream of one track.
+    /// When the renderer plays several SACD tracks as one stream, those tracks in stream
+    /// order. Empty for a stream of one track.
     span: Span,
+    /// Which of `span` is playing.
+    part: usize,
     started: Instant,
     seen_playing: bool,
+    /// Polls in a row the renderer didn't answer, and when it last did.
     failures: u32,
+    answered: Instant,
 }
 
-type Span = Vec<(usize, f64)>;
+/// One track of a stream of several.
+#[derive(Clone)]
+struct Part {
+    /// Its queue index; None once it was taken out of the queue.
+    idx: Option<usize>,
+    /// Its playlist entry, to find it again when the queue changes.
+    id: i64,
+    /// Where it starts in the stream, seconds.
+    at: f64,
+}
+
+type Span = Vec<Part>;
+
+/// What a stream handed to the phone is.
+#[derive(Clone, Copy, PartialEq)]
+enum Load {
+    /// A track starting.
+    New,
+    /// The playing track from another place.
+    Seek,
+    /// The playing track again, for another phone or at another quality.
+    Again,
+}
+
+/// How long a renderer may go without answering before contact counts as lost.
+const LOST: Duration = Duration::from_secs(10);
+
+/// Put the items in a random order (xorshift; the seed can't be 0).
+pub fn shuffle<T>(items: &mut [T], seed: &mut u64) {
+    for i in (1..items.len()).rev() {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        items.swap(i, (*seed % (i as u64 + 1)) as usize);
+    }
+}
 
 impl Engine {
     /// Make `order` a random permutation of the queue that starts with `current`.
@@ -346,17 +444,21 @@ impl Engine {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(1)
             | 1;
-        for i in (1..rest.len()).rev() {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            rest.swap(i, (seed % (i as u64 + 1)) as usize);
-        }
+        shuffle(&mut rest, &mut seed);
         self.order = std::iter::once(current).filter(|c| *c < len).chain(rest).collect();
     }
 
-    /// Queue index to play after `idx` (an index past the end means "nothing left").
+    /// Queue index to play after the current track, at `idx` (an index past the end means
+    /// "nothing left"). One taken out of the queue is followed by the track at `idx` itself.
     fn following(&mut self, idx: usize) -> usize {
+        if self.gone.get() {
+            return idx;
+        }
+        self.after(idx)
+    }
+
+    /// Queue index to play after the track at `idx`.
+    fn after(&mut self, idx: usize) -> usize {
         if !self.shuffle {
             return idx + 1;
         }
@@ -414,14 +516,16 @@ impl Engine {
         let p = s.publish_span(&track, last);
         let span: Span = if p.spans {
             match crate::dsdpad::span_offsets(&track.path, track.subtrack, last) {
-                Ok(o) if o.len() == run.len() => run.iter().zip(o).map(|(i, (_, at))| (*i, at)).collect(),
+                Ok(o) if o.len() == run.len() && tracks.len() == run.len() => {
+                    run.iter().zip(&tracks).zip(o).map(|((i, t), (_, at))| Part { idx: Some(*i), id: t.id, at }).collect()
+                }
                 _ => Vec::new(),
             }
         } else {
             Vec::new()
         };
         let duration = match (span.last(), tracks.last()) {
-            (Some((_, at)), Some(t)) => at + t.duration,
+            (Some(part), Some(t)) => part.at + t.duration,
             _ => track.duration,
         };
         r.set_uri(next, &self.url(&p.path), p.mime, p.features, &track.display_title(), &track.artist, &track.album, duration)
@@ -430,20 +534,14 @@ impl Engine {
         Ok(Some((p.path, format!("{} | {} → DLNA {}", track.codec.to_uppercase(), how, r.label()), span)))
     }
 
-    /// Find the renderer and start our media server, once.
+    /// Find the renderer, and the media server it fetches from, unless they are known.
     fn ensure_link(&mut self) -> bool {
         if self.link.is_none() {
             let found = match &self.renderer {
                 Some(d) => crate::dlna::find(d),
                 None => crate::dlna::discover(&crate::config::dlna_renderer()),
             };
-            let found = found.and_then(|r| {
-                let server = match self.server.take() {
-                    Some(s) => s,
-                    None => Server::start(crate::config::DLNA_PORT)?,
-                };
-                Ok((r, server))
-            });
+            let found = found.and_then(|r| Ok((r, crate::httpd::shared()?)));
             match found {
                 Ok((r, s)) => {
                     s.set_device(&r.id);
@@ -458,12 +556,22 @@ impl Engine {
         true
     }
 
+    /// Forget the renderer, so that the next track looks for it again: it may come back at
+    /// another address.
+    fn drop_link(&mut self) {
+        self.link = None;
+        self.volume = None;
+    }
+
     /// Read the amp's volume and mute, telling the window when they changed (also when they
-    /// were changed on the amp or by another app).
+    /// were changed on the amp or by another app). A renderer that doesn't answer is asked
+    /// again only after a while, as each try holds up the playback thread.
     fn poll_volume(&mut self, force: bool) {
-        self.volume_check = Instant::now() + Duration::from_secs(2);
+        self.volume_check = Instant::now() + Duration::from_secs(30);
         let Some((r, _)) = self.link.as_ref() else { return };
-        let (Ok(v), Ok(m)) = (r.volume(), r.muted()) else { return };
+        let Ok(v) = r.volume() else { return };
+        let Ok(m) = r.muted() else { return };
+        self.volume_check = Instant::now() + Duration::from_secs(2);
         if force || self.volume != Some((v, m)) {
             self.volume = Some((v, m));
             self.emit(Event::Volume(v, m));
@@ -471,6 +579,7 @@ impl Engine {
     }
 
     fn remote_start(&mut self, idx: usize) {
+        self.gone.set(false);
         if crate::formattest::running() {
             self.emit(Event::Error("a format test is using the renderer: stop it first".into()));
             return self.emit(Event::Stopped);
@@ -485,13 +594,19 @@ impl Engine {
         match loaded {
             Ok(Some((_, info, span))) => {
                 self.paused = false;
-                self.remote = Some(Remote { idx, next: None, span, started: Instant::now(), seen_playing: false, failures: 0 });
+                let now = Instant::now();
+                self.remote = Some(Remote { idx, next: None, span, part: 0, started: now, seen_playing: false, failures: 0, answered: now });
                 self.emit(Event::TrackStarted(idx, info));
                 self.remote_queue_next();
             }
             Ok(None) => self.remote_stop(),
             Err(e) => {
                 self.emit(Event::Error(e));
+                // No answer at all: it may be back later at another address, so it is looked for
+                // again next time. One that answered and refused stays known.
+                if self.link.as_ref().is_some_and(|(r, _)| r.state().is_err()) {
+                    self.drop_link();
+                }
                 self.remote_stop();
             }
         }
@@ -499,9 +614,15 @@ impl Engine {
 
     /// Queue the following track on the renderer so it can join without a gap.
     fn remote_queue_next(&mut self) {
-        // After the last track of the stream now playing.
-        let Some(cur) = self.remote.as_ref().map(|r| r.span.last().map(|s| s.0).unwrap_or(r.idx)) else { return };
-        let idx = self.following(cur);
+        let Some(r) = self.remote.as_ref() else { return };
+        // After the stream now playing: after its last track still in the queue, or, when the
+        // playing track is its last, after that one.
+        let later = r.span.iter().skip(r.part + 1).rev().find_map(|p| p.idx);
+        let cur = r.idx;
+        let idx = match later {
+            Some(last) => self.after(last),
+            None => self.following(cur),
+        };
         let next = self.remote_load(idx, true).ok().flatten().map(|(path, _, span)| (idx, path, span));
         if let Some(r) = self.remote.as_mut() {
             r.next = next;
@@ -519,25 +640,28 @@ impl Engine {
     /// Follow the renderer: position, pause state, gapless hand-over and end of track.
     fn remote_poll(&mut self) {
         let (Some(rem), Some((r, _))) = (self.remote.as_mut(), self.link.as_ref()) else { return };
-        let (state, pos) = match (r.state(), r.position()) {
-            (Ok(s), Ok(p)) => (s, p),
-            _ => {
-                rem.failures += 1;
-                if rem.failures >= 6 {
-                    self.remote = None;
-                    self.emit(Event::Error("lost contact with the DLNA renderer".into()));
-                    self.emit(Event::Stopped);
-                }
-                return;
+        // One question after the other: a renderer that has gone quiet costs one timeout a poll.
+        let answer = r.state().and_then(|s| Ok((s, r.position()?)));
+        let Ok((state, pos)) = answer else {
+            rem.failures += 1;
+            // Silent for a while, over a few polls (one lost packet isn't enough): gone.
+            if rem.failures >= 3 && rem.answered.elapsed() > LOST {
+                self.remote = None;
+                self.drop_link();
+                self.emit(Event::Error("lost contact with the DLNA renderer".into()));
+                self.emit(Event::Stopped);
             }
+            return;
         };
         rem.failures = 0;
+        rem.answered = Instant::now();
         if let Some((idx, path, span)) = rem.next.clone() {
             if pos.uri.contains(&path) {
                 // The renderer moved on to the queued track by itself.
                 rem.idx = idx;
                 rem.next = None;
                 rem.span = span;
+                rem.part = 0;
                 rem.started = Instant::now();
                 let info = self.queue.lock().unwrap().get(idx).map(|t| t.codec.to_uppercase()).unwrap_or_default();
                 let name = r.label();
@@ -548,16 +672,19 @@ impl Engine {
         match state.as_str() {
             "PLAYING" => {
                 rem.seen_playing = true;
-                // In a stream of several tracks: which one is playing, and how far into it.
+                // In a stream of several tracks: which one is playing, and how far into it. One
+                // taken out of the queue meanwhile plays on unannounced.
                 let mut secs = pos.secs;
                 let mut moved = None;
-                if let Some(k) = rem.span.iter().rposition(|(_, at)| *at <= pos.secs + 0.25) {
-                    let (i, at) = rem.span[k];
-                    secs = (pos.secs - at).max(0.0);
-                    if i != rem.idx {
-                        rem.idx = i;
+                if let Some(k) = rem.span.iter().rposition(|p| p.at <= pos.secs + 0.25) {
+                    secs = (pos.secs - rem.span[k].at).max(0.0);
+                    if k != rem.part {
+                        rem.part = k;
                         rem.started = Instant::now();
-                        moved = Some(i);
+                        if let Some(i) = rem.span[k].idx {
+                            rem.idx = i;
+                            moved = Some(i);
+                        }
                     }
                 }
                 if self.paused {
@@ -631,7 +758,7 @@ impl Engine {
             Cmd::Seek(secs) => {
                 if let (Some(rem), Some(r)) = (&self.remote, r) {
                     // Within a stream of several tracks, from where this track starts in it.
-                    let at = rem.span.iter().find(|(i, _)| *i == rem.idx).map(|s| s.1).unwrap_or(0.0);
+                    let at = rem.span.get(rem.part).map(|p| p.at).unwrap_or(0.0);
                     match r.seek(at + secs) {
                         Ok(()) => self.emit(Event::Position(secs)),
                         Err(e) => self.emit(Event::Error(format!("{e:#}"))),
@@ -639,24 +766,25 @@ impl Engine {
                 }
             }
             Cmd::Output(_) | Cmd::Renderer(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::ChannelGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_)
-            | Cmd::PhoneTarget { .. } | Cmd::PhoneReport { .. } => {}
+            | Cmd::Gone(_) | Cmd::PhoneTarget { .. } | Cmd::PhoneReport { .. } => {}
         }
     }
 
-    /// Hand track `idx` to the phone, starting `at` seconds in. A seek within the same track
-    /// (`seek`) keeps the status line as it is.
+    /// Hand track `idx` to the phone, starting `at` seconds in.
     fn phone_start(&mut self, idx: usize, at: f64) {
-        self.phone_load(idx, at, false)
+        self.gone.set(false);
+        let Some(track) = self.queue.lock().unwrap().get(idx).cloned() else { return self.phone_stop() };
+        self.phone_load(idx, track, at, Load::New)
     }
 
-    fn phone_load(&mut self, idx: usize, at: f64, seek: bool) {
-        let Some(track) = self.queue.lock().unwrap().get(idx).cloned() else { return self.phone_stop() };
+    /// Hand `track`, at queue index `idx`, to the phone, starting `at` seconds in.
+    fn phone_load(&mut self, idx: usize, track: Arc<Track>, at: f64, how: Load) {
         if self.phone_client.is_empty() {
             self.emit(Event::Error("no phone has chosen this output: choose it in the barfoo app".into()));
             return self.phone_stop();
         }
         if self.phone_server.is_none() {
-            match Server::start(crate::config::DLNA_PORT) {
+            match crate::httpd::shared() {
                 Ok(s) => self.phone_server = Some(s),
                 Err(e) => {
                     self.emit(Event::Error(format!("can't serve the phone: {e:#}")));
@@ -672,17 +800,18 @@ impl Engine {
             client: self.phone_client.clone(), gen: self.phone_gen, port: server.port, path: item.path, start: at, seekable: item.seekable,
             quality: self.phone_quality,
         };
-        let fresh = self.phone_now.as_ref().is_none_or(|n| n.idx != idx);
-        let paused = self.paused && !fresh;
-        self.phone_now = Some(OnPhone { idx, stream: stream.clone(), since: Instant::now(), heard: None, position: at });
+        // Starting a track plays it; the same one again (new quality) stays paused.
+        let paused = self.paused && how != Load::New;
+        self.phone_now = Some(OnPhone { idx, track: track.clone(), stream: stream.clone(), since: Instant::now(), heard: None, position: at });
         self.emit(Event::Phone(Some(stream)));
-        if !seek {
+        // The status line names the stream, by the track's place in the queue: one taken out of
+        // the queue has none.
+        if how == Load::New || (how == Load::Again && !self.gone.get()) {
             let q = match self.phone_quality {
                 Quality::Low => "low quality",
                 Quality::High => "high quality",
             };
             self.emit(Event::TrackStarted(idx, format!("{} → {} → phone, {q}", track.codec.to_uppercase(), item.how)));
-            // Starting another track plays it; the same one again (new quality) stays paused.
             self.paused = paused;
             if paused {
                 self.emit(Event::Paused(true));
@@ -715,8 +844,12 @@ impl Engine {
                 }
                 let paused = state == PhoneState::Paused;
                 self.emit(Event::Position(position.max(0.0)));
-                // Paused or resumed on the phone itself (headphones pulled out, say).
-                if paused != self.paused {
+                // Paused or resumed on the phone itself (headphones pulled out, say). A report
+                // sent before the phone heard of a change made here doesn't undo that.
+                if paused == self.paused {
+                    self.toggled = None;
+                } else if self.toggled.is_none_or(|t| t.elapsed() > PHONE_FOLLOWS) {
+                    self.toggled = None;
                     self.paused = paused;
                     self.emit(Event::Paused(paused));
                 }
@@ -772,12 +905,13 @@ impl Engine {
             Cmd::TogglePause => {
                 if at.is_some() {
                     self.paused = !self.paused;
+                    self.toggled = Some(Instant::now());
                     self.emit(Event::Paused(self.paused));
                 }
             }
             Cmd::Seek(secs) => {
-                if let Some(i) = at {
-                    self.phone_load(i, secs, true);
+                if let Some((i, track)) = self.phone_now.as_ref().map(|n| (n.idx, n.track.clone())) {
+                    self.phone_load(i, track, secs, Load::Seek);
                 }
             }
             _ => {}
@@ -854,7 +988,10 @@ impl Engine {
     fn emit(&self, e: Event) {
         match e {
             Event::Position(p) => self.last_pos.set(p),
-            Event::TrackStarted(..) | Event::Stopped => self.last_pos.set(0.0),
+            Event::TrackStarted(..) | Event::Stopped => {
+                self.last_pos.set(0.0);
+                self.gone.set(false);
+            }
             _ => {}
         }
         let _ = self.etx.send(e);
@@ -862,6 +999,7 @@ impl Engine {
 
     fn stop(&mut self, discard: bool) {
         self.cur = None;
+        self.next = None;
         self.paused = false;
         if let Some(mut o) = self.out.take() {
             if discard {
@@ -876,10 +1014,21 @@ impl Engine {
     /// Start the track at `idx`. `discard` drops queued audio (user action) instead of
     /// letting it play out (natural track transition).
     fn start(&mut self, mut idx: usize, discard: bool) {
+        self.gone.set(false);
+        // Its decoding would slow down the next one's.
+        self.cur = None;
+        // Android tells what is connected now, which may have changed.
+        if cfg!(target_os = "android") && !self.pipewire {
+            self.sink = crate::output::passthrough_codecs(&self.device);
+        }
         loop {
             let track = self.queue.lock().unwrap().get(idx).cloned();
             let Some(track) = track else { return self.stop(discard) };
-            let dec = match Stream::open(&track, &self.sink) {
+            let opening = match self.next.take() {
+                Some((t, opening)) if same_audio(&t, &track) => Ok(opening),
+                _ => Ahead::begin(&track, &self.sink),
+            };
+            let dec = match opening.and_then(Opening::finish) {
                 Ok(d) => d,
                 Err(e) => {
                     self.emit(Event::Error(format!("{e:#}")));
@@ -903,6 +1052,11 @@ impl Engine {
                 }
                 match DeviceOut::open(&self.device, &want, self.buffer_ms) {
                     Ok(o) => self.out = Some(o),
+                    // What Android says of a device isn't always so: then the track is decoded.
+                    Err(_) if cfg!(target_os = "android") && want.spdif.is_some() => {
+                        self.sink.clear();
+                        continue;
+                    }
                     Err(e) => {
                         self.emit(Event::Error(format!("{e:#}")));
                         return self.stop(true);
@@ -910,8 +1064,9 @@ impl Engine {
                 }
             }
             let o = self.out.as_ref().unwrap();
+            let device = if cfg!(target_os = "android") && self.pipewire { "Android" } else { &self.device };
             let info = if dec.fmt().spdif.is_some() {
-                format!("{} bitstream (untouched) → {} {:?}", dec.codec().to_uppercase(), self.device, o.sample_format)
+                format!("{} bitstream (untouched) → {} {:?}", dec.codec().to_uppercase(), device, o.sample_format)
             } else {
                 format!(
                     "{} | {} Hz | {} bit | {} ch → {} {:?}",
@@ -919,7 +1074,7 @@ impl Engine {
                     dec.fmt().rate,
                     dec.fmt().bits,
                     dec.fmt().channels,
-                    self.device,
+                    device,
                     o.sample_format
                 )
             };
@@ -934,14 +1089,25 @@ impl Engine {
         }
     }
 
+    /// Opens the track after the current one, once that is decoded to its end.
+    fn prepare_next(&mut self) {
+        let Some((idx, dec)) = self.cur.as_ref() else { return };
+        if self.next.is_some() || !dec.ended() {
+            return;
+        }
+        let idx = self.following(*idx);
+        let track = self.queue.lock().unwrap().get(idx).cloned();
+        self.next = track.and_then(|t| Some((t.clone(), Ahead::begin(&t, &self.sink).ok()?)));
+    }
+
     fn handle(&mut self, cmd: Cmd) {
         if let Cmd::PhoneTarget { client, quality } = cmd {
             let changed = client != self.phone_client || quality != self.phone_quality;
             (self.phone_client, self.phone_quality) = (client, quality);
             if changed {
                 // Carry on from the same place, for the new phone or at the new quality.
-                if let Some(now) = self.phone_now.as_ref().map(|n| (n.idx, n.position)) {
-                    self.phone_start(now.0, now.1);
+                if let Some((i, track, at)) = self.phone_now.as_ref().map(|n| (n.idx, n.track.clone(), n.position)) {
+                    self.phone_load(i, track, at, Load::Again);
                 }
             }
             return;
@@ -949,7 +1115,11 @@ impl Engine {
         if let Cmd::PhoneReport { client, gen, position, state } = cmd {
             return self.phone_report(&client, gen, position, state);
         }
-        if let Cmd::Current(i) = cmd {
+        if let Cmd::Current(i) | Cmd::Gone(i) = cmd {
+            // Another track may come next now.
+            self.next = None;
+            let playing = self.cur.is_some() || self.remote.is_some() || self.phone_now.is_some();
+            self.gone.set(playing && matches!(cmd, Cmd::Gone(_)));
             if let Some(n) = self.phone_now.as_mut() {
                 n.idx = i;
             }
@@ -959,6 +1129,12 @@ impl Engine {
             self.order.clear();
             if let Some(r) = self.remote.as_mut() {
                 r.idx = i;
+                // Where the tracks of the stream playing are now.
+                let q = self.queue.lock().unwrap();
+                for p in r.span.iter_mut() {
+                    p.idx = q.iter().position(|t| t.id == p.id);
+                }
+                drop(q);
                 // The follow-on the renderer holds may no longer be the next row.
                 self.remote_queue_next();
             }
@@ -997,18 +1173,16 @@ impl Engine {
                 if self.remote.is_some() {
                     self.remote_stop();
                 }
-                if let Some((_, server)) = self.link.take() {
-                    self.server = Some(server);
-                }
-                self.volume = None;
+                self.drop_link();
             }
             self.renderer = Some(d);
             return;
         }
         if let Cmd::Output(o) = cmd {
-            // Switching to the phone mid-track carries on there from the same place.
+            // Switching to the phone mid-track carries on there from the same place (unless the
+            // track was taken out of the queue, which leaves it no place in the queue to name).
             let playing = self.cur.as_ref().map(|c| c.0).or(self.remote.as_ref().map(|r| r.idx)).or(self.phone_now.as_ref().map(|n| n.idx));
-            let resume = playing.filter(|_| o == Out::Phone && !self.phone).map(|i| (i, self.last_pos.get()));
+            let resume = playing.filter(|_| o == Out::Phone && !self.phone && !self.gone.get()).map(|i| (i, self.last_pos.get()));
             if self.phone_now.is_some() {
                 self.phone_stop();
             } else if self.remote.is_some() {
@@ -1023,8 +1197,10 @@ impl Engine {
                     r => format!("DLNA {r}"),
                 },
                 Out::PipeWire if cfg!(windows) => "Windows (system output)".to_string(),
+                Out::PipeWire if cfg!(target_os = "android") => "Android (system output)".to_string(),
                 Out::PipeWire => "PipeWire (system output)".to_string(),
                 Out::Hdmi if cfg!(windows) => format!("{} (exclusive)", self.device),
+                Out::Hdmi if cfg!(target_os = "android") => self.device.clone(),
                 Out::Hdmi => format!("HDMI {}", self.device),
                 Out::Phone => "the phone running the barfoo app".to_string(),
             };
@@ -1036,7 +1212,8 @@ impl Engine {
         }
         if let Cmd::ReplayGain(g) = cmd {
             self.gain_mode = g;
-            let track = self.cur.as_ref().and_then(|(i, _)| self.queue.lock().unwrap().get(*i).cloned());
+            // A track taken out of the queue keeps its gain: its index is another track's.
+            let track = self.cur.as_ref().filter(|_| !self.gone.get()).and_then(|(i, _)| self.queue.lock().unwrap().get(*i).cloned());
             if let Some(t) = track {
                 (self.gain, self.gain_info) = self.replaygain(&t);
             }
@@ -1053,6 +1230,7 @@ impl Engine {
         if let Cmd::Shuffle(on) = cmd {
             self.shuffle = on;
             self.order.clear();
+            self.next = None;
             if self.remote.is_some() {
                 // The renderer already holds the old "next" track; queue the new choice.
                 self.remote_queue_next();
@@ -1067,7 +1245,7 @@ impl Engine {
         }
         match cmd {
             Cmd::Output(_) | Cmd::Renderer(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::ChannelGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_)
-            | Cmd::PhoneTarget { .. } | Cmd::PhoneReport { .. } => {}
+            | Cmd::Gone(_) | Cmd::PhoneTarget { .. } | Cmd::PhoneReport { .. } => {}
             Cmd::Play(i) => {
                 self.order.clear();
                 self.start(i, true)
@@ -1170,6 +1348,7 @@ impl Engine {
                     let out = self.out.as_ref().unwrap();
                     let pos = chunk.pos + frames as f64 / out.fmt.rate as f64 - out.delay_secs();
                     self.emit(Event::Position(pos.max(0.0)));
+                    self.prepare_next();
                 }
                 Ok(None) => {
                     let next = self.following(idx);
@@ -1218,5 +1397,28 @@ mod channel_gain_tests {
         let mut f = vec![100, -100];
         scale(&mut f, 0.5, &[]);
         assert_eq!(f, vec![50, -50]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn where_the_playing_track_went() {
+        let t = |id| Arc::new(Track { id, ..Default::default() });
+        let old: Vec<_> = (1..=5).map(t).collect();
+        // Rows above it removed: it moved up.
+        assert_eq!(placed(&old, &[t(1), t(3), t(4), t(5)], 3), Some(Ok(1)));
+        // A sort: found wherever it went.
+        assert_eq!(placed(&old, &[t(5), t(4), t(3), t(2), t(1)], 3), Some(Ok(2)));
+        // Taken out: the track after it is next, at its new place.
+        assert_eq!(placed(&old, &[t(1), t(2), t(4), t(5)], 3), Some(Err(2)));
+        assert_eq!(placed(&old, &[t(1), t(5)], 3), Some(Err(1)));
+        // Taken out with everything after it: nothing is next.
+        assert_eq!(placed(&old, &[t(1), t(2)], 3), Some(Err(2)));
+        // Nothing playing, or playing from another list.
+        assert_eq!(placed(&old, &old, 0), None);
+        assert_eq!(placed(&old, &old[..2], 9), None);
     }
 }

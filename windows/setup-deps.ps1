@@ -4,7 +4,8 @@
 # -DaemonOnly leaves GTK out.
 #
 # vcpkg's ffmpeg port has no libbluray option, and barfoo reads Blu-ray discs through FFmpeg's
-# `bluray:` protocol, so the port is copied and given a `bluray` feature.
+# `bluray:` protocol, so the port is copied and given a `bluray` feature. Its LAME is 3.100,
+# so barfoo has its own port of 4.1, in windows\ports.
 
 param([switch]$DaemonOnly)
 
@@ -18,6 +19,10 @@ $port = "$overlay\ffmpeg"
 if (Test-Path $port) { Remove-Item -Recurse -Force $port }
 New-Item -ItemType Directory -Force $overlay | Out-Null
 Copy-Item -Recurse "$vcpkg\ports\ffmpeg" $port
+# Copied as well: used from here, vcpkg's records would name this folder.
+$lame = "$overlay\mp3lame"
+if (Test-Path $lame) { Remove-Item -Recurse -Force $lame }
+Copy-Item -Recurse "$PSScriptRoot\ports\mp3lame" $lame
 
 # Edited as text: files are written without a BOM, which vcpkg requires.
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -48,8 +53,8 @@ if("xml2" IN_LIST FEATURES)
 '@
 
 $triplet = 'x64-windows-release'
-# --recurse below lets a changed feature list rebuild what is installed. soxr is the resampler barfoo asks FFmpeg for.
-$packages = @('ffmpeg[core,avcodec,avdevice,avfilter,avformat,swresample,swscale,ffmpeg,zlib,bluray,soxr]')
+# --recurse below lets a changed feature list rebuild what is installed. soxr is the resampler barfoo asks FFmpeg for, mp3lame its MP3 encoder.
+$packages = @('ffmpeg[core,avcodec,avdevice,avfilter,avformat,swresample,swscale,ffmpeg,zlib,bluray,soxr,mp3lame]')
 # pkgconf is how the GTK crates find the libraries.
 if (-not $DaemonOnly) { $packages += 'gtk', 'pkgconf' }
 & "$vcpkg\vcpkg.exe" install @packages `

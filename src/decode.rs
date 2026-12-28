@@ -1,14 +1,18 @@
-//! FFmpeg-backed decoding. Integer PCM is passed through untouched (left-justified in i32);
-//! only float-output codecs (lossy formats, DSD) are converted.
+//! Decoding: FLAC, WavPack, MLP, TrueHD, DTS-HD Master Audio and DST with barfoo's own
+//! decoders, everything else with FFmpeg. Integer PCM is passed through untouched (left-justified
+//! in i32); only float-output codecs (lossy formats, DSD) are converted, and PCM above a rate
+//! limit (for DLNA).
 
+use crate::dsdpcm::{DsdPcm, Layout};
 use crate::dvda;
 use crate::dvdv;
+use crate::flacsrc::Flac;
 use crate::sacd::{self, Frame, FrameReader};
 use crate::track::{fmt_time, Track};
 use anyhow::{anyhow, bail, Context, Result};
 use ffmpeg_next as ff;
 use ff::format::sample::{Sample, Type};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 pub fn init() {
     ff::init().expect("ffmpeg init");
@@ -61,8 +65,11 @@ pub fn tpdf24(v: i32, state: &mut u64) -> i32 {
     (((v as i64 + noise + 128) >> 8).clamp(-0x80_0000, 0x7f_ffff) << 8) as i32
 }
 
+/// The TPDF dither's first state.
+const DITHER_SEED: u64 = 0x2545_f491_4f6c_dd1d;
+
 /// Sample-rate reducer (SoX engine via libswresample) producing 24-bit samples in i32.
-struct Resampler {
+pub struct Resampler {
     swr: *mut ff::ffi::SwrContext,
     ch: usize,
     /// Linear gain (1.0 except for the optional DSD level adjustment).
@@ -76,15 +83,28 @@ impl Resampler {
     /// SoX resampler at its highest precision (28-bit, "very high quality" linear-phase
     /// filter); FFmpeg's own resampler only if this build lacks it. `dither` adds TPDF dither
     /// to the 24-bit result (used for PCM; DSD's own ultrasonic noise makes it redundant).
-    unsafe fn new(f: *const ff::ffi::AVFrame, out_rate: u32, gain: f64, dither: bool) -> Result<Self> {
+    pub unsafe fn new(f: *const ff::ffi::AVFrame, out_rate: u32, gain: f64, dither: bool) -> Result<Self> {
         let mut r = match Self::build(f, out_rate, gain, true) {
             Ok(r) => r,
             Err(_) => Self::build(f, out_rate, gain, false)?,
         };
         if dither {
-            r.dither = Some(0x2545_f491_4f6c_dd1d);
+            r.dither = Some(DITHER_SEED);
         }
         Ok(r)
+    }
+
+    /// Start afresh (after a seek): an empty filter, and the dither from its first state. The
+    /// rates and formats stay, so no frame is needed to set them up again.
+    pub unsafe fn reset(&mut self) -> Result<()> {
+        ff::ffi::swr_close(self.swr);
+        if ff::ffi::swr_init(self.swr) < 0 {
+            return Err(anyhow!("cannot set up sample rate conversion"));
+        }
+        if self.dither.is_some() {
+            self.dither = Some(DITHER_SEED);
+        }
+        Ok(())
     }
 
     unsafe fn build(f: *const ff::ffi::AVFrame, out_rate: u32, gain: f64, soxr: bool) -> Result<Self> {
@@ -113,7 +133,7 @@ impl Resampler {
     }
 
     /// Convert one decoded frame, or drain the filter tail when `f` is null.
-    unsafe fn run(&mut self, f: *const ff::ffi::AVFrame) -> Vec<i32> {
+    pub unsafe fn run(&mut self, f: *const ff::ffi::AVFrame) -> Vec<i32> {
         let n = if f.is_null() { 0 } else { (*f).nb_samples };
         let cap = ff::ffi::swr_get_out_samples(self.swr, n).max(0);
         let mut out = vec![0i32; cap as usize * self.ch];
@@ -125,6 +145,10 @@ impl Resampler {
         if let Some(state) = self.dither.as_mut() {
             for v in out.iter_mut() {
                 *v = tpdf24(*v, state);
+            }
+        } else if gain == 1.0 {
+            for v in out.iter_mut() {
+                *v = (((*v).saturating_add(128) >> 8).min(0x7f_ffff)) << 8;
             }
         } else {
             for v in out.iter_mut() {
@@ -146,14 +170,77 @@ enum Source {
     /// `bd`: a Blu-ray playlist, sought by libbluray's entry points (FFmpeg's own timestamp
     /// search doesn't work across its clips); `start` then follows the clip being read.
     File { ictx: ff::format::context::Input, stream: usize, tb: f64, start: f64, bd: Option<Box<crate::bluray::Seeker>> },
+    /// DST in a file (DFF), unpacked by barfoo's decoder as for an SACD. `times`: those of the
+    /// frames read ahead.
+    DstFile { ictx: ff::format::context::Input, stream: usize, tb: f64, start: f64, dst: OwnDst, times: VecDeque<Option<i64>> },
     /// `own_dst`: unpack DST with barfoo's decoder and hand FFmpeg plain DSD. This is the
-    /// default; BARFOO_FFMPEG_DST=1 lets FFmpeg decode DST itself, for comparison.
-    Sacd { reader: FrameReader, held: Option<Frame>, track: sacd::SacdTrack, first_lsn: u32, own_dst: Option<crate::dst::DstDecoder> },
+    /// default; setting BARFOO_FFMPEG_DST lets FFmpeg decode DST itself, for comparison.
+    Sacd { reader: FrameReader, held: Option<Frame>, track: sacd::SacdTrack, first_lsn: u32, own_dst: Option<OwnDst> },
+    /// A DVD-Audio track in LPCM.
     Dvda { reader: dvda::Reader, first_pts: u32, duration: f64 },
     Dvdv(Box<dvdv::Reader>),
+    /// MLP or TrueHD from a disc or a file, decoded by barfoo itself.
+    Mlp(Box<crate::mlpsrc::Mlp>),
+    /// DTS-HD Master Audio, the same way.
+    Dts(Box<crate::dtssrc::Dts>),
+    /// FLAC, decoded by barfoo itself: FFmpeg is never asked to.
+    Flac(Flac),
+    WavPack(Box<crate::wavpack::Decoder>),
+    /// DSD in WavPack: barfoo's decoder gives FFmpeg plain DSD, as for an SACD.
+    WavPackDsd(Box<crate::wavpack::Decoder>),
     /// A DTS stream stored as 16-bit PCM (DTS-CD rips): `inner` yields the PCM, whose bytes
     /// are cut into DTS frames of `spacing` bytes.
     DtsPcm { inner: Box<Decoder>, buf: Vec<u8>, spacing: usize },
+}
+
+/// barfoo's DST decoder, which does several frames at a time, and those not yet used.
+struct OwnDst {
+    frames: crate::dst::DstFrames,
+    ahead: std::collections::VecDeque<Result<Vec<u8>>>,
+}
+
+impl OwnDst {
+    /// `rate`: bytes a second for each channel.
+    fn new(channels: usize, rate: u32) -> Self {
+        OwnDst { frames: crate::dst::DstFrames::new(channels, (rate / sacd::FRAMES_PER_SEC) as usize), ahead: Default::default() }
+    }
+
+    /// The next frame as plain DSD, or why it won't unpack. `read` gives the packed ones.
+    fn next(&mut self, mut read: impl FnMut() -> Result<Option<Vec<u8>>>) -> Result<Option<Result<Vec<u8>>>> {
+        if self.ahead.is_empty() {
+            let mut packed = Vec::with_capacity(self.frames.at_once());
+            while packed.len() < self.frames.at_once() {
+                match read() {
+                    Ok(Some(f)) => packed.push(f),
+                    Ok(None) => break,
+                    Err(e) if packed.is_empty() => return Err(e),
+                    // What was read before comes first.
+                    Err(_) => break,
+                }
+            }
+            self.ahead.extend(self.frames.decode(&packed));
+        }
+        Ok(self.ahead.pop_front())
+    }
+}
+
+/// A stream's start time in seconds, 0 when it isn't known.
+pub fn start_of(st: &ff::format::stream::Stream) -> f64 {
+    match st.start_time() {
+        ff::ffi::AV_NOPTS_VALUE => 0.0,
+        t => t as f64 * f64::from(st.time_base()),
+    }
+}
+
+/// A file's length in seconds. None when it is only estimated from the bitrate (MP3 without a VBR
+/// header): too rough to tell a short file from a damaged one.
+pub fn length_of(ictx: &ff::format::context::Input) -> Option<f64> {
+    // SAFETY: the context is open, and only read.
+    unsafe {
+        let p = ictx.as_ptr();
+        ((*p).duration > 0 && (*p).duration_estimation_method != ff::ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE)
+            .then(|| (*p).duration as f64 / ff::ffi::AV_TIME_BASE as f64)
+    }
 }
 
 /// Offset of a DTS core sync word (14-bit or 16-bit, as little-endian PCM bytes).
@@ -174,11 +261,18 @@ fn pcm16_bytes(samples: &[i32], out: &mut Vec<u8>) {
 const SACD_PREROLL: u32 = 8;
 const SACD_BACKOFF_LSN: u32 = 160;
 
+/// How many times in a row, with no good frame between, the decoder may fail to give a frame
+/// before the track is given up. Damaged data fails a frame here and there; a decoder that
+/// can't go on fails every time it is asked.
+const FAILURES_IN_A_ROW: u32 = 1000;
+
 /// What a decoder notices going wrong, for the decode-problem log (see `errlog`).
 #[derive(Default)]
 struct Diag {
-    /// The track as the log names it.
-    label: String,
+    /// The track. Its name in the log is worked out when something is reported: that asks for
+    /// the file, which on a share is a round trip.
+    path: String,
+    subtrack: u32,
     /// Damaged frames or packets passed over, and where the first was.
     bad: u64,
     first_bad: Option<f64>,
@@ -187,12 +281,19 @@ struct Diag {
     /// An early end was already reported.
     ended: bool,
     /// Just after a seek, until the first good frame: a decoder dropped into the middle of a
-    /// stream rejects the partial packet it lands on (TrueHD waits for a major sync), which is
-    /// normal, not damage.
+    /// stream rejects the partial packet it lands on, which is normal, not damage.
     settling: bool,
 }
 
 impl Diag {
+    fn new(path: &str, subtrack: u32) -> Self {
+        Diag { path: path.to_string(), subtrack, ..Default::default() }
+    }
+
+    fn report(&self, what: &str) {
+        crate::errlog::report(&crate::errlog::source(&self.path, self.subtrack), what);
+    }
+
     fn damaged(&mut self, at: f64) {
         if !self.settling {
             self.bad += 1;
@@ -204,10 +305,16 @@ impl Diag {
 pub struct Decoder {
     src: Source,
     diag: Diag,
-    dec: ff::decoder::Audio,
+    /// Absent when the source has its own decoder, and for DSD.
+    dec: Option<ff::decoder::Audio>,
+    /// What makes PCM of DSD.
+    dsd: Option<Box<DsdPcm>>,
+    /// Why DSD could not be read any further, for when what came before it has been delivered.
+    failed: Option<anyhow::Error>,
     frame: ff::frame::Audio,
     resampler: Option<Resampler>,
-    pending: Option<Vec<i32>>,
+    /// Audio decoded but not yet delivered.
+    pending: VecDeque<Vec<i32>>,
     eof_sent: bool,
     flushed: bool,
     resync: bool,
@@ -241,6 +348,19 @@ pub(crate) fn open_input(path: &str) -> Result<(ff::format::context::Input, usiz
     Ok((ictx, idx))
 }
 
+/// A sample rate divided by the smallest whole number that brings it to `max` or below.
+fn under(rate: u32, max: u32) -> u32 {
+    if rate > max { rate / rate.div_ceil(max) } else { rate }
+}
+
+impl PcmFormat {
+    /// The format `open_limited` gives for a source that `open` gives in this one.
+    pub fn limited(&self, max_rate: u32) -> PcmFormat {
+        let rate = under(self.rate, max_rate);
+        PcmFormat { rate, bits: if rate == self.rate { self.bits } else { 24 }, ..self.clone() }
+    }
+}
+
 fn round_bits(b: i32) -> u8 {
     match b {
         1..=16 => 16,
@@ -255,6 +375,12 @@ fn is_iso(path: &str) -> bool {
 }
 
 impl Decoder {
+    // Playback uses at least 16 bits. A lossless conversion can preserve the
+    // original 8-bit WavPack storage without requantising those samples.
+    pub fn is_wavpack_8bit(&self) -> bool {
+        matches!(&self.src, Source::WavPack(w) if w.storage == 1)
+    }
+
     pub fn open(path: &str, subtrack: u32) -> Result<Self> {
         Self::open_limited(path, subtrack, None)
     }
@@ -270,15 +396,20 @@ impl Decoder {
     /// stream. With false the PCM is delivered untouched (a receiver fed bit-perfect PCM over
     /// HDMI can decode the DTS itself, and checksums need the raw samples).
     pub fn open_opts(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool) -> Result<Self> {
-        Self::open_checked(path, subtrack, max_rate, unwrap_dts).inspect_err(|e| crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}")))
+        Self::open_from(path, subtrack, max_rate, unwrap_dts, None)
     }
 
-    fn open_checked(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool) -> Result<Self> {
-        let mut d = Self::open_plain(path, subtrack, max_rate)?;
+    /// `open_opts`, from the file's input when it is already open (`open_input`).
+    fn open_from(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
+        Self::open_checked(path, subtrack, max_rate, unwrap_dts, input).inspect_err(|e| crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}")))
+    }
+
+    fn open_checked(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
+        let mut d = Self::open_plain(path, subtrack, max_rate, input)?;
         if !unwrap_dts {
             return Ok(d);
         }
-        let candidate = matches!(d.src, Source::File { bd: None, .. })
+        let candidate = matches!(d.src, Source::File { bd: None, .. } | Source::Flac(_) | Source::WavPack(_))
             && d.resampler.is_none()
             && d.fmt.bits == 16
             && d.fmt.channels == 2
@@ -288,7 +419,7 @@ impl Decoder {
         }
         // Cheap common case: the first chunk has audio in it and no sync word.
         let mut bytes = Vec::new();
-        if let Some(first) = d.pending.as_ref() {
+        if let Some(first) = d.pending.front() {
             if first.iter().any(|v| *v != 0) {
                 pcm16_bytes(first, &mut bytes);
                 if dts_sync(&bytes).is_none() {
@@ -300,15 +431,20 @@ impl Decoder {
         // Otherwise read on (past any silent lead-in) and look for two sync words in a row.
         let limit = d.fmt.rate as usize * 4 * 5;
         let (mut total, mut found) = (0usize, None);
+        let (from, mut heard) = (d.pos, VecDeque::new());
         while let Some(chunk) = d.next()? {
             total += chunk.data.len() * 2;
-            if bytes.is_empty() && chunk.data.iter().all(|v| *v == 0) {
+            let silent = bytes.is_empty() && chunk.data.iter().all(|v| *v == 0);
+            if !silent {
+                pcm16_bytes(&chunk.data, &mut bytes);
+            }
+            heard.push_back(chunk.data);
+            if silent {
                 if total > limit {
                     break;
                 }
                 continue;
             }
-            pcm16_bytes(&chunk.data, &mut bytes);
             if let Some(a) = dts_sync(&bytes) {
                 if let Some(gap) = dts_sync(&bytes[a + 6..]) {
                     found = Some((a, gap + 6));
@@ -320,21 +456,23 @@ impl Decoder {
             }
         }
         let Some((at, spacing)) = found else {
-            // Not DTS, but samples were consumed while looking: start again cleanly (the new
-            // decoder reports what it finds; this one's counts would be said twice).
-            d.diag = Diag::default();
-            return Self::open_plain(path, subtrack, max_rate);
+            // Not DTS: what was decoded while looking is delivered first.
+            d.pending = heard;
+            d.pos = from;
+            return Ok(d);
         };
         bytes.drain(..at);
         let codec = ff::decoder::find(ff::codec::Id::DTS).ok_or_else(|| anyhow!("FFmpeg lacks a DTS decoder"))?;
         let dec = ff::codec::context::Context::new_with_codec(codec).decoder().audio()?;
         let mut w = Decoder {
             src: Source::DtsPcm { inner: Box::new(d), buf: bytes, spacing },
-            diag: Diag { label: crate::errlog::source(path, subtrack), ..Default::default() },
-            dec,
+            diag: Diag::new(path, subtrack),
+            dec: Some(dec),
+            dsd: None,
+            failed: None,
             frame: ff::frame::Audio::empty(),
             resampler: None,
-            pending: None,
+            pending: VecDeque::new(),
             eof_sent: false,
             flushed: false,
             resync: false,
@@ -359,11 +497,25 @@ impl Decoder {
             let bits = if matches!(w.frame.format(), Sample::I16(_)) { 16 } else { 32 };
             w.fmt = PcmFormat { rate: (*f).sample_rate as u32, channels: ch as u16, bits, chmap, spdif: None };
         }
-        w.pending = Some(w.produce());
+        let first = w.produce();
+        w.pending.push_back(first);
         Ok(w)
     }
 
-    fn open_plain(path: &str, subtrack: u32, max_rate: Option<u32>) -> Result<Self> {
+    fn open_plain(path: &str, subtrack: u32, max_rate: Option<u32>, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
+        if input.is_none() && crate::flacsrc::is_flac(path) {
+            if let Some(f) = Flac::open(path)? {
+                return Self::open_native(path, subtrack, max_rate, Source::Flac(f));
+            }
+        }
+        let mut packed_dsd = None;
+        if path.to_ascii_lowercase().ends_with(".wv") {
+            match crate::wavpack::Decoder::open(path)? {
+                Some(w) if w.is_dsd => packed_dsd = Some(Box::new(w)),
+                Some(w) => return Self::open_native(path, subtrack, max_rate, Source::WavPack(Box::new(w))),
+                None => {}
+            }
+        }
         // (channel order, valid bits) for sources whose layout FFmpeg cannot know.
         let mut layout: Option<(Vec<i32>, Option<u8>)> = None;
         // Blu-ray: the chapter's place on the playlist's timeline.
@@ -384,13 +536,29 @@ impl Decoder {
             }
             Ok(ctx.decoder().audio()?)
         };
-        let (src, dec, codec) = if is_iso(path) && sacd::Image::open(path).is_ok() {
-            let disc = sacd::open_disc(path)?;
+        let limited = |rate: u32| max_rate.map_or(rate, |m| under(rate, m));
+        // DSD's conversion, at a rate in bytes a second.
+        let from_dsd = |layout: Layout, rate: u32, channels: usize| -> Result<Option<Box<DsdPcm>>> {
+            let out = limited(if rate >= 352800 { dsd_pcm_rate(rate) } else { rate });
+            Ok(Some(Box::new(DsdPcm::new(layout, channels, rate, out, 10f64.powf(crate::config::DSD_GAIN_DB / 20.0))?)))
+        };
+        let mut dsd = None;
+        let sacd = if is_iso(path) { sacd::Image::open(path).ok() } else { None };
+        let (src, dec, codec) = if let Some(w) = packed_dsd {
+            dsd = from_dsd(Layout::PLAIN, w.fmt.rate, w.fmt.channels as usize)?;
+            layout = Some((w.fmt.chmap.clone(), None));
+            expected = w.duration();
+            (Source::WavPackDsd(w), None, "wavpack".to_string())
+        } else if let Some(mut image) = sacd {
+            let disc = image.disc()?;
             let (area, track) = disc.locate(subtrack)?;
-            let own_dst = (area.dst && std::env::var("BARFOO_FFMPEG_DST").is_err())
-                .then(|| crate::dst::DstDecoder::new(area.channels as usize, (area.dsd_rate / 8 / 75) as usize));
-            let id = if area.dst && own_dst.is_none() { ff::codec::Id::DST } else { ff::codec::Id::DSD_MSBF };
-            let dec = raw_decoder(id, area.dsd_rate / 8, area.channels)?;
+            let own_dst = (area.dst && std::env::var("BARFOO_FFMPEG_DST").is_err()).then(|| OwnDst::new(area.channels as usize, area.dsd_rate / 8));
+            let dec = if area.dst && own_dst.is_none() {
+                Some(raw_decoder(ff::codec::Id::DST, area.dsd_rate / 8, area.channels)?)
+            } else {
+                dsd = from_dsd(Layout::PLAIN, area.dsd_rate / 8, area.channels as usize)?;
+                None
+            };
             let reader = FrameReader::new(path, area, track.start_lsn)?;
             expected = Some(track.frames as f64 / sacd::FRAMES_PER_SEC as f64);
             let src = Source::Sacd { reader, held: None, track: track.clone(), first_lsn: area.first_lsn, own_dst };
@@ -401,8 +569,8 @@ impl Decoder {
                 6 => &[0, 1, 2, 3, 4, 5],
                 _ => &[],
             };
-            if !order.is_empty() {
-                layout = Some((order.to_vec(), None));
+            if !order.is_empty() || dsd.is_some() {
+                layout = Some((if order.is_empty() { (0..area.channels as i32).collect() } else { order.to_vec() }, None));
             }
             (src, dec, if area.dst { "dst" } else { "dsd" }.to_string())
         } else if let Some((number, si, chapter)) = dvdv::locate(subtrack).filter(|_| is_iso(path) && dvdv::is_dvd_video(path)) {
@@ -413,28 +581,44 @@ impl Decoder {
             let mut reader = dvdv::Reader::new(path, &title, si)?;
             reader.until(from + len);
             reader.jump(from)?;
-            let dec = match reader.lpcm()? {
+            let dec = Some(match reader.lpcm()? {
                 Some(f) => {
                     pcm_bits = Some(round_bits(f.bits as i32));
                     raw_decoder(if f.bits == 16 { ff::codec::Id::PCM_S16BE } else { coding.decoder() }, f.rate, f.channels)?
                 }
                 None => raw_decoder(coding.decoder(), 0, 0)?,
-            };
+            });
             (Source::Dvdv(Box::new(reader)), dec, coding.names().0.to_string())
         } else if crate::bluray::is_bluray(path) {
             let (playlist, si, chapter) = crate::bluray::locate(subtrack);
-            let seeker = crate::bluray::Seeker::new(path, playlist)?;
+            let mut seeker = crate::bluray::Seeker::new(path, playlist)?;
             let audio = seeker.title.audio.get(si).ok_or_else(|| anyhow!("audio stream {si} missing"))?.clone();
             let (from, len) = *seeker.title.songs().get(chapter.wrapping_sub(1)).ok_or_else(|| anyhow!("chapter {chapter} missing"))?;
             range = Some((from, from + len));
             let start = seeker.title.offset_at(0.0);
-            let (ictx, stream) = crate::bluray::open_input(path, playlist, audio.pid)?;
+            let (mut ictx, mut stream) = crate::bluray::open_input(path, playlist, audio.pid)?;
+            if crate::dtssrc::is_lossless(&ictx, stream) {
+                if let Some(dts) = crate::dtssrc::Dts::bluray(ictx, stream, Box::new(seeker), from)? {
+                    let mut d = Self::open_native(path, subtrack, max_rate, Source::Dts(Box::new(dts)))?;
+                    d.set_range(from, from + len)?;
+                    return Ok(d);
+                }
+                // Of a kind that is left to FFmpeg, from the beginning.
+                seeker = crate::bluray::Seeker::new(path, playlist)?;
+                (ictx, stream) = crate::bluray::open_input(path, playlist, audio.pid)?;
+            }
             let st = ictx.stream(stream).unwrap();
             let tb = f64::from(st.time_base());
             let ctx = ff::codec::context::Context::from_parameters(st.parameters())?;
+            if ctx.id() == ff::codec::Id::TRUEHD {
+                let mlp = crate::mlpsrc::Mlp::bluray(ictx, stream, Box::new(seeker))?;
+                let mut d = Self::open_native(path, subtrack, max_rate, Source::Mlp(Box::new(mlp)))?;
+                d.set_range(from, from + len)?;
+                return Ok(d);
+            }
             let codec = ctx.id().name().to_string();
             let dec = ctx.decoder().audio()?;
-            (Source::File { ictx, stream, tb, start, bd: Some(Box::new(seeker)) }, dec, codec)
+            (Source::File { ictx, stream, tb, start, bd: Some(Box::new(seeker)) }, Some(dec), codec)
         } else if is_iso(path) {
             let titles = dvda::open_disc(path)?;
             let (ts, tn, track) = (subtrack / 10000, subtrack / 100 % 100, (subtrack % 100) as usize);
@@ -443,44 +627,72 @@ impl Decoder {
                 .find(|t| t.titleset == ts && t.title == tn)
                 .ok_or_else(|| anyhow!("title missing"))?;
             let info = title.tracks.get(track.wrapping_sub(1)).ok_or_else(|| anyhow!("track missing"))?;
-            let dec = if title.mlp {
-                raw_decoder(ff::codec::Id::MLP, 0, 0)?
-            } else {
-                layout = Some((dvda::channel_order(title.assignment).to_vec(), Some(title.bits.max(16).div_ceil(8) * 8)));
-                let id = if title.bits == 16 { ff::codec::Id::PCM_S16BE } else { ff::codec::Id::PCM_S24BE };
-                raw_decoder(id, title.rate, title.channels())?
-            };
+            if title.mlp {
+                return Self::open_native(path, subtrack, max_rate, Source::Mlp(Box::new(crate::mlpsrc::Mlp::disc(path, title, track - 1)?)));
+            }
+            layout = Some((dvda::channel_order(title.assignment).to_vec(), Some(title.bits.max(16).div_ceil(8) * 8)));
+            let id = if title.bits == 16 { ff::codec::Id::PCM_S16BE } else { ff::codec::Id::PCM_S24BE };
+            let dec = raw_decoder(id, title.rate, title.channels())?;
             let src = Source::Dvda {
                 reader: dvda::Reader::new(path, title, track - 1)?,
                 first_pts: info.first_pts,
                 duration: info.pts_len as f64 / 90000.0,
             };
             expected = Some(info.pts_len as f64 / 90000.0);
-            (src, dec, if title.mlp { "mlp" } else { "pcm" }.to_string())
+            (src, Some(dec), "pcm".to_string())
         } else {
-            let (ictx, stream) = open_input(path)?;
-            // A length estimated from the bitrate (MP3 without a VBR header) is too rough to
-            // tell a short file from a damaged one.
-            expected = unsafe {
-                let p = ictx.as_ptr();
-                ((*p).duration > 0 && (*p).duration_estimation_method != ff::ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE)
-                    .then(|| (*p).duration as f64 / ff::ffi::AV_TIME_BASE as f64)
+            let (mut ictx, mut stream) = match input {
+                Some(i) => i,
+                None => open_input(path)?,
             };
+            // FLAC in another container (Ogg, Matroska, MP4): FFmpeg only takes it apart.
+            if ictx.stream(stream).unwrap().parameters().id() == ff::codec::Id::FLAC {
+                let bare = ictx.format().name() == "flac";
+                return Self::open_native(path, subtrack, max_rate, Source::Flac(if bare { Flac::open_bare(path)? } else { Flac::contained(ictx, stream)? }));
+            }
+            expected = length_of(&ictx);
+            if matches!(ictx.stream(stream).unwrap().parameters().id(), ff::codec::Id::MLP | ff::codec::Id::TRUEHD) {
+                return Self::open_native(path, subtrack, max_rate, Source::Mlp(Box::new(crate::mlpsrc::Mlp::contained(ictx, stream, expected)?)));
+            }
+            if crate::dtssrc::is_lossless(&ictx, stream) {
+                if let Some(dts) = crate::dtssrc::Dts::contained(ictx, stream, expected)? {
+                    return Self::open_native(path, subtrack, max_rate, Source::Dts(Box::new(dts)));
+                }
+                (ictx, stream) = open_input(path)?;
+            }
             let st = ictx.stream(stream).unwrap();
             let tb = f64::from(st.time_base());
-            let start = if st.start_time() == ff::ffi::AV_NOPTS_VALUE { 0.0 } else { st.start_time() as f64 * tb };
+            let start = start_of(&st);
             let ctx = ff::codec::context::Context::from_parameters(st.parameters())?;
             let codec = ctx.id().name().to_string();
-            let dec = ctx.decoder().audio()?;
-            (Source::File { ictx, stream, tb, start, bd: None }, dec, codec)
+            // SAFETY: the context is open, and only read.
+            let (rate, channels) = unsafe { ((*ctx.as_ptr()).sample_rate as u32, (*ctx.as_ptr()).ch_layout.nb_channels as usize) };
+            // DFF's; FFmpeg's decoder only knows frames in one segment.
+            let dst = ctx.id() == ff::codec::Id::DST && rate > 0 && (1..=6).contains(&channels) && std::env::var("BARFOO_FFMPEG_DST").is_err();
+            let plain = if dst { Some(Layout::PLAIN) } else { Layout::of(ctx.id()) };
+            if let Some(how) = plain {
+                dsd = from_dsd(how, rate, channels)?;
+                // SAFETY: as above.
+                let order = (0..channels as u32).map(|i| unsafe { ff::ffi::av_channel_layout_channel_from_index(&(*ctx.as_ptr()).ch_layout, i) } as i32);
+                layout = Some((order.collect(), None));
+            }
+            let dec = if dsd.is_some() { None } else { Some(ctx.decoder().audio()?) };
+            if dst {
+                let dst = OwnDst::new(channels, rate);
+                (Source::DstFile { ictx, stream, tb, start, dst, times: Default::default() }, dec, codec)
+            } else {
+                (Source::File { ictx, stream, tb, start, bd: None }, dec, codec)
+            }
         };
         let mut d = Decoder {
             src,
-            diag: Diag { label: crate::errlog::source(path, subtrack), expected, ..Default::default() },
+            diag: Diag { expected, ..Diag::new(path, subtrack) },
             dec,
+            dsd,
+            failed: None,
             frame: ff::frame::Audio::empty(),
             resampler: None,
-            pending: None,
+            pending: VecDeque::new(),
             eof_sent: false,
             flushed: false,
             resync: true,
@@ -493,53 +705,32 @@ impl Decoder {
             fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: None },
             codec,
         };
-        let limited = |rate: u32| max_rate.filter(|m| rate > *m).map_or(rate, |m| rate / rate.div_ceil(m));
+        if let Some(dsd) = &d.dsd {
+            let bits = if dsd.out_rate == dsd.rate { 32 } else { 24 };
+            let chmap = layout.take().map(|l| l.0).unwrap_or_default();
+            d.fmt = PcmFormat { rate: dsd.out_rate, channels: dsd.channels() as u16, bits, chmap, spdif: None };
+        }
         // SACD output is always decimated, so its rate is known before decoding.
         if let Source::Sacd { .. } = &d.src {
-            d.fmt.rate = limited(dsd_pcm_rate(unsafe { (*d.dec.as_ptr()).sample_rate } as u32));
+            if let Some(dec) = &d.dec {
+                d.fmt.rate = limited(dsd_pcm_rate(unsafe { (*dec.as_ptr()).sample_rate } as u32));
+            }
             d.sacd_seek(0)?;
         }
         // The real output format is only reliable after the first decoded frame.
         if !d.pull()? {
             return Err(anyhow!("no decodable audio in {path}"));
         }
-        unsafe {
-            let f = d.frame.as_ptr();
-            let raw_bits = (*d.dec.as_ptr()).bits_per_raw_sample;
-            let float = matches!(d.frame.format(), Sample::F32(_) | Sample::F64(_));
-            let mut rate = (*f).sample_rate as u32;
-            let mut bits = match d.frame.format() {
-                Sample::I16(_) | Sample::U8(_) => 16,
-                Sample::I32(_) if raw_bits > 0 => round_bits(raw_bits),
-                _ => 32,
-            };
-            if float && rate >= 352800 {
-                rate = limited(dsd_pcm_rate(rate));
-                bits = 24;
-                d.resampler = Some(Resampler::new(f, rate, 10f64.powf(crate::config::DSD_GAIN_DB / 20.0), false)?);
-            } else if limited(rate) != rate {
-                rate = limited(rate);
-                bits = 24;
-                d.resampler = Some(Resampler::new(f, rate, 1.0, true)?);
+        if d.dsd.is_none() {
+            // SAFETY: `pull` left a frame.
+            unsafe { d.format_of_frame(layout, limited)? };
+            // Resampled audio is 24-bit, whatever the disc's was.
+            if let Some(bits) = pcm_bits.filter(|_| d.resampler.is_none()) {
+                d.fmt.bits = bits;
             }
-            bits = pcm_bits.unwrap_or(bits);
-            let ch = (*f).ch_layout.nb_channels as u32;
-            let chmap = match layout {
-                Some((order, forced)) if order.len() == ch as usize => {
-                    bits = forced.unwrap_or(bits);
-                    order
-                }
-                _ => (0..ch)
-                    .map(|i| ff::ffi::av_channel_layout_channel_from_index(&(*f).ch_layout, i) as i32)
-                    .collect(),
-            };
-            d.fmt = PcmFormat { rate, channels: ch as u16, bits, chmap, spdif: None };
         }
-        if let Source::Dvda { reader, .. } = &d.src {
-            // Each MLP access unit decodes to one frame of constant size.
-            d.skip = reader.pre_units as u64 * d.frame.samples() as u64;
-        }
-        d.pending = Some(d.produce());
+        let first = d.produce();
+        d.pending.push_back(first);
         if let Some((from, to)) = range {
             d.set_range(from, to)?;
             // A DVD's sound may begin a little before its picture: cut there too.
@@ -550,9 +741,117 @@ impl Decoder {
         Ok(d)
     }
 
+    /// Takes the output's format from the first frame decoded by FFmpeg.
+    unsafe fn format_of_frame(&mut self, layout: Option<(Vec<i32>, Option<u8>)>, limited: impl Fn(u32) -> u32) -> Result<()> {
+        let d = self;
+        let f = d.frame.as_ptr();
+        let raw_bits = d.dec.as_ref().map_or(0, |c| (*c.as_ptr()).bits_per_raw_sample);
+        let float = matches!(d.frame.format(), Sample::F32(_) | Sample::F64(_));
+        let mut rate = (*f).sample_rate as u32;
+        let mut bits = match d.frame.format() {
+            Sample::I16(_) | Sample::U8(_) => 16,
+            Sample::I32(_) if raw_bits > 0 => round_bits(raw_bits),
+            _ => 32,
+        };
+        if float && rate >= 352800 {
+            rate = limited(dsd_pcm_rate(rate));
+            bits = 24;
+            d.resampler = Some(Resampler::new(f, rate, 10f64.powf(crate::config::DSD_GAIN_DB / 20.0), false)?);
+        } else if limited(rate) != rate {
+            rate = limited(rate);
+            bits = 24;
+            d.resampler = Some(Resampler::new(f, rate, 1.0, true)?);
+        }
+        let ch = (*f).ch_layout.nb_channels as u32;
+        let chmap = match layout {
+            Some((order, forced)) if order.len() == ch as usize => {
+                // Resampled audio is 24-bit, whatever the source was.
+                bits = forced.filter(|_| d.resampler.is_none()).unwrap_or(bits);
+                order
+            }
+            _ => (0..ch)
+                .map(|i| ff::ffi::av_channel_layout_channel_from_index(&(*f).ch_layout, i) as i32)
+                .collect(),
+        };
+        d.fmt = PcmFormat { rate, channels: ch as u16, bits, chmap, spdif: None };
+        Ok(())
+    }
+
+    /// Use this many threads for what is heavy: DSD, and unpacking it. What comes out stays the same.
+    pub fn spread(&mut self, threads: usize) {
+        if let Some(dsd) = self.dsd.as_mut() {
+            dsd.spread(threads);
+        }
+        match &mut self.src {
+            Source::Sacd { own_dst: Some(dst), .. } | Source::DstFile { dst, .. } => dst.frames.spread(threads),
+            Source::WavPackDsd(w) => w.spread(threads),
+            _ => {}
+        }
+    }
+
+    /// The native decoders deliver interleaved, left-justified PCM.
+    fn open_native(path: &str, subtrack: u32, max_rate: Option<u32>, src: Source) -> Result<Self> {
+        let (codec, fmt) = match &src {
+            Source::Flac(f) => ("flac", f.fmt.clone()),
+            Source::WavPack(w) => ("wavpack", w.fmt.clone()),
+            // Known after the first unit.
+            Source::Mlp(m) => ("", m.fmt.clone()),
+            Source::Dts(s) => ("dts", s.fmt.clone()),
+            _ => unreachable!(),
+        };
+        let mut d = Decoder {
+            diag: Diag::new(path, subtrack),
+            fmt,
+            src,
+            dec: None,
+            dsd: None,
+            failed: None,
+            frame: ff::frame::Audio::empty(),
+            resampler: None,
+            pending: VecDeque::new(),
+            eof_sent: false,
+            flushed: false,
+            resync: true,
+            pos: 0.0,
+            skip: 0,
+            remain: None,
+            range_start: 0.0,
+            range_len: None,
+            trim_to: None,
+            codec: codec.to_string(),
+        };
+        if !d.pull()? {
+            return Err(anyhow!("no decodable audio in {path}"));
+        }
+        // The real format is only certain after the first block.
+        let (source, duration) = match &d.src {
+            Source::Flac(f) => (f.fmt.clone(), f.duration()),
+            Source::WavPack(w) => (w.fmt.clone(), w.duration()),
+            Source::Mlp(m) => (m.fmt.clone(), m.duration()),
+            Source::Dts(s) => (s.fmt.clone(), s.duration()),
+            _ => unreachable!(),
+        };
+        d.diag.expected = duration;
+        if let Source::Mlp(m) = &d.src {
+            d.codec = m.codec().to_string();
+        }
+        d.fmt = max_rate.map_or(source.clone(), |m| source.limited(m));
+        if d.fmt.rate != source.rate {
+            // The resampler takes FFmpeg's frames: an empty one tells it the source's format.
+            let like = crate::flacsrc::frame(&[], source.channels, source.rate);
+            d.resampler = Some(unsafe { Resampler::new(like.as_ptr(), d.fmt.rate, 1.0, true)? });
+        }
+        let first = d.produce();
+        d.pending.push_back(first);
+        Ok(d)
+    }
+
     /// Position the SACD reader `offset` frames (1/75 s) into the track, with pre-roll.
     fn sacd_seek(&mut self, offset: u32) -> Result<()> {
-        let Source::Sacd { reader, held, track, first_lsn, .. } = &mut self.src else { return Ok(()) };
+        let Source::Sacd { reader, held, track, first_lsn, own_dst } = &mut self.src else { return Ok(()) };
+        if let Some(dst) = own_dst {
+            dst.ahead.clear();
+        }
         let offset = offset.min(track.frames);
         let target = track.start + offset;
         let want = target.saturating_sub(SACD_PREROLL);
@@ -586,16 +885,51 @@ impl Decoder {
 
     /// Decode until `self.frame` holds a frame. Returns false at end of stream.
     fn pull(&mut self) -> Result<bool> {
+        // barfoo's own decoders: read the next block, noting any damage passed over on the way.
+        macro_rules! native {
+            ($($kind:ident),*) => {
+                match &mut self.src {
+                    $(Source::$kind(s) => {
+                        let got = s.read();
+                        for at in s.damage() {
+                            self.diag.damaged(at);
+                        }
+                        self.diag.settling = false;
+                        return got;
+                    })*
+                    _ => {}
+                }
+            };
+        }
+        native!(Flac, WavPack, Mlp, Dts);
+        if let Some(mut dsd) = self.dsd.take() {
+            let got = self.pull_dsd(&mut dsd);
+            self.dsd = Some(dsd);
+            return got;
+        }
+        let Some(dec) = self.dec.as_mut() else { return Ok(false) };
         let mut pkt = ff::Packet::empty();
+        // Times the decoder failed to give a frame since the last good one (a good frame
+        // returns from here).
+        let mut failures = 0u32;
         loop {
-            match self.dec.receive_frame(&mut self.frame) {
+            match dec.receive_frame(&mut self.frame) {
                 Ok(()) => {
                     self.diag.settling = false;
                     return Ok(true);
                 }
                 Err(ff::Error::Eof) => return Ok(false),
                 Err(ff::Error::Other { errno }) if errno == libc::EAGAIN => {}
-                Err(_) => {
+                Err(e) => {
+                    failures += 1;
+                    if failures >= FAILURES_IN_A_ROW {
+                        // The decoder can't go on: the track ends here and the log gives this
+                        // as the reason, so the failures counted as damage before it come off.
+                        if !self.diag.settling {
+                            self.diag.bad = self.diag.bad.saturating_sub(u64::from(failures - 1));
+                        }
+                        bail!("the decoder failed {failures} times in a row: {e}");
+                    }
                     // A damaged frame: passed over, and counted for the log.
                     self.diag.damaged(self.pos);
                     continue;
@@ -607,16 +941,18 @@ impl Decoder {
             match &mut self.src {
                 Source::File { ictx, stream, .. } => match pkt.read(ictx) {
                     Ok(()) => {
-                        if pkt.stream() == *stream && refused(self.dec.send_packet(&pkt)) {
+                        if pkt.stream() == *stream && refused(dec.send_packet(&pkt)) {
                             self.diag.damaged(self.pos);
                         }
                     }
                     Err(ff::Error::Eof) => {
-                        let _ = self.dec.send_eof();
+                        let _ = dec.send_eof();
                         self.eof_sent = true;
                     }
                     Err(e) => return Err(e.into()),
                 },
+                // Handled above.
+                Source::Flac(_) | Source::WavPack(_) | Source::Mlp(_) | Source::Dts(_) | Source::WavPackDsd(_) | Source::DstFile { .. } => return Ok(false),
                 Source::DtsPcm { inner, buf, spacing } => {
                     // Top up to one whole frame, aligned on a sync word.
                     let mut ended = false;
@@ -643,20 +979,22 @@ impl Decoder {
                         }
                     }
                     if buf.len() < 16 {
-                        let _ = self.dec.send_eof();
+                        let _ = dec.send_eof();
                         self.eof_sent = true;
                     } else {
                         let n = (*spacing).min(buf.len());
                         let frame: Vec<u8> = buf.drain(..n).collect();
-                        let _ = self.dec.send_packet(&ff::Packet::copy(&frame));
+                        if refused(dec.send_packet(&ff::Packet::copy(&frame))) {
+                            self.diag.damaged(self.pos);
+                        }
                     }
                 }
                 Source::Dvda { reader, .. } => match reader.next()? {
                     Some(p) => {
-                        let _ = self.dec.send_packet(&ff::Packet::copy(&p));
+                        let _ = dec.send_packet(&ff::Packet::copy(&p));
                     }
                     None => {
-                        let _ = self.dec.send_eof();
+                        let _ = dec.send_eof();
                         self.eof_sent = true;
                     }
                 },
@@ -664,51 +1002,172 @@ impl Decoder {
                     Some(p) => {
                         let mut packet = ff::Packet::copy(&p.data);
                         packet.set_pts(p.pts);
-                        if refused(self.dec.send_packet(&packet)) {
+                        if refused(dec.send_packet(&packet)) {
                             self.diag.damaged(self.pos);
                         }
                     }
                     None => {
-                        let _ = self.dec.send_eof();
+                        let _ = dec.send_eof();
                         self.eof_sent = true;
                     }
                 },
-                Source::Sacd { reader, held, own_dst, .. } => {
-                    let next = match held.take() {
-                        Some(f) => Some(f),
-                        None => reader.next()?,
-                    };
-                    match next {
-                        Some(f) => match own_dst {
-                            Some(dst) => {
-                                let mut dsd = vec![0x69u8; dst.frame_bytes()];
-                                if dst.decode(&f.data, &mut dsd).is_err() {
-                                    // Silence for a DST frame that won't unpack, counted.
-                                    self.diag.damaged(self.pos);
-                                    dsd.fill(0x69);
-                                }
-                                let _ = self.dec.send_packet(&ff::Packet::copy(&dsd));
-                            }
-                            None => {
-                                let _ = self.dec.send_packet(&ff::Packet::copy(&f.data));
-                            }
-                        },
-                        None => {
-                            let _ = self.dec.send_eof();
-                            self.eof_sent = true;
-                        }
+                // DST, for FFmpeg's decoder.
+                Source::Sacd { reader, held, .. } => match held.take().map_or_else(|| reader.next(), |f| Ok(Some(f)))? {
+                    Some(f) => {
+                        let _ = dec.send_packet(&ff::Packet::copy(&f.data));
                     }
+                    None => {
+                        let _ = dec.send_eof();
+                        self.eof_sent = true;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Reads as much DSD as it is best to convert at once. Returns false at the end.
+    fn pull_dsd(&mut self, dsd: &mut DsdPcm) -> Result<bool> {
+        // It may have been read while what came before was converted.
+        if dsd.packets.is_empty() {
+            if let Some(e) = self.failed.take() {
+                return Err(e);
+            }
+            dsd.packets = self.read_dsd(dsd.at_once(), dsd.bytes_per_second(), self.pos)?;
+        }
+        Ok(!dsd.packets.is_empty())
+    }
+
+    /// Converts what `pull_dsd` read. Where that is shared out over threads, the next stretch is unpacked
+    /// meanwhile: neither can use all of them all the time.
+    fn convert_dsd(&mut self, dsd: &mut DsdPcm) -> Vec<i32> {
+        let unpacks = matches!(self.src, Source::WavPackDsd(_) | Source::DstFile { .. } | Source::Sacd { own_dst: Some(_), .. });
+        if !unpacks || !dsd.is_spread() {
+            return dsd.convert();
+        }
+        let (at_once, rate) = (dsd.at_once(), dsd.bytes_per_second());
+        let next = self.pos + dsd.packets.iter().map(Vec::len).sum::<usize>() as f64 / rate;
+        let (done, read) = std::thread::scope(|s| {
+            let converting = std::thread::Builder::new().name("converting".into()).spawn_scoped(s, || dsd.convert());
+            let read = converting.is_ok().then(|| self.read_dsd(at_once, rate, next));
+            (converting.ok().map(|c| c.join().unwrap_or_else(|e| std::panic::resume_unwind(e))), read)
+        });
+        match read {
+            Some(Ok(packets)) => dsd.packets = packets,
+            Some(Err(e)) => self.failed = Some(e),
+            None => {}
+        }
+        // There may have been no thread for it.
+        done.unwrap_or_else(|| dsd.convert())
+    }
+
+    /// Packets of DSD with `at_once` bytes or more, or what is left. `rate`: in bytes a second. `pos`: where
+    /// the first one falls, for the log.
+    fn read_dsd(&mut self, at_once: usize, rate: f64, pos: f64) -> Result<Vec<Vec<u8>>> {
+        let (mut packets, mut bytes) = (Vec::new(), 0);
+        while !self.eof_sent && (bytes == 0 || bytes < at_once) {
+            let at = pos + bytes as f64 / rate;
+            match self.dsd_packet(at) {
+                Ok(Some((packet, time))) => {
+                    self.diag.settling = false;
+                    if bytes == 0 && self.resync {
+                        if let (Source::File { tb, start, .. } | Source::DstFile { tb, start, .. }, Some(pts)) = (&self.src, time) {
+                            self.pos = (pts as f64 * tb - start).max(0.0);
+                        }
+                        self.resync = false;
+                    }
+                    bytes += packet.len();
+                    packets.push(packet);
+                }
+                Ok(None) => self.eof_sent = true,
+                Err(e) if bytes == 0 => return Err(e),
+                Err(e) => {
+                    self.failed = Some(e);
+                    break;
                 }
             }
+        }
+        Ok(packets)
+    }
+
+    /// The next packet of plain DSD and its time, where the source gives one. `at`: where it falls, for
+    /// the log.
+    fn dsd_packet(&mut self, at: f64) -> Result<Option<(Vec<u8>, Option<i64>)>> {
+        /// DSD that won't unpack is silence, and counted.
+        fn or_silence(unpacked: Result<Vec<u8>>, dst: &OwnDst, diag: &mut Diag, at: f64) -> Vec<u8> {
+            unpacked.unwrap_or_else(|_| {
+                diag.damaged(at);
+                vec![crate::wavpack::DSD_SILENCE; dst.frames.frame_bytes()]
+            })
+        }
+        let mut pkt = ff::Packet::empty();
+        // The file's next packet.
+        let mut packet = |ictx: &mut ff::format::context::Input, stream: usize| loop {
+            match pkt.read(ictx) {
+                Ok(()) if pkt.stream() == stream => return Ok(Some((pkt.data().unwrap_or(&[]).to_vec(), pkt.pts()))),
+                Ok(()) => {}
+                Err(ff::Error::Eof) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        match &mut self.src {
+            Source::File { ictx, stream, .. } => packet(ictx, *stream),
+            Source::DstFile { ictx, stream, dst, times, .. } => {
+                let read = || {
+                    Ok(packet(ictx, *stream)?.map(|(data, time)| {
+                        times.push_back(time);
+                        data
+                    }))
+                };
+                let unpacked = dst.next(read)?;
+                Ok(unpacked.map(|u| (or_silence(u, dst, &mut self.diag, at), times.pop_front().flatten())))
+            }
+            Source::Sacd { reader, held, own_dst, .. } => {
+                let mut read = || Ok(held.take().map_or_else(|| reader.next(), |f| Ok(Some(f)))?.map(|f| f.data));
+                let Some(dst) = own_dst else { return Ok(read()?.map(|d| (d, None))) };
+                let unpacked = dst.next(read)?;
+                Ok(unpacked.map(|u| (or_silence(u, dst, &mut self.diag, at), None)))
+            }
+            Source::WavPackDsd(w) => {
+                let got = w.read();
+                for at in w.damage() {
+                    self.diag.damaged(at);
+                }
+                Ok(got?.then(|| (w.dsd.clone(), None)))
+            }
+            _ => Ok(None),
         }
     }
 
     /// Turn the frame in `self.frame` into interleaved output samples.
     fn produce(&mut self) -> Vec<i32> {
+        let native = match &mut self.src {
+            Source::Flac(f) => Some((f.at(), &f.fmt, &mut f.data)),
+            Source::WavPack(w) => Some((w.at(), &w.fmt, &mut w.data)),
+            Source::Mlp(m) => Some((m.at(), &m.fmt, &mut m.data)),
+            Source::Dts(s) => Some((s.at(), &s.fmt, &mut s.data)),
+            _ => None,
+        };
+        if let Some((at, fmt, samples)) = native {
+            // On every one until the target is reached, as a disc's clips may not follow each other exactly.
+            if std::mem::take(&mut self.resync) || self.trim_to.is_some() && self.resampler.is_none() {
+                self.pos = at;
+            }
+            let data = std::mem::take(samples);
+            return match self.resampler.as_mut() {
+                Some(r) => unsafe { r.run(crate::flacsrc::frame(&data, fmt.channels, fmt.rate).as_ptr()) },
+                None => data,
+            };
+        }
+        if let Some(mut dsd) = self.dsd.take() {
+            let samples = self.convert_dsd(&mut dsd);
+            self.dsd = Some(dsd);
+            return samples;
+        }
         // Position from the frame's own timestamp after a seek, and on every frame until the
-        // seek target is reached: a decoder finding its feet after a jump (TrueHD waits for a
-        // major sync) can drop or hold frames, so counted samples alone drift.
-        if self.resync || self.trim_to.is_some() {
+        // seek target is reached: a decoder finding its feet after a jump can drop or hold
+        // frames, so counted samples alone drift. Not so with a resampler, whose output comes
+        // later than its input.
+        if self.resync || self.trim_to.is_some() && self.resampler.is_none() {
             if let (Source::File { tb, start, .. }, Some(pts)) = (&self.src, self.frame.pts()) {
                 self.pos = (pts as f64 * tb - start).max(0.0);
             }
@@ -769,7 +1228,7 @@ impl Decoder {
             }
             Err(e) => {
                 let at = fmt_time((self.pos - self.range_start).max(0.0));
-                crate::errlog::report(&self.diag.label, &format!("decoding stopped at {at}: {e:#}"));
+                self.diag.report(&format!("decoding stopped at {at}: {e:#}"));
                 Err(e)
             }
             ok => ok,
@@ -784,7 +1243,7 @@ impl Decoder {
         }
         let expected = self.range_len.map(|l| self.range_start + l).or(self.diag.expected);
         if let Some(exp) = expected.filter(|e| self.pos + 1.0 < *e) {
-            crate::errlog::report(&self.diag.label, &crate::errlog::early_end(self.pos, exp, self.range_start));
+            self.diag.report(&crate::errlog::early_end(self.pos, exp, self.range_start));
         }
     }
 
@@ -794,10 +1253,13 @@ impl Decoder {
             if self.remain == Some(0) {
                 return Ok(None);
             }
-            let mut data = if let Some(d) = self.pending.take() {
+            let mut data = if let Some(d) = self.pending.pop_front() {
                 d
             } else if self.pull()? {
                 self.produce()
+            } else if let (false, Some(dsd)) = (self.flushed, self.dsd.as_mut()) {
+                self.flushed = true;
+                dsd.rest()
             } else if let (false, Some(r)) = (self.flushed, self.resampler.as_mut()) {
                 self.flushed = true;
                 unsafe { r.run(std::ptr::null()) }
@@ -838,7 +1300,7 @@ impl Decoder {
         ((to * rate).round() - (from * rate).round()).max(0.0) as u64
     }
 
-    /// Confine playback to [start, end) seconds of the file (cue-sheet tracks).
+    /// Confine playback to [start, end) seconds of the file (cue-sheet tracks, Blu-ray chapters).
     pub fn set_range(&mut self, start: f64, end: f64) -> Result<()> {
         if end <= start {
             return Ok(());
@@ -854,7 +1316,7 @@ impl Decoder {
 
     /// Seek to `rel` seconds from the start of the track.
     pub fn seek(&mut self, rel: f64) -> Result<()> {
-        self.seek_inner(rel).inspect_err(|e| crate::errlog::report(&self.diag.label, &format!("can't go to {}: {e:#}", fmt_time(rel.max(0.0)))))
+        self.seek_inner(rel).inspect_err(|e| self.diag.report(&format!("can't go to {}: {e:#}", fmt_time(rel.max(0.0)))))
     }
 
     fn seek_inner(&mut self, rel: f64) -> Result<()> {
@@ -864,20 +1326,59 @@ impl Decoder {
             self.trim_to = Some(secs);
         }
         match &mut self.src {
-            Source::File { ictx, start, bd: Some(bd), .. } => {
-                *start = bd.seek(ictx, secs)?;
+            Source::File { ictx, stream, tb, start, bd: Some(bd) } => {
+                // Sound lies behind the picture in the stream: from where that has an entry point it may
+                // begin after the target. Then from an earlier one, but not in a clip with other times.
+                let first = bd.title.encoded_from(secs);
+                let mut from = secs;
+                loop {
+                    *start = bd.seek(ictx, from)?;
+                    let late = first_packet(ictx, *stream).is_some_and(|t| t * *tb - *start > secs + 0.001);
+                    if !late || from <= first || secs - from > 4.0 {
+                        break;
+                    }
+                    from = (from - 0.5).max(first);
+                }
+                // Again, as a packet was taken.
+                *start = bd.seek(ictx, from)?;
                 self.pos = secs;
                 self.resync = true;
             }
-            Source::File { ictx, start, .. } => {
+            Source::File { ictx, start, .. } | Source::DstFile { ictx, start, .. } => {
                 let ts = ((secs + *start) * ff::ffi::AV_TIME_BASE as f64) as i64;
                 ictx.seek(ts, ..ts + 1)?;
+                if let Source::DstFile { dst, times, .. } = &mut self.src {
+                    dst.ahead.clear();
+                    times.clear();
+                }
                 self.pos = secs;
                 self.resync = true;
             }
             Source::Dvdv(reader) => {
                 reader.jump(secs)?;
                 self.pos = secs;
+                self.resync = true;
+            }
+            Source::WavPack(w) => {
+                w.seek(secs)?;
+                self.pos = secs;
+                self.resync = true;
+            }
+            Source::WavPackDsd(w) => {
+                // From a little before, for the conversion's filters, and on a whole 1/75 s, so
+                // that the PCM's samples fall where they do without a jump.
+                let unit = sacd::FRAMES_PER_SEC as f64;
+                let from = ((secs * unit).floor() - SACD_PREROLL as f64).max(0.0) / unit;
+                w.seek(from)?;
+                self.pos = from;
+                self.trim_to = Some(secs);
+                self.resync = false;
+            }
+            Source::Flac(flac) => {
+                flac.seek(secs)?;
+                self.pos = secs;
+                // In another container the block that holds the target comes whole.
+                self.trim_to = Some(secs);
                 self.resync = true;
             }
             Source::Sacd { .. } => self.sacd_seek((secs * sacd::FRAMES_PER_SEC as f64) as u32)?,
@@ -888,33 +1389,39 @@ impl Decoder {
                 self.resync = false;
             }
             Source::Dvda { reader, first_pts, duration } => {
-                // MLP is variable-rate: land by sector fraction, read the packet's
-                // timestamp, and correct until close.
-                let dur = duration.max(0.001);
-                let (mut frac, mut at) = (secs / dur, secs);
-                for _ in 0..5 {
-                    reader.jump(frac)?;
-                    reader.prime()?;
-                    let Some(pts) = reader.start_pts else { break };
-                    at = ((pts as f64 - *first_pts as f64) / 90000.0).clamp(0.0, dur);
-                    if (secs - at).abs() < 0.3 || frac <= 0.0 {
-                        break;
-                    }
-                    frac = (frac + (secs - at) / dur).clamp(0.0, 1.0);
-                }
-                self.pos = at;
+                self.pos = reader.seek(secs, *first_pts, *duration)?;
                 self.resync = false;
             }
+            Source::Mlp(m) => {
+                m.seek(secs)?;
+                self.pos = secs;
+                // It begins at a sync point, usually before the target.
+                self.trim_to = Some(secs);
+                self.resync = true;
+            }
+            Source::Dts(s) => {
+                s.seek(secs)?;
+                self.pos = secs;
+                // It begins earlier, so that nothing of the start is heard.
+                self.trim_to = Some(secs);
+                self.resync = true;
+            }
         }
-        self.dec.flush();
+        if let Some(dec) = self.dec.as_mut() {
+            dec.flush();
+        }
+        if let Some(dsd) = self.dsd.as_mut() {
+            dsd.reset()?;
+        }
+        self.failed = None;
         self.diag.settling = true;
-        if let Some((gain, hq)) = self.resampler.as_ref().map(|r| (r.gain, r.dither.is_some())) {
-            // Fresh filter state; SACD pre-roll (or a few ms for files) settles it.
-            self.resampler = Some(unsafe { Resampler::new(self.frame.as_ptr(), self.fmt.rate, gain, hq)? });
-        }
-        self.pending = None;
+        self.pending.clear();
         self.eof_sent = false;
         self.flushed = false;
+        if let Some(r) = self.resampler.as_mut() {
+            // Fresh filter state; SACD pre-roll (or a few ms for files) settles it.
+            unsafe { r.reset()? };
+        }
         Ok(())
     }
 }
@@ -925,12 +1432,22 @@ impl Drop for Decoder {
         if self.diag.bad > 0 {
             let first = fmt_time((self.diag.first_bad.unwrap_or(0.0) - self.range_start).max(0.0));
             let n = self.diag.bad;
-            crate::errlog::report(
-                &self.diag.label,
+            self.diag.report(
                 &format!("{n} damaged frame{} passed over (heard as a gap or a click), the first at {first}", if n == 1 { "" } else { "s" }),
             );
         }
     }
+}
+
+/// The time of the next packet of a stream, which is taken.
+fn first_packet(ictx: &mut ff::format::context::Input, stream: usize) -> Option<f64> {
+    let mut pkt = ff::Packet::empty();
+    while pkt.read(ictx).is_ok() {
+        if pkt.stream() == stream {
+            return pkt.pts().map(|t| t as f64);
+        }
+    }
+    None
 }
 
 /// Did the decoder refuse a packet as damaged (as opposed to asking for it again later)?
@@ -952,24 +1469,27 @@ impl Stream {
     /// `sink` lists the compressed formats the output accepts (empty = always decode).
     pub fn open(track: &Track, sink: &[String]) -> Result<Self> {
         let (path, subtrack) = (track.path.as_str(), track.subtrack);
-        let passthrough = if subtrack == 0 && !is_iso(path) {
+        let passthrough = if crate::flacsrc::is_flac(path) || path.to_ascii_lowercase().ends_with(".wv") {
+            // Never a bitstream a receiver takes: no need to open it to see.
+            Ok(crate::spdif::Tried::No(None))
+        } else if subtrack == 0 && !is_iso(path) {
             crate::spdif::Spdif::try_open(path, sink)
         } else if crate::bluray::is_bluray(path) {
             crate::spdif::Spdif::try_open_bluray(path, subtrack, sink)
         } else {
-            Ok(None)
+            Ok(crate::spdif::Tried::No(None))
         };
-        match passthrough {
-            Ok(Some(s)) => return Ok(Stream::Spdif(s)),
-            Ok(None) => {}
+        let input = match passthrough {
+            Ok(crate::spdif::Tried::Yes(s)) => return Ok(Stream::Spdif(s)),
+            Ok(crate::spdif::Tried::No(input)) => input,
             Err(e) => {
                 crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}"));
                 return Err(e);
             }
-        }
+        };
         // A sink that decodes DTS gets DTS-CD rips as untouched PCM and unwraps them itself.
         let sink_does_dts = sink.iter().any(|c| c == "dts");
-        let mut d = Decoder::open_opts(path, subtrack, None, !sink_does_dts)?;
+        let mut d = Decoder::open_from(path, subtrack, None, !sink_does_dts, input)?;
         d.set_range(track.start, track.end)?;
         Ok(Stream::Pcm(d))
     }
@@ -983,6 +1503,12 @@ impl Stream {
         match self {
             Stream::Pcm(d) => &d.codec,
             Stream::Spdif(s) => &s.codec,
+        }
+    }
+    /// See `Decoder::spread`.
+    pub fn spread(&mut self, threads: usize) {
+        if let Stream::Pcm(d) = self {
+            d.spread(threads);
         }
     }
     pub fn next(&mut self) -> Result<Option<Chunk>> {
@@ -1011,7 +1537,8 @@ pub fn probe_every(path: &str) -> Result<Vec<Track>> {
 /// `probe_every`, with what the disc's versions are: for asking which ones to add.
 pub fn probe_versions(path: &str) -> Result<(Vec<Track>, Vec<crate::isoformat::Version>)> {
     crate::isoformat::take_offer();
-    let tracks = crate::isoformat::every(|| probe(path))?;
+    // The disc itself is read, not what `metabase` keeps of it: only that tells its versions.
+    let tracks = crate::isoformat::every(|| if is_iso(path) { probe_iso(path, probe_disc(path)?) } else { probe(path) })?;
     Ok((tracks, crate::isoformat::take_offer()))
 }
 
@@ -1022,15 +1549,8 @@ pub fn probe(path: &str) -> Result<Vec<Track>> {
         return crate::cue::tracks(path);
     }
     if is_iso(path) {
-        let mut tracks = probe_disc(path)?;
-        // Titles and tags edited in barfoo or foobar2000 live in the XML beside the image.
-        crate::metabase::overlay(path, &mut tracks);
-        for t in tracks.iter_mut().filter(|t| t.bitrate == 0) {
-            // Uncompressed rate, and this track's share of the image.
-            t.bitrate = (t.rate as u64 * t.bits.max(1) as u64 * t.channels as u64 / 1000) as u32;
-            t.size = (t.bitrate as f64 * 125.0 * t.duration) as u64;
-        }
-        return Ok(tracks);
+        // With every version listed, what the disc says is the same each time: kept a while.
+        return probe_iso(path, if crate::isoformat::listing_every() { crate::metabase::disc_tracks(path)? } else { probe_disc(path)? });
     }
     let mut tracks = probe_file(path)?;
     // Tags edited in barfoo for a file it can't tag inside live in the folder's barfoo.xml.
@@ -1040,22 +1560,54 @@ pub fn probe(path: &str) -> Result<Vec<Track>> {
     Ok(tracks)
 }
 
+/// A disc's tracks as they are listed, from what the disc itself says of them.
+fn probe_iso(path: &str, mut tracks: Vec<Track>) -> Result<Vec<Track>> {
+    // Titles and tags edited in barfoo or foobar2000 live in the XML beside the image.
+    crate::metabase::overlay(path, &mut tracks);
+    for t in tracks.iter_mut().filter(|t| t.bitrate == 0) {
+        // Uncompressed rate, and this track's share of the image.
+        t.bitrate = (t.rate as u64 * t.bits.max(1) as u64 * t.channels as u64 / 1000) as u32;
+        t.size = (t.bitrate as f64 * 125.0 * t.duration) as u64;
+    }
+    Ok(tracks)
+}
+
 /// An audio file's details and its own tags (no barfoo.xml).
 pub fn probe_file(path: &str) -> Result<Vec<Track>> {
-    let (ictx, idx) = open_input(path)?;
-    let st = ictx.stream(idx).unwrap();
+    let size = crate::vfs::size(path);
     let mut tags: HashMap<String, String> = HashMap::new();
-    for (k, v) in st.metadata().iter().chain(ictx.metadata().iter()) {
-        tags.insert(k.to_lowercase(), v.to_string());
-    }
-    let tag = |keys: &[&str]| keys.iter().find_map(|k| tags.get(*k).cloned()).unwrap_or_default();
-    let par = st.parameters();
-    let (rate, channels, bits) = unsafe {
-        let p = par.as_ptr();
-        let raw = if (*p).bits_per_raw_sample > 0 { (*p).bits_per_raw_sample } else { (*p).bits_per_coded_sample };
-        ((*p).sample_rate as u32, (*p).ch_layout.nb_channels as u16, raw.clamp(0, 64) as u8)
+    let flac = if crate::flacsrc::is_flac(path) { crate::flacsrc::info(path)? } else { None };
+    // FFmpeg refuses WavPack whose channels have no speakers, which barfoo plays.
+    let input = if flac.is_none() { Some(open_input(path)) } else { None };
+    let own = match &input {
+        Some(Err(_)) if path.to_ascii_lowercase().ends_with(".wv") => crate::wavpack::Decoder::open(path)?,
+        _ => None,
     };
-    let duration = if ictx.duration() > 0 { ictx.duration() as f64 / ff::ffi::AV_TIME_BASE as f64 } else { 0.0 };
+    let (codec, rate, channels, bits, duration, bitrate) = if let Some(w) = own {
+        tags = crate::tags::wavpack_items(path)?;
+        let duration = w.duration().unwrap_or(0.0);
+        let kbps = if duration > 0.0 { size as f64 * 8.0 / duration / 1000.0 } else { 0.0 };
+        ("wavpack".to_string(), w.fmt.rate, w.fmt.channels, w.fmt.bits, duration, kbps as u32)
+    } else if let Some(f) = flac {
+        tags.extend(f.tags);
+        let kbps = if f.duration > 0.0 { size as f64 * 8.0 / f.duration / 1000.0 } else { 0.0 };
+        ("flac".to_string(), f.rate, f.channels, f.bits, f.duration, kbps as u32)
+    } else {
+        let (ictx, idx) = input.context("open")??;
+        let st = ictx.stream(idx).unwrap();
+        for (k, v) in st.metadata().iter().chain(ictx.metadata().iter()) {
+            tags.insert(k.to_lowercase(), v.to_string());
+        }
+        let par = st.parameters();
+        let (rate, channels, bits) = unsafe {
+            let p = par.as_ptr();
+            let raw = if (*p).bits_per_raw_sample > 0 { (*p).bits_per_raw_sample } else { (*p).bits_per_coded_sample };
+            ((*p).sample_rate as u32, (*p).ch_layout.nb_channels as u16, raw.clamp(0, 64) as u8)
+        };
+        let duration = if ictx.duration() > 0 { ictx.duration() as f64 / ff::ffi::AV_TIME_BASE as f64 } else { 0.0 };
+        (par.id().name().to_string(), rate, channels, bits, duration, (ictx.bit_rate().max(0) / 1000) as u32)
+    };
+    let tag = |keys: &[&str]| keys.iter().find_map(|k| tags.get(*k).cloned()).unwrap_or_default();
     Ok(vec![Track {
         id: 0,
         start: 0.0,
@@ -1070,15 +1622,19 @@ pub fn probe_file(path: &str) -> Result<Vec<Track>> {
         disc: tag(&["disc", "discnumber"]).split('/').next().unwrap_or("").trim().to_string(),
         album_artist: tag(&["album_artist", "albumartist", "album artist"]),
         duration,
-        codec: par.id().name().to_string(),
+        codec,
         rate,
         bits,
         channels,
         genre: tag(&["genre"]),
         composer: tag(&["composer"]),
-        comment: tag(&["comment", "description"]),
-        bitrate: (ictx.bit_rate().max(0) / 1000) as u32,
-        size: crate::vfs::size(path),
+        comment: match tag(&["comment", "description"]) {
+            c if !c.is_empty() => c,
+            // An ID3v2 comment comes with its language: "comment-eng".
+            _ => tags.iter().find(|(k, _)| crate::tags::field_name(k) == "comment").map(|(_, v)| v.clone()).unwrap_or_default(),
+        },
+        bitrate,
+        size,
         track_gain: tag(&["replaygain_track_gain"]),
         track_peak: tag(&["replaygain_track_peak"]),
         album_gain: tag(&["replaygain_album_gain"]),
@@ -1102,10 +1658,10 @@ pub fn probe_disc(path: &str) -> Result<Vec<Track>> {
 }
 
 /// A Blu-ray stream's rate, channels, bits and whether it has an LFE channel, from its first
-/// decoded frame at the song `subtrack` names. Quiet: a failure here only means the details
-/// stay unknown.
+/// decoded frame at the song `subtrack` names. None when that fails.
 fn stream_details(path: &str, subtrack: u32) -> Option<(u32, u16, u8, Option<bool>)> {
-    let mut d = Decoder::open_plain(path, subtrack, None).ok()?;
+    // What the disc has, not what is made of it.
+    let mut d = crate::config::with_atmos("", || Decoder::open_plain(path, subtrack, None, None)).ok()?;
     let f = &d.fmt;
     let out = (f.rate > 0).then(|| (f.rate, f.channels, f.bits, Some(f.chmap.contains(&3))));
     // What it met getting there isn't a problem with playback.
@@ -1205,13 +1761,6 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
         }
         programmes.push((title, title.songs(), versions));
     }
-    // One choice for the whole disc: the best-ranked multichannel version and, when wanted
-    // (or when there is no multichannel one), the best-ranked stereo version, each from one
-    // playlist. A disc may keep each mix in a playlist of its own (a 5.1 and a 7.1 one, a
-    // separate stereo mix), and the same format in more than one; of those, the longest.
-    // Only main playlists count, at least half as long as the disc's longest with that
-    // kind of version: a short bonus (a two-song Atmos extra, a video's soundtrack) can't
-    // displace the album, and bonus playlists aren't added.
     // Playlists listed but none could be opened: copy protection, most likely (a ripped disc
     // that was never decrypted keeps its AACS folder and key file).
     if programmes.is_empty() && !disc.titles.is_empty() && crate::bluray::read_files(path, &["AACS/Unit_Key_RO.inf".to_string()]).is_ok() {
@@ -1226,6 +1775,13 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
     all.retain(|&(p, v)| !programmes[p].2[v].copy);
     let formats: Vec<crate::isoformat::Format> = all.iter().map(|&(p, v)| programmes[p].2[v].format.clone()).collect();
     crate::isoformat::note(&formats);
+    // One choice for the whole disc: the best-ranked multichannel version and, when wanted
+    // (or when there is no multichannel one), the best-ranked stereo version, each from one
+    // playlist. A disc may keep each mix in a playlist of its own (a 5.1 and a 7.1 one, a
+    // separate stereo mix), and the same format in more than one; of those, the longest.
+    // Only main playlists count, at least half as long as the disc's longest with that
+    // kind of version: a short bonus (a two-song Atmos extra, a video's soundtrack) can't
+    // displace the album, and bonus playlists aren't added.
     let picked: Vec<(usize, usize)> = {
         let pick = |multi: bool| {
             let longest = all.iter().filter(|&&(p, v)| programmes[p].2[v].format.multichannel() == multi).map(|&(p, _)| total(&programmes[p].1)).fold(0.0, f64::max);
@@ -1362,7 +1918,7 @@ fn probe_dvdv(path: &str) -> Result<Vec<Track>> {
     for (title, t) in titles.iter().enumerate() {
         for (si, a) in t.audio.iter().enumerate() {
             // What the disc says of a stream is often wrong: decode a frame.
-            let mut d = match Decoder::open_plain(path, dvdv::subtrack(t.number, si, 1), None) {
+            let mut d = match Decoder::open_plain(path, dvdv::subtrack(t.number, si, 1), None, None) {
                 Ok(d) => d,
                 Err(e) => {
                     failed.get_or_insert(e);
@@ -1372,7 +1928,7 @@ fn probe_dvdv(path: &str) -> Result<Vec<Track>> {
             d.diag = Diag::default();
             let f = &d.fmt;
             let bits = if a.coding == dvdv::Coding::Lpcm { f.bits } else { 0 };
-            let bit_rate = unsafe { (*d.dec.as_ptr()).bit_rate };
+            let bit_rate = d.dec.as_ref().map_or(0, |c| unsafe { (*c.as_ptr()).bit_rate });
             let kbps = if bits > 0 || bit_rate <= 0 { f.rate * bits as u32 * f.channels as u32 / 1000 } else { (bit_rate / 1000) as u32 };
             let lfe = f.chmap.contains(&3) as u8;
             let format = crate::isoformat::Format { codec: a.coding.names().1.to_string(), bits, rate: f.rate, main: f.channels as u8 - lfe, lfe };
@@ -1613,5 +2169,424 @@ mod bd_titles {
             let (pl, si, _) = crate::bluray::locate(tr.subtrack);
             println!("  version: playlist {pl:05} stream {si}: {} {}bit {}Hz {}ch", tr.codec, tr.bits, tr.rate, tr.channels);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Read to the end of a track that is resampled (96 kHz read at 48 kHz at most), then seek
+    /// back into it: the resampler starts afresh with nothing left of the last frame.
+    #[test]
+    fn seek_after_the_end_of_a_resampled_track() {
+        let dir = std::env::temp_dir().join(format!("barfoo-decode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("hi.wav");
+        let (rate, frames) = (96_000u32, 2 * 96_000u32);
+        let mut w = b"RIFF".to_vec();
+        w.extend((36 + frames * 4).to_le_bytes());
+        w.extend(b"WAVEfmt ");
+        for v in [16u32, 1 | 2 << 16, rate, rate * 4, 4 | 16 << 16] {
+            w.extend(v.to_le_bytes());
+        }
+        w.extend(b"data");
+        w.extend((frames * 4).to_le_bytes());
+        for i in 0..frames {
+            let v = ((i % 200) as i16 - 100) * 100;
+            w.extend(v.to_le_bytes());
+            w.extend(v.to_le_bytes());
+        }
+        std::fs::write(&p, w).unwrap();
+        let mut d = Decoder::open_limited(&p.to_string_lossy(), 0, Some(48_000)).unwrap();
+        assert_eq!(d.fmt.rate, 48_000);
+        while d.next().unwrap().is_some() {}
+        d.seek(1.0).unwrap();
+        let c = d.next().unwrap().expect("audio after the seek");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!((c.pos - 1.0).abs() < 0.1, "position after the seek: {}", c.pos);
+    }
+
+    /// A decoder that fails every time it is asked ends the track with an error instead of being
+    /// asked for ever. The one here was never opened, which FFmpeg answers with EINVAL each time.
+    #[test]
+    fn a_decoder_that_keeps_failing_ends_the_track() {
+        init();
+        let dir = std::env::temp_dir().join(format!("barfoo-decode-failing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("mono.wav");
+        // Half a second of 16-bit mono at 44.1 kHz.
+        let (rate, frames) = (44_100u32, 22_050u32);
+        let mut w = b"RIFF".to_vec();
+        w.extend((36 + frames * 2).to_le_bytes());
+        w.extend(b"WAVEfmt ");
+        for v in [16u32, 1 | 1 << 16, rate, rate * 2, 2 | 16 << 16] {
+            w.extend(v.to_le_bytes());
+        }
+        w.extend(b"data");
+        w.extend((frames * 2).to_le_bytes());
+        for i in 0..frames {
+            w.extend((((i % 200) as i16 - 100) * 100).to_le_bytes());
+        }
+        std::fs::write(&p, w).unwrap();
+        let path = p.to_string_lossy().into_owned();
+        // Decoded on a thread of its own, so that a decoder asked for ever fails the test
+        // instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut d = Decoder::open(&path, 0).unwrap();
+            let codec = ff::decoder::find(ff::codec::Id::PCM_S16LE).unwrap();
+            d.dec = Some(ff::decoder::Audio(ff::decoder::Opened(ff::codec::context::Context::new_with_codec(codec).decoder())));
+            d.pending.clear();
+            let r = d.next().map(|c| c.is_some()).map_err(|e| format!("{e:#}"));
+            let _ = tx.send((r, d.diag.bad));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (r, bad) = got.expect("the failing decoder was still being asked after 20 s");
+        let e = r.expect_err("the track ends with an error");
+        assert!(e.contains("times in a row"), "{e}");
+        // Said once, as the reason decoding stopped, and not also as damage passed over.
+        assert_eq!(bad, 0);
+    }
+
+    /// A 16-bit WAV of `samples` in the temporary folder.
+    fn wav(name: &str, rate: u32, channels: u32, samples: &[i16]) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("barfoo-{name}-{}.wav", std::process::id()));
+        let size = samples.len() as u32 * 2;
+        let mut w = b"RIFF".to_vec();
+        w.extend((36 + size).to_le_bytes());
+        w.extend(b"WAVEfmt ");
+        for v in [16u32, 1 | channels << 16, rate, rate * channels * 2, channels * 2 | 16 << 16] {
+            w.extend(v.to_le_bytes());
+        }
+        w.extend(b"data");
+        w.extend(size.to_le_bytes());
+        samples.iter().for_each(|v| w.extend(v.to_le_bytes()));
+        std::fs::write(&p, w).unwrap();
+        p
+    }
+
+    #[test]
+    fn audio_searched_for_dts_is_all_delivered() {
+        // CD audio that opens with silence is read on into, to see whether it is really DTS:
+        // music soon after, silence past the end of the search, and nothing but silence.
+        for (n, silent, total) in [(0, 30_000usize, 80_000usize), (1, 600_000, 700_000), (2, 20_000, 20_000)] {
+            let samples: Vec<i16> = (0..total * 2).map(|i| if i < silent * 2 { 0 } else { (i % 251) as i16 * 50 + 1 }).collect();
+            let p = wav(&format!("silence{n}"), 44_100, 2, &samples);
+            let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+            let (mut got, mut at) = (Vec::new(), 0.0);
+            while let Some(c) = d.next().unwrap() {
+                assert!((c.pos - at).abs() < 1e-6, "a chunk at {} where {at} was next", c.pos);
+                at += c.data.len() as f64 / 2.0 / 44_100.0;
+                got.extend(c.data.iter().map(|v| (v >> 16) as i16));
+            }
+            d.seek(0.1).unwrap();
+            let c = d.next().unwrap().unwrap();
+            let _ = std::fs::remove_file(&p);
+            assert!(got == samples, "case {n}: {} samples of {}", got.len(), samples.len());
+            assert!(c.pos >= 0.0 && c.pos <= 0.11, "a seek leaves nothing of what was held: {}", c.pos);
+        }
+    }
+
+    #[test]
+    fn a_limited_format_is_what_the_decoder_gives() {
+        for rate in [44_100, 96_000, 192_000] {
+            let p = wav(&format!("limited{rate}"), rate, 2, &vec![100; rate as usize]);
+            let path = p.to_string_lossy();
+            let source = Decoder::open(&path, 0).unwrap().fmt.clone();
+            for max in [48_000, 96_000] {
+                assert_eq!(source.limited(max), Decoder::open_limited(&path, 0, Some(max)).unwrap().fmt, "{rate} under {max}");
+            }
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    /// Noise-like 16-bit audio as a FLAC file, by barfoo's own encoder.
+    fn flac(name: &str, rate: u32, channels: usize, frames: usize) -> (std::path::PathBuf, Vec<i32>) {
+        let mut x = 0x1234_5678u32;
+        let samples: Vec<i32> = (0..frames * channels)
+            .map(|i| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((((i / channels) % 300) as i32 - 150) * 80 + (x >> 24) as i32) << 16
+            })
+            .collect();
+        let p = std::env::temp_dir().join(format!("barfoo-{name}-{}.flac", std::process::id()));
+        let config = crate::flac::encoder::Config::new(rate, channels as u32, 16);
+        let mut e = crate::flac::encoder::Encoder::new_seekable(std::fs::File::create(&p).unwrap(), config).unwrap();
+        e.write_interleaved_left_justified(&samples).unwrap();
+        e.finish().unwrap();
+        (p, samples)
+    }
+
+    fn rest(d: &mut Decoder) -> Vec<i32> {
+        let mut out = Vec::new();
+        while let Some(c) = d.next().unwrap() {
+            out.extend(c.data);
+        }
+        out
+    }
+
+    #[test]
+    fn flac_is_decoded_by_barfoo_and_sought_exactly() {
+        let (p, samples) = flac("own", 44_100, 2, 100_000);
+        let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+        assert!(d.dec.is_none(), "FFmpeg has no part in it");
+        assert_eq!((d.codec.as_str(), d.fmt.bits, d.fmt.chmap.as_slice()), ("flac", 16, &[0, 1][..]));
+        assert!(rest(&mut d) == samples);
+        for at in [50_001usize, 3, 99_999] {
+            d.seek(at as f64 / 44_100.0).unwrap();
+            assert!(rest(&mut d) == samples[at * 2..], "from {at}");
+        }
+        // Past the end is the end, and there is a way back.
+        d.seek(60.0).unwrap();
+        assert!(d.next().unwrap().is_none());
+        d.seek(0.0).unwrap();
+        assert!(rest(&mut d) == samples);
+        // Two cue-sheet tracks share the file with nothing lost or repeated between them.
+        let mut both = Vec::new();
+        for (from, to) in [(0.0, 1.0001), (1.0001, 100_000.0 / 44_100.0)] {
+            let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+            d.set_range(from, to).unwrap();
+            both.extend(rest(&mut d));
+        }
+        let _ = std::fs::remove_file(&p);
+        assert!(both == samples);
+    }
+
+    /// The first stream of a file, in a transport stream as Blu-rays have it or another container.
+    fn in_container(from: &std::path::Path, to: &std::path::Path, container: &str) {
+        let mut ictx = ff::format::input(from).unwrap();
+        let mut octx = ff::format::output_as(to, container).unwrap();
+        let mut ost = octx.add_stream(ff::encoder::find(ff::codec::Id::None)).unwrap();
+        ost.set_parameters(ictx.stream(0).unwrap().parameters());
+        unsafe { (*ost.parameters().as_mut_ptr()).codec_tag = 0 };
+        octx.write_header().unwrap();
+        let (tb, out) = (ictx.stream(0).unwrap().time_base(), octx.stream(0).unwrap().time_base());
+        let mut pkt = ff::Packet::empty();
+        while pkt.read(&mut ictx).is_ok() {
+            pkt.rescale_ts(tb, out);
+            pkt.set_position(-1);
+            pkt.write_interleaved(&mut octx).unwrap();
+        }
+        octx.write_trailer().unwrap();
+    }
+
+    /// A `.mlp` or `.thd` file, whole and from anywhere in it, and TrueHD in a transport stream;
+    /// with a damaged unit it keeps its length.
+    #[test]
+    fn mlp_is_decoded_by_barfoo_and_sought_exactly() {
+        use crate::mlp::tests::{random_stream, Kind, Plan, Rng, MLP};
+        ff::init().unwrap();
+        // 7.1 in three substreams, and with objects in a fourth.
+        let truehd = |substreams| Kind { truehd: true, six: 0xf, eight: 0x4f, substreams, ..MLP };
+        for (rate_code, kind) in [(8, MLP), (1, MLP), (0, truehd(3)), (1, truehd(4))] {
+            let (name, channels) = if kind.truehd { ("truehd", 8) } else { ("mlp", 6) };
+            let rate = [48_000.0, 96_000.0][rate_code as usize & 1] * if rate_code & 8 != 0 { 0.91875 } else { 1.0 };
+            let units = random_stream(&mut Rng(4711), Plan { rate_code, assignment: 12, units: 4000, spare: 0, loud: false, kind });
+            let mut samples = Vec::new();
+            let mut decoder = crate::mlp::Decoder::new();
+            for u in &units {
+                decoder.decode(u, &mut samples).unwrap();
+            }
+            let p = std::env::temp_dir().join(format!("barfoo-{name}-{rate_code}-{}.{}", std::process::id(), if kind.truehd { "thd" } else { "mlp" }));
+            std::fs::write(&p, units.concat()).unwrap();
+            let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+            assert!(d.dec.is_none(), "FFmpeg has no part in it");
+            assert_eq!((d.codec.as_str(), d.fmt.rate, d.fmt.channels, d.fmt.bits), (name, rate as u32, channels, 24));
+            assert!(rest(&mut d) == samples);
+            let channels = channels as usize;
+            let frames = samples.len() / channels;
+            for at in [frames / 2 + 1, 3, frames - 5, 0] {
+                d.seek(at as f64 / rate).unwrap();
+                assert!(rest(&mut d) == samples[at * channels..], "{name} from {at}");
+            }
+            if kind.truehd {
+                let ts = p.with_extension("m2ts");
+                in_container(&p, &ts, "mpegts");
+                let mut d = Decoder::open(&ts.to_string_lossy(), 0).unwrap();
+                assert!(rest(&mut d) == samples);
+                for at in (1..12).map(|n| n * frames / 13 + n).chain([0]) {
+                    d.seek(at as f64 / rate).unwrap();
+                    assert!(rest(&mut d) == samples[at * channels..], "transport stream from {at}");
+                }
+                let _ = std::fs::remove_file(&ts);
+            }
+            let mut units = units;
+            // One byte near the middle of a unit: silence until the next sync point.
+            let hit = units[1000].len() / 2;
+            units[1000][hit] ^= 0x55;
+            std::fs::write(&p, units.concat()).unwrap();
+            let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+            let got = rest(&mut d);
+            let _ = std::fs::remove_file(&p);
+            assert_eq!(got.len(), samples.len());
+            let unit = samples.len() / 4000;
+            assert!(got[..1000 * unit] == samples[..1000 * unit] && got[1020 * unit..] == samples[1020 * unit..]);
+        }
+    }
+
+    /// A stream that changes to other channels, as discs with a stereo track after those in 5.1 have:
+    /// they go where they belong in the first ones, as they are.
+    #[test]
+    fn truehd_that_changes_its_channels_plays_on() {
+        use crate::mlp::tests::{random_stream, Kind, Plan, Rng, MLP};
+        ff::init().unwrap();
+        let wide = Kind { truehd: true, six: 0xf, eight: 0xf, substreams: 2, ..MLP };
+        let stereo = Kind { six: 1, eight: 1, substreams: 1, ..wide };
+        let mut units = Vec::new();
+        let mut samples = Vec::new();
+        for (seed, kind) in [(5, wide), (6, stereo), (7, wide)] {
+            let part = random_stream(&mut Rng(seed), Plan { rate_code: 0, assignment: 0, units: 1000, spare: 0, loud: false, kind });
+            let (mut decoder, mut plain) = (crate::mlp::Decoder::new(), Vec::new());
+            part.iter().for_each(|u| assert!(decoder.decode(u, &mut plain).is_ok()));
+            if kind == stereo {
+                samples.extend(plain.chunks_exact(2).flat_map(|v| [v[0], v[1], 0, 0, 0, 0]));
+            } else {
+                samples.append(&mut plain);
+            }
+            units.extend(part);
+        }
+        let p = std::env::temp_dir().join(format!("barfoo-changing-{}.thd", std::process::id()));
+        std::fs::write(&p, units.concat()).unwrap();
+        let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+        assert_eq!((d.fmt.channels, &d.fmt.chmap[..]), (6, &[0, 1, 2, 3, 9, 10][..]));
+        assert!(rest(&mut d) == samples);
+        // From before, in and behind the stereo part, and back.
+        for unit in [900, 1500, 2500, 1100, 0] {
+            let at = unit * 40 + 7;
+            d.seek(at as f64 / 48_000.0).unwrap();
+            assert!(rest(&mut d) == samples[at * 6..], "from {at}");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Atmos through the whole decoder: rendered when it is asked for, as long as the ordinary channels
+    /// and sought as exactly; not for a stream without objects.
+    #[test]
+    fn atmos_is_rendered_when_wanted() {
+        use crate::mlp::tests::*;
+        ff::init().unwrap();
+        for (name, rate_code) in [("7.1.4", 0), ("headphones", 1), ("2.0", 0)] {
+            let kind = Kind::atmos(&mut Rng(rate_code as u64 + 7));
+            let units = random_stream(&mut Rng(99), Plan { rate_code, assignment: 0, units: 3000, spare: 0, loud: false, kind });
+            let p = std::env::temp_dir().join(format!("barfoo-atmos-{name}-{}.thd", std::process::id()));
+            std::fs::write(&p, units.concat()).unwrap();
+            let path = p.to_string_lossy();
+            let plain = crate::config::with_atmos("", || Decoder::open(&path, 0)).unwrap().fmt.clone();
+            crate::config::with_atmos(name, || {
+                let mut d = Decoder::open(&path, 0).unwrap();
+                let channels = if name == "7.1.4" { 12 } else { 2 };
+                assert_eq!((d.fmt.channels, d.fmt.bits, d.fmt.chmap.len(), d.fmt.rate), (channels, 24, channels as usize, plain.rate));
+                let (channels, frames) = (channels as usize, 3000 * 40 << rate_code);
+                let all = rest(&mut d);
+                assert_eq!(all.len(), frames * channels);
+                assert!(all.iter().any(|v| *v != 0) && all.iter().all(|v| v & 0xff == 0));
+                for at in [frames / 2 + 1, 3, frames - 5, 0] {
+                    d.seek(at as f64 / d.fmt.rate as f64).unwrap();
+                    let got = rest(&mut d);
+                    assert_eq!(got.len(), (frames - at) * channels, "{name} from {at}");
+                    assert!(at > 0 || got == all);
+                }
+            });
+            std::fs::write(&p, random_stream(&mut Rng(3), Plan { rate_code, assignment: 0, units: 200, spare: 0, loud: false, kind: Kind { objects: 0, substreams: 3, ..kind } }).concat()).unwrap();
+            let [a, b] = ["", name].map(|n| crate::config::with_atmos(n, || rest(&mut Decoder::open(&path, 0).unwrap())));
+            assert!(a == b && !a.is_empty());
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    /// DTS-HD Master Audio by itself, in Matroska and in a transport stream: whole, from anywhere
+    /// in it, and with a damaged packet.
+    #[test]
+    fn dts_is_decoded_by_barfoo_and_sought_exactly() {
+        ff::init().unwrap();
+        const PACKETS: usize = 400;
+        std::thread::scope(|s| {
+            for seed in 1..=4 {
+                s.spawn(move || {
+                    let mut packets = crate::dts::tests::for_a_file(seed, PACKETS);
+                    let mut decoder = crate::dts::Decoder::new();
+                    let mut samples = Vec::new();
+                    for p in &packets {
+                        decoder.decode(p, &mut samples).unwrap();
+                    }
+                    let format = decoder.format().unwrap().clone();
+                    let (rate, channels) = (format.rate as f64, format.channels());
+                    let frames = samples.len() / channels;
+                    let p = std::env::temp_dir().join(format!("barfoo-dts-{seed}-{}.dts", std::process::id()));
+                    std::fs::write(&p, packets.concat()).unwrap();
+                    for (extension, container) in [("dts", ""), ("mka", "matroska"), ("m2ts", "mpegts")] {
+                        let file = p.with_extension(extension);
+                        if !container.is_empty() {
+                            in_container(&p, &file, container);
+                        }
+                        let mut d = Decoder::open(&file.to_string_lossy(), 0).unwrap();
+                        assert!(d.dec.is_none(), "FFmpeg has no part in it");
+                        assert_eq!((d.codec.as_str(), d.fmt.rate, &d.fmt.chmap), ("dts", format.rate, &format.chmap()));
+                        assert!(rest(&mut d) == samples, "{seed}, {extension}");
+                        for at in [frames / 2 + 1, 3, frames - 5, 0].into_iter().chain((1..8).map(|n| n * frames / 9 + n)) {
+                            d.seek(at as f64 / rate).unwrap();
+                            assert!(rest(&mut d) == samples[at * channels..], "{seed}, {extension} from {at}");
+                        }
+                        if !container.is_empty() {
+                            let _ = std::fs::remove_file(&file);
+                        }
+                    }
+                    let hit = packets[200].len() / 2;
+                    packets[200][hit] ^= 0x55;
+                    std::fs::write(&p, packets.concat()).unwrap();
+                    let got = rest(&mut Decoder::open(&p.to_string_lossy(), 0).unwrap());
+                    let _ = std::fs::remove_file(&p);
+                    assert_eq!(got.len(), samples.len());
+                    let unit = samples.len() / PACKETS;
+                    assert!(got[..199 * unit] == samples[..199 * unit] && got[210 * unit..] == samples[210 * unit..], "{seed}, damaged");
+                });
+            }
+        });
+    }
+
+    /// A lossless stream with something barfoo doesn't decode is FFmpeg's, from its beginning.
+    #[test]
+    fn dts_of_other_kinds_is_left_to_ffmpeg() {
+        ff::init().unwrap();
+        let packets = crate::dts::tests::for_a_file(5, 50);
+        let p = std::env::temp_dir().join(format!("barfoo-dts-other-{}.dts", std::process::id()));
+        std::fs::write(&p, packets.concat()).unwrap();
+        let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert!(d.dec.is_some());
+        assert_eq!(rest(&mut d).len(), 50 * 512 * d.fmt.channels as usize);
+    }
+
+    /// A stream cut from a longer one keeps that one's frame numbers. It starts at 0 all the
+    /// same and seeks to the sample, without a header and behind one that gives no length.
+    #[test]
+    fn a_cut_flac_starts_at_nought_and_seeks() {
+        let (p, samples) = flac("cut", 44_100, 2, 100_000);
+        let whole = std::fs::read(&p).unwrap();
+        let audio = crate::flac::metadata_edit::Metadata::read(&mut std::io::Cursor::new(&whole)).unwrap().audio_offset() as usize;
+        // Frame 5, by its header: the sync code, two bytes of format, the number.
+        let start = &whole[audio..audio + 4];
+        let at = audio + whole[audio..].windows(5).position(|w| w[..4] == *start && w[4] == 5).unwrap();
+        let rest_of = &samples[5 * 4096 * 2..];
+        let mut header = whole[..42].to_vec();
+        header[4] = 0x80;
+        // The low 36 bits of these are the length; then comes the MD5.
+        header[21] &= 0xf0;
+        header[22..42].fill(0);
+        for head in [&[][..], &header] {
+            std::fs::write(&p, [head, &whole[at..]].concat()).unwrap();
+            let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+            let first = d.next().unwrap().unwrap();
+            assert_eq!(first.pos, 0.0);
+            assert!(first.data == rest_of[..first.data.len()]);
+            let n = rest_of.len() / 2;
+            for to in [n - 1, 0, n / 2, 3, n - 5000, 4096] {
+                d.seek(to as f64 / 44_100.0).unwrap();
+                assert!(rest(&mut d) == rest_of[to * 2..], "from {to} of {n}, header of {}", head.len());
+            }
+        }
+        let _ = std::fs::remove_file(&p);
     }
 }

@@ -5,6 +5,14 @@
 use anyhow::Result;
 use std::io::{Read, Seek, SeekFrom};
 
+/// A path that starts with `scheme` (`smb://`, `nfs://`; any case) and has more after it.
+/// Compares bytes: a path from the API can start with any characters, and slicing the text at
+/// the scheme's length would panic inside a multi-byte one.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn has_scheme(path: &str, scheme: &str) -> bool {
+    path.len() > scheme.len() && path.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+}
+
 /// A path on a share that barfoo reads itself.
 pub fn is_remote(path: &str) -> bool {
     #[cfg(target_os = "android")]
@@ -39,7 +47,7 @@ pub fn is_dir(path: &str) -> bool {
     std::path::Path::new(path).is_dir()
 }
 
-/// A folder on a share: (name, is a folder) for each entry, hidden ones left out.
+/// A folder, here or on a share: (name, is a folder) for each entry, hidden ones left out.
 pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
     #[cfg(target_os = "android")]
     if crate::smb::is_smb(path) {
@@ -60,11 +68,34 @@ pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
 }
 
 /// Idle connections to shares, kept for reuse: opening one (and for NFS, mounting) is several
-/// round trips, and listing a large folder tree opens one per folder. Kept a minute at most,
-/// as servers drop idle sessions; a pooled connection that fails is retried on a new one.
+/// round trips, and listing a large folder tree opens one per folder. One idle for more than
+/// a minute is not used again, as servers drop idle sessions: it is closed the next time its
+/// share is asked for. A pooled connection that fails is retried on a new one; one whose
+/// server answered that the file isn't there works, and is kept.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub struct Pool<C> {
     idle: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<(std::time::Instant, C)>>>>,
+}
+
+/// Why a call on a share connection failed.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub enum Failure {
+    /// The server answered no (no such file, no permission): the connection works, and asking
+    /// again on another would get the same answer.
+    Refused(anyhow::Error),
+    /// Anything else: the connection may be gone.
+    Lost(anyhow::Error),
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl Failure {
+    /// A failed call by the errno it gave.
+    pub fn new(errno: i32, error: anyhow::Error) -> Self {
+        match errno {
+            libc::ENOENT | libc::ENOTDIR | libc::EISDIR | libc::EACCES => Failure::Refused(error),
+            _ => Failure::Lost(error),
+        }
+    }
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -108,19 +139,38 @@ impl<C: Send> Pool<C> {
         drop(all);
     }
 
-    /// Run `f` on a connection to `key`: a pooled one, or (when there is none, or `f` fails on
-    /// it) a new one from `open`. The connection goes back to the pool unless `f` failed.
-    pub fn with<T>(&self, key: &str, open: impl Fn() -> Result<C>, f: impl Fn(&C) -> Result<T>) -> Result<T> {
-        if let Some(c) = self.take(key) {
-            if let Ok(v) = f(&c) {
+    /// Run `f` on a connection to `key`: a pooled one, or (when there is none, or `f` loses
+    /// it) a new one from `open`. The connection goes back to the pool unless it was lost.
+    pub fn with<T>(&self, key: &str, open: impl Fn() -> Result<C>, f: impl Fn(&C) -> Result<T, Failure>) -> Result<T> {
+        self.with_owned(key, open, |c| match f(&c) {
+            Ok(v) => {
                 self.give(key, c);
-                return Ok(v);
+                Ok(v)
+            }
+            Err(e) => Err((c, e)),
+        })
+    }
+
+    /// `with`, for an `f` that keeps the connection (an open file has its own) unless it fails.
+    pub fn with_owned<T>(&self, key: &str, open: impl Fn() -> Result<C>, f: impl Fn(C) -> Result<T, (C, Failure)>) -> Result<T> {
+        if let Some(c) = self.take(key) {
+            match f(c) {
+                Ok(v) => return Ok(v),
+                Err((c, Failure::Refused(e))) => {
+                    self.give(key, c);
+                    return Err(e);
+                }
+                // The server dropped it while it was idle, most likely.
+                Err((_, Failure::Lost(_))) => {}
             }
         }
-        let c = open()?;
-        let v = f(&c)?;
-        self.give(key, c);
-        Ok(v)
+        f(open()?).map_err(|(c, e)| match e {
+            Failure::Refused(e) => {
+                self.give(key, c);
+                e
+            }
+            Failure::Lost(e) => e,
+        })
     }
 }
 
@@ -286,6 +336,17 @@ pub fn size(path: &str) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
+/// A file's size and time of change (none on a share), to tell whether it is still the file
+/// read before. None when it can't be read.
+pub fn stamp(path: &str) -> Option<(u64, Option<std::time::SystemTime>)> {
+    #[cfg(target_os = "android")]
+    if let Some(st) = remote_stat(path) {
+        return st.map(|(_, n)| (n, None));
+    }
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
 /// A whole (small) file: barfoo's XML beside a disc image, say.
 pub fn read_to_string(path: &str) -> Result<String> {
     let mut s = String::new();
@@ -411,5 +472,44 @@ pub fn ffmpeg_input(path: &str) -> Result<ffmpeg_next::format::context::Input> {
             anyhow::bail!("open {path}: {}", ffmpeg_next::Error::from(r));
         }
         Ok(ffmpeg_next::format::context::Input::wrap(ctx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{has_scheme, Failure, Pool};
+    use std::cell::Cell;
+
+    #[test]
+    fn a_refusal_keeps_the_connection_and_a_loss_opens_another() {
+        let pool: Pool<u32> = Pool::new();
+        let opened = Cell::new(0);
+        let open = || {
+            opened.set(opened.get() + 1);
+            Ok(opened.get())
+        };
+        let refuse = |_: &u32| -> Result<(), Failure> { Err(Failure::new(libc::ENOENT, anyhow::anyhow!("no such file"))) };
+        assert!(pool.with("s", open, refuse).is_err());
+        assert!(pool.with("s", open, refuse).is_err());
+        assert_eq!(opened.get(), 1, "a missing file costs no new connection");
+        // The pooled connection is lost: the call goes through on a new one, which is kept.
+        let lost = |c: &u32| if *c == 1 { Err(Failure::new(libc::EIO, anyhow::anyhow!("reset"))) } else { Ok(*c) };
+        assert_eq!(pool.with("s", open, lost).unwrap(), 2);
+        assert_eq!(pool.take("s"), Some(2));
+        assert_eq!(pool.take("s"), None);
+    }
+
+    #[test]
+    fn scheme_of_any_path() {
+        assert!(has_scheme("smb://nas/music", "smb://"));
+        assert!(has_scheme("NFS://nas/export", "nfs://"));
+        assert!(!has_scheme("smb://", "smb://"), "the scheme alone is no path");
+        assert!(!has_scheme("/music/a.flac", "smb://"));
+        // Byte 6, the scheme's length, falls inside a multi-byte character in each of these.
+        for path in ["/aaaaé/b.flac", "smb:/é", "a€€€", "/aa🎵/x"] {
+            assert!(!path.is_char_boundary(6));
+            assert!(!has_scheme(path, "smb://"), "{path}");
+            assert!(!has_scheme(path, "nfs://"), "{path}");
+        }
     }
 }

@@ -1,5 +1,6 @@
 //! The Converter, Properties and File Operations dialogs, laid out after foobar2000's.
 
+use super::actions::{each, read_first, SHOW_EVERY};
 use super::Ui;
 use crate::convert::{self, Codec, InputGain, OutputScan, Progress, Settings};
 use crate::fileops::{self, Op};
@@ -10,7 +11,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 use gtk4 as gtk;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -120,36 +121,46 @@ pub fn convert(ui: &Rc<Ui>) {
 
     let codec_names: Vec<&str> = convert::CODECS.iter().map(|c| c.1).collect();
     let codec = gtk::DropDown::from_strings(&codec_names);
-    codec.set_selected(mem.num("codec", 0).min(3));
+    codec.set_selected(mem.num("codec", 0).min(codec_names.len() as u32 - 1));
     let quality = gtk::DropDown::from_strings(&[]);
     let set_qualities = {
         let (quality, mem_q) = (quality.clone(), Rc::new(RefCell::new(BTreeMap::<u32, u32>::new())));
         let mem = Remember(ui, "convert");
-        for i in 0..4 {
+        for i in 0..convert::CODECS.len() as u32 {
             if let Some(v) = mem.get(&format!("qual{i}")).and_then(|v| v.parse().ok()) {
                 mem_q.borrow_mut().insert(i, v);
             }
         }
         move |c: u32| {
-            let (names, default) = convert::CODECS[c as usize].0.qualities();
+            // A codec beyond the list (none chosen) counts as the first, as `settings` takes it.
+            let (names, default) = convert::CODECS.get(c as usize).unwrap_or(&convert::CODECS[0]).0.qualities();
             quality.set_model(Some(&gtk::StringList::new(names)));
             quality.set_selected(mem_q.borrow().get(&c).copied().unwrap_or(default as u32).min(names.len() as u32 - 1));
         }
     };
     set_qualities(codec.selected());
 
+    // WavPack only: hidden for the others.
+    let mut hybrid_names = vec!["Off (lossless)".to_string()];
+    hybrid_names.extend(convert::HYBRID_KBPS.iter().map(|k| format!("{k} kbps per stereo pair")));
+    let hybrid = gtk::DropDown::from_strings(&hybrid_names.iter().map(String::as_str).collect::<Vec<_>>());
+    hybrid.set_selected(mem.num("hybrid", 0).min(hybrid_names.len() as u32 - 1));
+    hybrid.set_tooltip_text(Some("A lossy WavPack file of about this bitrate, which plays by itself."));
+    let correction = gtk::CheckButton::with_label("Correction file (.wvc): with it beside the .wv it is lossless");
+    correction.set_active(mem.num("correction", 1) == 1);
+
     let mut bit_names = vec!["As source".to_string()];
     bit_names.extend(convert::BITS.iter().map(|b| format!("{b}-bit")));
     let bits = gtk::DropDown::from_strings(&bit_names.iter().map(String::as_str).collect::<Vec<_>>());
-    bits.set_selected(mem.num("bits", 0));
+    bits.set_selected(mem.num("bits", 0).min(bit_names.len() as u32 - 1));
     let mut rate_names = vec!["As source".to_string()];
     rate_names.extend(convert::RATES.iter().map(|r| format!("{} kHz", *r as f64 / 1000.0)));
     let rate = gtk::DropDown::from_strings(&rate_names.iter().map(String::as_str).collect::<Vec<_>>());
-    rate.set_selected(mem.num("rate", 0));
+    rate.set_selected(mem.num("rate", 0).min(rate_names.len() as u32 - 1));
     let mut layout_names = vec!["As source"];
     layout_names.extend(convert::LAYOUTS.iter().map(|l| l.0));
     let layout = gtk::DropDown::from_strings(&layout_names);
-    layout.set_selected(mem.num("layout", 0));
+    layout.set_selected(mem.num("layout", 0).min(layout_names.len() as u32 - 1));
 
     let downmix = gtk::DropDown::from_strings(&["Normalised, no clipping (ITU coefficients)", "foobar2000 (unnormalised, LFE mixed in)"]);
     downmix.set_selected(mem.num("downmix", 0).min(1));
@@ -168,7 +179,7 @@ pub fn convert(ui: &Rc<Ui>) {
         "After converting, measure the new files and write ReplayGain tags into them, as the ReplayGain scan does.",
     ));
     let dest_kind = gtk::DropDown::from_strings(&["Specify folder", "Source track folder"]);
-    dest_kind.set_selected(mem.num("dest", 0));
+    dest_kind.set_selected(mem.num("dest", 0).min(1));
     let folder = gtk::Entry::new();
     folder.set_text(&mem.get("folder").unwrap_or_else(|| home().join("Music/Converted").to_string_lossy().into_owned()));
     let choose = gtk::Button::with_label("Choose…");
@@ -179,35 +190,38 @@ pub fn convert(ui: &Rc<Ui>) {
     preview.buffer().set_text("Reading tags…");
     let preview_scroll = gtk::ScrolledWindow::builder().child(&preview).vexpand(true).hexpand(true).min_content_height(160).build();
     let exists = gtk::DropDown::from_strings(&["Skip existing files", "Overwrite existing files"]);
-    exists.set_selected(mem.num("overwrite", 0));
+    exists.set_selected(mem.num("overwrite", 0).min(1));
 
     row(&g, 0, "Output format", &codec);
     row(&g, 1, "Quality", &quality);
-    row(&g, 2, "Output bit depth", &bits);
-    row(&g, 3, "Sample rate", &rate);
-    row(&g, 4, "Channels", &layout);
-    row(&g, 5, "Downmix", &downmix);
-    let downmix_label = g.child_at(0, 5);
-    row(&g, 6, "ReplayGain on input", &in_gain);
-    g.attach(&clip, 1, 7, 2, 1);
-    row(&g, 8, "ReplayGain scan of output", &scan);
-    g.attach(&gtk::Separator::new(gtk::Orientation::Horizontal), 0, 9, 3, 1);
-    row(&g, 10, "Output path", &dest_kind);
-    g.attach(&label("Folder"), 0, 11, 1, 1);
+    row(&g, 2, "Hybrid (lossy)", &hybrid);
+    let hybrid_label = g.child_at(0, 2);
+    g.attach(&correction, 1, 3, 2, 1);
+    row(&g, 4, "Output bit depth", &bits);
+    row(&g, 5, "Sample rate", &rate);
+    row(&g, 6, "Channels", &layout);
+    row(&g, 7, "Downmix", &downmix);
+    let downmix_label = g.child_at(0, 7);
+    row(&g, 8, "ReplayGain on input", &in_gain);
+    g.attach(&clip, 1, 9, 2, 1);
+    row(&g, 10, "ReplayGain scan of output", &scan);
+    g.attach(&gtk::Separator::new(gtk::Orientation::Horizontal), 0, 11, 3, 1);
+    row(&g, 12, "Output path", &dest_kind);
+    g.attach(&label("Folder"), 0, 13, 1, 1);
     folder.set_hexpand(true);
-    g.attach(&folder, 1, 11, 1, 1);
-    g.attach(&choose, 2, 11, 1, 1);
-    row(&g, 12, "File name", &pattern);
-    g.attach(&label("Output files"), 0, 13, 1, 1);
-    g.attach(&preview_scroll, 1, 13, 2, 1);
-    row(&g, 14, "If a file exists", &exists);
+    g.attach(&folder, 1, 13, 1, 1);
+    g.attach(&choose, 2, 13, 1, 1);
+    row(&g, 14, "File name", &pattern);
+    g.attach(&label("Output files"), 0, 15, 1, 1);
+    g.attach(&preview_scroll, 1, 15, 2, 1);
+    row(&g, 16, "If a file exists", &exists);
     let note = label("Changed audio is worked on in 64-bit float and dithered (TPDF) when the bit depth goes down. \
                       MP3 and AAC take 24-bit input; MP3 is limited to stereo at 48 kHz, AAC to 96 kHz.");
     note.set_wrap(true);
     note.add_css_class("dim-label");
-    g.attach(&note, 0, 15, 3, 1);
+    g.attach(&note, 0, 17, 3, 1);
     let (bbox, cancel, go) = buttons("Convert");
-    g.attach(&bbox, 0, 16, 3, 1);
+    g.attach(&bbox, 0, 18, 3, 1);
     win.set_child(Some(&g));
 
     // Tags of every track, read in the background (they can be many, on the NAS).
@@ -216,12 +230,19 @@ pub fn convert(ui: &Rc<Ui>) {
         let (codec, quality, bits, rate, layout, downmix, dest_kind, folder, pattern, exists) =
             (codec.clone(), quality.clone(), bits.clone(), rate.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone(), pattern.clone(), exists.clone());
         let (in_gain, clip, scan) = (in_gain.clone(), clip.clone(), scan.clone());
+        let (hybrid, correction) = (hybrid.clone(), correction.clone());
+        // A codec, bit depth, rate or layout beyond its list (none chosen) counts as the
+        // list's first entry: FLAC, or "As source".
         Rc::new(move || Settings {
-            codec: convert::CODECS[codec.selected() as usize].0,
+            codec: convert::CODECS.get(codec.selected() as usize).unwrap_or(&convert::CODECS[0]).0,
             quality: quality.selected() as usize,
-            bits: (bits.selected() > 0).then(|| convert::BITS[bits.selected() as usize - 1]),
-            rate: (rate.selected() > 0).then(|| convert::RATES[rate.selected() as usize - 1]),
-            layout: (layout.selected() > 0).then(|| layout.selected() as usize - 1),
+            hybrid: (hybrid.selected() as usize)
+                .checked_sub(1)
+                .and_then(|i| convert::HYBRID_KBPS.get(i))
+                .map(|&kbps| convert::Hybrid { kbps, correction: correction.is_active() }),
+            bits: (bits.selected() as usize).checked_sub(1).and_then(|i| convert::BITS.get(i).copied()),
+            rate: (rate.selected() as usize).checked_sub(1).and_then(|i| convert::RATES.get(i).copied()),
+            layout: (layout.selected() as usize).checked_sub(1).filter(|i| *i < convert::LAYOUTS.len()),
             foobar_downmix: downmix.selected() == 1,
             folder: (dest_kind.selected() == 0).then(|| PathBuf::from(folder.text().as_str())),
             pattern: pattern.text().to_string(),
@@ -234,6 +255,7 @@ pub fn convert(ui: &Rc<Ui>) {
     let refresh = {
         let (settings, preview, folder, choose, bits, tracks, ff) = (settings.clone(), preview.clone(), folder.clone(), choose.clone(), bits.clone(), tracks.clone(), all_fields.clone());
         let (downmix, downmix_label) = (downmix.clone(), downmix_label.clone());
+        let (hybrid, hybrid_label, correction) = (hybrid.clone(), hybrid_label.clone(), correction.clone());
         Rc::new(move || {
             let s = settings();
             // The downmix choice matters whenever some track loses channels: a smaller
@@ -249,6 +271,12 @@ pub fn convert(ui: &Rc<Ui>) {
             if let Some(l) = &downmix_label {
                 l.set_visible(folds);
             }
+            let wavpack = s.codec == Codec::WavPack;
+            hybrid.set_visible(wavpack);
+            if let Some(l) = &hybrid_label {
+                l.set_visible(wavpack);
+            }
+            correction.set_visible(wavpack && s.hybrid.is_some());
             folder.set_sensitive(s.folder.is_some());
             choose.set_sensitive(s.folder.is_some());
             bits.set_sensitive(!s.codec.lossy());
@@ -282,7 +310,7 @@ pub fn convert(ui: &Rc<Ui>) {
             r();
         });
     }
-    for d in [&dest_kind, &layout] {
+    for d in [&dest_kind, &layout, &hybrid] {
         let r = refresh.clone();
         d.connect_selected_notify(move |_| r());
     }
@@ -310,6 +338,7 @@ pub fn convert(ui: &Rc<Ui>) {
         let (codec, quality, bits, rate, layout, downmix, dest_kind, folder, pattern, exists) =
             (codec.clone(), quality.clone(), bits.clone(), rate.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone(), pattern.clone(), exists.clone());
         let (in_gain, clip, scan) = (in_gain.clone(), clip.clone(), scan.clone());
+        let (hybrid, correction) = (hybrid.clone(), correction.clone());
         go.connect_clicked(move |_| {
             let s = settings();
             if s.pattern.trim().is_empty() {
@@ -318,6 +347,8 @@ pub fn convert(ui: &Rc<Ui>) {
             let mem = Remember(&ui, "convert");
             mem.set("codec", codec.selected());
             mem.set(&format!("qual{}", codec.selected()), quality.selected());
+            mem.set("hybrid", hybrid.selected());
+            mem.set("correction", correction.is_active() as u32);
             mem.set("bits", bits.selected());
             mem.set("rate", rate.selected());
             mem.set("layout", layout.selected());
@@ -375,6 +406,13 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
             } else {
                 cancel.store(true, Ordering::Relaxed);
             }
+        });
+    }
+    {
+        let cancel = cancel.clone();
+        win.connect_close_request(move |_| {
+            cancel.store(true, Ordering::Relaxed);
+            glib::Propagation::Proceed
         });
     }
     if let Some(folder) = s.folder.clone() {
@@ -494,16 +532,23 @@ pub fn properties(ui: &Rc<Ui>) {
     let tracks: Vec<Track> = all.iter().filter(|t| tags::taggable(t)).map(|t| (**t).clone()).collect();
     let skipped = all.len() - tracks.len();
     if tracks.is_empty() {
-        return message(ui, "barfoo can write tags to FLAC, MP3, MP4/M4A, WavPack and Ogg/Opus files, and to SACD and \
-                            DVD images (in an XML file beside the image). Cue-sheet tracks and other formats can't be tagged here.");
+        return message(ui, "Tracks of a cue sheet over a FLAC, MP3, M4A, WavPack or Ogg file can't be tagged here.");
     }
-    let mut current: Vec<Fields> = Vec::new();
-    for t in &tracks {
-        match tags::read_t(t) {
-            Ok(f) => current.push(f),
-            Err(e) => return message(ui, &format!("Could not read the tags of {}: {e:#}", t.path)),
-        }
-    }
+    let list = tracks.clone();
+    let read = move |cancel: &AtomicBool| -> Result<(Vec<Fields>, u64), String> {
+        let current: Result<Vec<Fields>, String> =
+            each(&list, cancel, |t| tags::read_t(t).map_err(|e| format!("Could not read the tags of {}: {e:#}", t.path))).into_iter().collect();
+        let size = each(&list, cancel, |t| std::fs::metadata(&t.path).map_or(0, |m| m.len())).iter().sum();
+        Ok((current?, size))
+    };
+    read_first(ui, "Reading tags", read, move |ui, r| match r {
+        Ok((current, size)) => properties_window(ui, tracks, skipped, current, size),
+        Err(e) => message(ui, &e),
+    });
+}
+
+/// `current`: each track's tags; `size`: all their files' bytes.
+fn properties_window(ui: &Rc<Ui>, tracks: Vec<Track>, skipped: usize, current: Vec<Fields>, size: u64) {
     let title = if tracks.len() == 1 { tracks[0].display_title() } else { format!("{} items", tracks.len()) };
     let read_only = ui.read_only.get();
     let win = window(ui, &format!("Properties - {title}{}", if read_only { " (read only)" } else { "" }), 640);
@@ -595,7 +640,6 @@ pub fn properties(ui: &Rc<Ui>) {
         if v.iter().all(|x| *x == v[0]) { v[0].clone() } else { MULTIPLE.into() }
     };
     let total: f64 = tracks.iter().map(|t| t.duration).sum();
-    let size: u64 = tracks.iter().filter_map(|t| std::fs::metadata(&t.path).ok()).map(|m| m.len()).sum();
     let rows: Vec<(&str, String)> = vec![
         ("Items", tracks.len().to_string()),
         ("Location", one(&|t| t.path.clone())),
@@ -621,7 +665,7 @@ pub fn properties(ui: &Rc<Ui>) {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     root.append(&notebook);
     if skipped > 0 {
-        let l = label(&format!("{skipped} selected track{} can't be tagged (cue sheets or other formats) and {} left alone.",
+        let l = label(&format!("{skipped} selected track{} can't be tagged (cue sheets over files with tags of their own) and {} left alone.",
             if skipped == 1 { "" } else { "s" }, if skipped == 1 { "is" } else { "are" }));
         l.set_wrap(true);
         l.set_margin_start(14);
@@ -670,11 +714,19 @@ pub fn properties(ui: &Rc<Ui>) {
             });
             let (ui, w, status) = (ui.clone(), w.clone(), status.clone());
             let mut errors = Vec::new();
+            let (mut fresh_files, mut shown_at) = (HashMap::new(), std::time::Instant::now());
             glib::timeout_add_local(Duration::from_millis(50), move || loop {
-                match rx.try_recv() {
+                let got = rx.try_recv();
+                if shown_at.elapsed() >= SHOW_EVERY || matches!(got, Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                    ui.apply_reprobe(&std::mem::take(&mut fresh_files));
+                    shown_at = std::time::Instant::now();
+                }
+                match got {
                     // Every row of that file or image, each matched by its track (a disc
                     // edit can also change the linked track in the other area).
-                    Ok((path, Ok(fresh))) => ui.apply_reprobe(&path, &fresh),
+                    Ok((path, Ok(fresh))) => {
+                        fresh_files.insert(path, fresh);
+                    }
                     Ok((path, Err(e))) => errors.push(format!("{path}: {e}")),
                     Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -701,7 +753,12 @@ pub fn file_ops(ui: &Rc<Ui>, preset: Option<Op>) {
     if tracks.is_empty() {
         return message(ui, "Select the files first.");
     }
-    let items: Rc<Vec<(Track, Fields)>> = Rc::new(tracks.iter().map(|t| (t.clone(), tags::fields(t))).collect());
+    read_first(ui, "Reading tags", move |cancel| each(&tracks, cancel, |t| (t.clone(), tags::fields(t))), move |ui, items| {
+        file_ops_window(ui, preset, Rc::new(items))
+    });
+}
+
+fn file_ops_window(ui: &Rc<Ui>, preset: Option<Op>, items: Rc<Vec<(Track, Fields)>>) {
     let mem = Remember(ui, "fileops");
     let win = window(ui, match preset {
         Some(Op::Move) => "Move files",
@@ -813,15 +870,29 @@ pub fn file_ops(ui: &Rc<Ui>, preset: Option<Op>) {
             let (ui, w, preview) = (ui.clone(), w.clone(), preview.clone());
             let mut log = String::new();
             let mut failed = false;
+            let (mut moved, mut shown_at) = (HashMap::<String, String>::new(), std::time::Instant::now());
             glib::timeout_add_local(Duration::from_millis(50), move || loop {
-                match rx.try_recv() {
-                    Ok((src, Ok(dst))) => {
+                let got = rx.try_recv();
+                if !moved.is_empty() && (shown_at.elapsed() >= SHOW_EVERY || matches!(got, Err(std::sync::mpsc::TryRecvError::Disconnected))) {
+                    ui.update_tracks(|t| moved.get(&t.path).map(|to| Track { path: to.clone(), ..t.clone() }));
+                    moved.clear();
+                    shown_at = std::time::Instant::now();
+                }
+                match got {
+                    Ok((src, Ok((dst, note)))) => {
                         let dst = dst.to_string_lossy().into_owned();
                         if matches!(o, Op::Move | Op::Rename) {
                             let _ = ui.db.borrow().move_path(&src, &dst);
-                            ui.update_tracks(|t| (t.path == src).then(|| Track { path: dst.clone(), ..t.clone() }));
+                            moved.insert(src, dst.clone());
                         }
-                        log.push_str(&format!("✓ {dst}\n"));
+                        match note {
+                            // The file went, but not everything with it: left on screen to read.
+                            Some(n) => {
+                                failed = true;
+                                log.push_str(&format!("✓ {dst}, but {n}\n"));
+                            }
+                            None => log.push_str(&format!("✓ {dst}\n")),
+                        }
                     }
                     Ok((src, Err(e))) => {
                         failed = true;

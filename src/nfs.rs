@@ -11,6 +11,7 @@
 //! Each open file and each folder listing has its own connection, as for SMB: libnfs contexts
 //! aren't shared between threads, and adding files reads many at once.
 
+use crate::vfs::Failure;
 use anyhow::{anyhow, bail, Result};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -70,7 +71,7 @@ extern "C" {
 pub const PREFIX: &str = "nfs://";
 
 pub fn is_nfs(path: &str) -> bool {
-    path.len() > PREFIX.len() && path[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    crate::vfs::has_scheme(path, PREFIX)
 }
 
 /// `nfs://server/export/a/b` → ("server", "/export", "/a/b"), by the exports in the settings.
@@ -126,7 +127,8 @@ impl Conn {
         Self::reachable(server).map_err(|e| anyhow!("can't mount {server}:{export}: {e}"))?;
         let known = VERSIONS.lock().unwrap().get_or_insert_with(HashMap::new).get(&key).copied();
         let mut errors = Vec::new();
-        for version in known.map(|v| vec![v]).unwrap_or_else(|| VERSIONS_TRIED.to_vec()) {
+        // The one that worked last time first: the server may have stopped offering it.
+        for version in known.into_iter().chain(VERSIONS_TRIED.into_iter().filter(|v| Some(*v) != known)) {
             match Self::mount(server, export, version) {
                 Ok(conn) => {
                     VERSIONS.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, version);
@@ -195,23 +197,22 @@ impl File {
         let (server, export, inner) = split(path)?;
         let key = format!("//{server}{export}");
         let p = CString::new(inner)?;
-        let try_open = |conn: Conn| -> Result<Self, (Conn, String)> {
+        POOL.with_owned(&key, || Conn::open(&server, &export), |conn| {
             let mut fh = std::ptr::null_mut();
-            if unsafe { nfs_open(conn.0, p.as_ptr(), libc::O_RDONLY, &mut fh) } != 0 || fh.is_null() {
-                let e = conn.error();
+            let r = unsafe { nfs_open(conn.0, p.as_ptr(), libc::O_RDONLY, &mut fh) };
+            if r != 0 || fh.is_null() {
+                let e = Failure::new(-r, anyhow!("open {path}: {}", conn.error()));
                 return Err((conn, e));
             }
             let mut st = Stat::default();
-            let size = if unsafe { nfs_fstat64(conn.0, fh, &mut st) } == 0 { st.size } else { 0 };
-            Ok(File { conn: Some(conn), key: key.clone(), fh, size, broken: false })
-        };
-        // A pooled connection the server has dropped fails here: then a new one.
-        if let Some(conn) = POOL.take(&key) {
-            if let Ok(f) = try_open(conn) {
-                return Ok(f);
+            let r = unsafe { nfs_fstat64(conn.0, fh, &mut st) };
+            if r != 0 {
+                let e = Failure::new(-r, anyhow!("open {path}: {}", conn.error()));
+                unsafe { nfs_close(conn.0, fh) };
+                return Err((conn, e));
             }
-        }
-        try_open(Conn::open(&server, &export)?).map_err(|(_, e)| anyhow!("open {path}: {e}"))
+            Ok(File { conn: Some(conn), key: key.clone(), fh, size: st.size, broken: false })
+        })
     }
 
     fn conn(&self) -> *mut Context {
@@ -224,7 +225,7 @@ impl crate::vfs::Source for File {
         self.size
     }
 
-    /// One read, up to 1 MiB (libnfs splits it into the server's maximum itself).
+    /// One read, up to 1 MiB (libnfs cuts it to the server's maximum, so fewer bytes may come).
     fn pread(&mut self, buf: &mut [u8], at: u64) -> Result<usize> {
         if self.broken {
             bail!("read: the connection failed earlier");
@@ -258,10 +259,11 @@ pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
     POOL.with(&format!("//{server}{export}"), || Conn::open(&server, &export), |conn| list_on(conn, &p, path))
 }
 
-fn list_on(conn: &Conn, p: &CStr, path: &str) -> Result<Vec<(String, bool)>> {
+fn list_on(conn: &Conn, p: &CStr, path: &str) -> Result<Vec<(String, bool)>, Failure> {
     let mut dir = std::ptr::null_mut();
-    if unsafe { nfs_opendir(conn.0, p.as_ptr(), &mut dir) } != 0 || dir.is_null() {
-        bail!("list {path}: {}", conn.error());
+    let r = unsafe { nfs_opendir(conn.0, p.as_ptr(), &mut dir) };
+    if r != 0 || dir.is_null() {
+        return Err(Failure::new(-r, anyhow!("list {path}: {}", conn.error())));
     }
     let mut out = Vec::new();
     loop {
@@ -286,8 +288,9 @@ pub fn stat(path: &str) -> Option<(bool, u64)> {
     let p = CString::new(inner).ok()?;
     POOL.with(&format!("//{server}{export}"), || Conn::open(&server, &export), |conn| {
         let mut st = Stat::default();
-        if unsafe { nfs_stat64(conn.0, p.as_ptr(), &mut st) } != 0 {
-            bail!("{}", conn.error());
+        let r = unsafe { nfs_stat64(conn.0, p.as_ptr(), &mut st) };
+        if r != 0 {
+            return Err(Failure::new(-r, anyhow!("{}", conn.error())));
         }
         Ok((st.mode & S_IFMT == S_IFDIR, st.size))
     })

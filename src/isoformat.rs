@@ -141,7 +141,7 @@ fn lines(v: Option<String>) -> Vec<String> {
     v.unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
 }
 
-/// Read the choices from the database (at start; the window sets them with `set_prefs`).
+/// Read the choices from the database (at start; the window sets them with `save`).
 pub fn load() {
     let Some(c) = db() else { return };
     let p = Prefs {
@@ -300,7 +300,10 @@ pub fn choose(versions: &[Format]) -> Vec<usize> {
 /// The best-ranked version of one kind (multichannel or stereo) among `versions`, by the
 /// saved choices; on a tie (the same format more than once) the first.
 pub fn best(versions: &[Format], multichannel: bool) -> Option<usize> {
-    let p = prefs();
+    best_of(&prefs(), versions, multichannel)
+}
+
+fn best_of(p: &Prefs, versions: &[Format], multichannel: bool) -> Option<usize> {
     let list = if multichannel { &p.multi } else { &p.stereo };
     versions.iter().enumerate().filter(|(_, f)| f.multichannel() == multichannel).min_by_key(|(i, f)| (rank(f, list), *i)).map(|(i, _)| i)
 }
@@ -401,11 +404,8 @@ pub fn like(chosen: &[Version], versions: &[Version]) -> Vec<usize> {
 }
 
 pub fn choose_with(p: &Prefs, versions: &[Format]) -> Vec<usize> {
-    let best = |multi: bool, list: &[String]| {
-        versions.iter().enumerate().filter(|(_, f)| f.multichannel() == multi).min_by_key(|(i, f)| (rank(f, list), *i)).map(|(i, _)| i)
-    };
-    let multi = best(true, &p.multi);
-    let stereo = if p.both || multi.is_none() { best(false, &p.stereo) } else { None };
+    let multi = best_of(p, versions, true);
+    let stereo = if p.both || multi.is_none() { best_of(p, versions, false) } else { None };
     multi.into_iter().chain(stereo).collect()
 }
 

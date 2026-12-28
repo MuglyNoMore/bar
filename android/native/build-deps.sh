@@ -1,8 +1,9 @@
 #!/bin/sh
-# Builds the C libraries Player mode needs (libbluray, libsoxr, FFmpeg, libsmb2, libnfs) for
+# Builds the C libraries Player mode needs (libbluray, libsoxr, LAME, FFmpeg, libsmb2, libnfs) for
 # one Android ABI.
 #
 #   android/native/build-deps.sh arm64-v8a     (phones and tablets)
+#   android/native/build-deps.sh armeabi-v7a   (devices whose Android is 32-bit only)
 #   android/native/build-deps.sh x86_64        (the emulator)
 #
 # Sources are unpacked in $DEPS/src (default ~/Android/barfoo-deps), results go to
@@ -10,7 +11,7 @@
 # doesn't end up in FFmpeg's configuration string.
 set -eu
 
-ABI=${1:?usage: build-deps.sh arm64-v8a|x86_64}
+ABI=${1:?usage: build-deps.sh arm64-v8a|armeabi-v7a|x86_64}
 DEPS=${DEPS:-$HOME/Android/barfoo-deps}
 NDK=${NDK:-$(ls -d "$HOME"/Android/ndk/* | sort -V | tail -1)}
 API=26
@@ -20,13 +21,17 @@ NFS=libnfs-libnfs-8.1.0
 BLURAY=libbluray-1.5.0
 UDFREAD=libudfread-1.2.0
 SOXR=soxr-0.1.3-Source
-# What FFmpeg is built with: a change rebuilds it.
-FFMPEG_WITH="libbluray libsoxr"
+LAME=lame-4.1
+# What FFmpeg is and is built with: a change rebuilds it, and so does a new LAME. For a new version
+# of one of the others, delete its library in $OUT/lib first.
+FFMPEG_WITH="$FFMPEG libbluray libsoxr $LAME aac"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in
-    arm64-v8a) TRIPLE=aarch64-linux-android; ARCH=aarch64; ASM= ;;
-    x86_64) TRIPLE=x86_64-linux-android; ARCH=x86_64; ASM=--disable-x86asm ;;
+    arm64-v8a) TRIPLE=aarch64-linux-android; CC=$TRIPLE$API-clang; ARCH=aarch64; ASM= ;;
+    # Its compiler has another name than its triple. Only for CPUs with NEON, as barfoo is.
+    armeabi-v7a) TRIPLE=arm-linux-androideabi; CC=armv7a-linux-androideabi$API-clang; ARCH=arm; ASM="--cpu=armv7-a --enable-neon" ;;
+    x86_64) TRIPLE=x86_64-linux-android; CC=$TRIPLE$API-clang; ARCH=x86_64; ASM=--disable-x86asm ;;
     *) echo "unknown ABI $ABI" >&2; exit 1 ;;
 esac
 
@@ -49,7 +54,7 @@ if [ ! -e "$OUT/lib/libbluray.a" ]; then
 CROSS=$BUILD/meson-cross.ini
 cat > "$CROSS" <<EOF
 [binaries]
-c = '$TRIPLE$API-clang'
+c = '$CC'
 ar = 'llvm-ar'
 strip = 'llvm-strip'
 pkg-config = 'false'
@@ -85,9 +90,26 @@ make -j"$JOBS"
 make install >/dev/null
 fi
 
-# FFmpeg: shared libraries, decoders and demuxers only (barfoo encodes through subprocesses,
-# and its spdif muxer is the one muxer it needs), with libbluray for Blu-ray discs and libsoxr
-# for resampling. libsoxr is found by paths relative to the build folder: FFmpeg keeps its
+# LAME, the MP3 encoder: static, into libavcodec, where barfoo reaches it as FFmpeg's
+# libmp3lame encoder. The library only: no program, and no MP3 decoder of its own. Its
+# assertions name the source files, which without the prefix map would hold this folder's path.
+if [ "$(cat "$OUT/lib/.lame-version" 2>/dev/null)" != "$LAME" ]; then
+rm -rf "$BUILD/lame"
+mkdir -p "$BUILD/lame"
+cd "$BUILD/lame"
+CC=$CC AR=llvm-ar RANLIB=llvm-ranlib CPPFLAGS="-fmacro-prefix-map=$DEPS/src/=" \
+"$DEPS/src/$LAME/configure" \
+    --host=$TRIPLE --prefix="$OUT" --disable-shared --enable-static --with-pic \
+    --disable-frontend --disable-decoder >/dev/null
+make -j"$JOBS" >/dev/null
+make install >/dev/null
+echo "$LAME" > "$OUT/lib/.lame-version"
+rm -f "$OUT/lib/.ffmpeg-with"
+fi
+
+# FFmpeg: shared libraries, decoders and demuxers, and the little barfoo writes with: the
+# spdif muxer, and MP3 (LAME) and AAC encoding with their mp3 and ipod (M4A) muxers. With
+# libbluray for Blu-ray discs and libsoxr for resampling. libsoxr is found by paths relative to the build folder: FFmpeg keeps its
 # configure options in the library, and an absolute path would put this folder's in it.
 if [ "$(cat "$OUT/lib/.ffmpeg-with" 2>/dev/null)" != "$FFMPEG_WITH" ]; then
 rm -rf "$BUILD/ffmpeg"
@@ -96,11 +118,13 @@ cd "$BUILD/ffmpeg"
 PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" PKG_CONFIG_PATH= \
 "$DEPS/src/$FFMPEG/configure" \
     --prefix=/ --target-os=android --arch=$ARCH --enable-cross-compile \
-    --cc=$TRIPLE$API-clang --cxx=$TRIPLE$API-clang++ --ar=llvm-ar --nm=llvm-nm \
+    --cc=$CC --cxx=$CC++ --ar=llvm-ar --nm=llvm-nm \
     --ranlib=llvm-ranlib --strip=llvm-strip \
     --enable-shared --disable-static --enable-pic $ASM \
     --disable-programs --disable-doc --disable-network \
     --disable-encoders --disable-muxers --enable-muxer=spdif \
+    --enable-libmp3lame --enable-encoder=libmp3lame --enable-encoder=aac \
+    --enable-muxer=mp3 --enable-muxer=ipod --enable-protocol=file \
     --disable-hwaccels --disable-indevs --disable-outdevs --disable-filters \
     --enable-filter=aresample --enable-filter=anull --enable-filter=abuffer --enable-filter=abuffersink \
     --enable-libbluray --pkg-config=pkg-config --pkg-config-flags=--static --enable-libsoxr --extra-libs=-lm \
