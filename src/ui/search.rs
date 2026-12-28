@@ -216,7 +216,7 @@ pub fn open(ui: &Rc<Ui>) {
             }
             let name = format!("Search: {}", entry.text().trim());
             if let Ok(id) = ui.db.borrow().create_playlist(&name) {
-                ui.add_tab(id, &name, Vec::new());
+                ui.add_tab(id, &name);
                 let _ = ui.scan_tx.send((id, tracks));
             }
             if let Some(page) = ui.tabs.borrow().last().map(|t| t.page.clone()) {

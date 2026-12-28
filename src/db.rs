@@ -84,6 +84,35 @@ impl Db {
     }
 
     pub fn tracks(&self, playlist: i64) -> Result<Vec<Track>> {
+        let mut tracks = Vec::new();
+        self.read_tracks(playlist, |t| {
+            tracks.push(t);
+            Ok(())
+        })?;
+        Ok(tracks)
+    }
+
+    /// Stream in saved order so the window can start filling before the last row is read.
+    #[cfg(feature = "gui")]
+    pub fn track_batches(&self, ids: &[i64], mut send: impl FnMut(i64, Vec<std::sync::Arc<Track>>) -> Result<()>) -> Result<()> {
+        use std::sync::Arc;
+        for &id in ids {
+            let mut batch = Vec::new();
+            self.read_tracks(id, |track| {
+                batch.push(Arc::new(track));
+                if batch.len() == 2048 {
+                    send(id, std::mem::take(&mut batch))?;
+                }
+                Ok(())
+            })?;
+            if !batch.is_empty() {
+                send(id, batch)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_tracks(&self, playlist: i64, mut visit: impl FnMut(Track) -> Result<()>) -> Result<()> {
         let mut st = self.conn.prepare(
             "SELECT id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s, disc, album_artist,
                     genre, composer, comment, bitrate, size, track_gain, track_peak, album_gain, album_peak
@@ -119,7 +148,10 @@ impl Db {
                 album_peak: r.get(25)?,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        for row in rows {
+            visit(row?)?;
+        }
+        Ok(())
     }
 
     /// Append tracks, filling in their ids.
@@ -481,6 +513,35 @@ mod tests {
         for end in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{end}", file.display()));
         }
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn startup_streams_in_tab_and_row_order_and_stops_on_close() {
+        let mut db = Db::open_at(std::path::Path::new(":memory:")).unwrap();
+        let [a, empty, b] = ["a", "empty", "b"].map(|name| db.create_playlist(name).unwrap());
+        let mut tracks = vec![Track::default(); 5001];
+        db.add_tracks(a, &mut tracks).unwrap();
+        let ids: Vec<_> = tracks.iter().rev().map(|t| t.id).collect();
+        db.set_order(&ids).unwrap();
+        let mut first = [Track::default()];
+        db.add_tracks(b, &mut first).unwrap();
+        let mut received = Vec::new();
+        db.track_batches(&[b, empty, a], |id, batch| {
+            assert!(!batch.is_empty() && batch.len() <= 2048);
+            received.extend(batch.iter().map(|t| (id, t.id)));
+            Ok(())
+        }).unwrap();
+        assert_eq!(received[0], (b, first[0].id));
+        assert!(received[1..].iter().copied().eq(ids.into_iter().map(|id| (a, id))));
+
+        let mut calls = 0;
+        let result = db.track_batches(&[a, b], |_, _| {
+            calls += 1;
+            anyhow::bail!("window closed")
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
     }
 
     #[test]

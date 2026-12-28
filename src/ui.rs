@@ -81,6 +81,8 @@ struct Ui {
     seek: gtk::Scale,
     tabs: RefCell<Vec<Tab>>,
     db: RefCell<Db>,
+    /// Until all saved rows are in place, don't edit the lists or overwrite the saved view.
+    playlists_ready: Cell<bool>,
     /// Saves sorted orders in the background.
     order: crate::db::OrderSaver,
     player: Player,
@@ -296,11 +298,8 @@ impl Ui {
         }
     }
 
-    fn add_tab(self: &Rc<Self>, id: i64, name: &str, tracks: Vec<Track>) {
+    fn add_tab(self: &Rc<Self>, id: i64, name: &str) {
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
-        let items: Vec<glib::BoxedAnyObject> =
-            tracks.into_iter().map(|t| glib::BoxedAnyObject::new(Arc::new(t))).collect();
-        store.extend_from_slice(&items);
         let sel = gtk::MultiSelection::new(Some(store.clone()));
         let view = gtk::ColumnView::new(Some(sel.clone()));
         view.set_show_row_separators(false);
@@ -514,23 +513,86 @@ impl Ui {
         tab.page.downcast_ref::<gtk::ScrolledWindow>().map(|s| s.vadjustment())
     }
 
-    /// Entries saved without bitrate, size, ReplayGain and the other column data (bitrate 0)
-    /// are read again from their files in the background, and their rows and saved entries
-    /// filled in, in batches. The status bar counts down.
-    fn fill_details(self: &Rc<Self>) {
+    /// Read the visible list first. Keep only a few batches ahead of GTK, so a large
+    /// playlist never needs a second full copy and closing the window stops the reader.
+    fn load_playlists(self: &Rc<Self>, app: &gtk::Application, root: gtk::Box) -> glib::SourceId {
+        let mut ids: Vec<_> = self.tabs.borrow().iter().map(|t| t.id).collect();
+        if let Some(i) = self.current_tab() {
+            ids.swap(0, i);
+        }
+        enum Load {
+            Rows(i64, Vec<Arc<Track>>),
+            Done(anyhow::Result<()>),
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        std::thread::spawn(move || {
+            let result = Db::open().and_then(|db| db.track_batches(&ids, |id, batch| {
+                tx.send(Load::Rows(id, batch))?;
+                Ok(())
+            }));
+            let _ = tx.send(Load::Done(result));
+        });
+
+        // Disable shortcuts as well as the widgets. Quit remains available throughout.
+        let actions: Vec<_> = app.list_actions().into_iter()
+            .filter(|name| name != "quit" && app.is_action_enabled(name))
+            .filter_map(|name| app.lookup_action(&name).and_downcast::<gio::SimpleAction>())
+            .collect();
+        for action in &actions {
+            action.set_enabled(false);
+        }
+        root.set_sensitive(false);
+        self.progress.set_text("Loading playlists…");
+        let ui = self.clone();
         let mut seen = std::collections::HashSet::new();
-        let mut paths: Vec<String> = Vec::new();
-        for tab in self.tabs.borrow().iter() {
-            for i in 0..tab.store.n_items() {
-                if let Some(o) = tab.store.item(i) {
-                    let t = track_of(&o);
+        let mut paths = Vec::new();
+        let mut count = 0usize;
+        glib::timeout_add_local(Duration::from_millis(5), move || {
+            use std::sync::mpsc::TryRecvError;
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(5) {
+                let message = match rx.try_recv() {
+                    Ok(message) => message,
+                    Err(TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                    Err(TryRecvError::Disconnected) => Load::Done(Err(anyhow::anyhow!("playlist reader stopped"))),
+                };
+                let (id, batch) = match message {
+                    Load::Rows(id, batch) => (id, batch),
+                    Load::Done(result) => {
+                        // A failed or interrupted read must never expose a partial list for editing.
+                        if let Err(e) = result {
+                            let error = format!("Could not load playlists: {e:#}");
+                            ui.progress.set_text(&error);
+                            eprintln!("barfoo: {error}");
+                            return glib::ControlFlow::Break;
+                        }
+                        ui.playlists_ready.set(true);
+                        ui.progress.set_text("");
+                        for action in &actions {
+                            action.set_enabled(true);
+                        }
+                        root.set_sensitive(true);
+                        ui.restore_scroll();
+                        ui.refresh_paths(std::mem::take(&mut paths), "Updating track details", None);
+                        ui.resume();
+                        return glib::ControlFlow::Break;
+                    }
+                };
+                count += batch.len();
+                let items: Vec<_> = batch.into_iter().map(|t| {
+                    // Older entries need their missing column data filled in from the file.
                     if t.bitrate == 0 && seen.insert(t.path.clone()) {
                         paths.push(t.path.clone());
                     }
-                }
+                    glib::BoxedAnyObject::new(t)
+                }).collect();
+                let tabs = ui.tabs.borrow();
+                let tab = tabs.iter().find(|t| t.id == id).unwrap();
+                tab.store.extend_from_slice(&items);
+                ui.progress.set_text(&format!("Loading playlists… {count} tracks"));
             }
-        }
-        self.refresh_paths(paths, "Updating track details", None);
+            glib::ControlFlow::Continue
+        })
     }
 
     /// Playlist menu > Refresh playlist: read every file in the playlist again, and drop the
@@ -1332,7 +1394,7 @@ impl Ui {
     fn new_playlist(self: &Rc<Self>) {
         let name = format!("Playlist {}", self.tabs.borrow().len() + 1);
         if let Ok(id) = self.db.borrow().create_playlist(&name) {
-            self.add_tab(id, &name, Vec::new());
+            self.add_tab(id, &name);
             self.changed();
             self.notebook.set_current_page(Some(self.notebook.n_pages() - 1));
         }
@@ -1482,7 +1544,7 @@ impl Ui {
             }
             Call::Create(name) => {
                 let id = self.db.borrow().create_playlist(&name).map_err(|e| e.to_string())?;
-                self.add_tab(id, &name, Vec::new());
+                self.add_tab(id, &name);
                 self.changed();
                 Ok(json!({ "id": id }))
             }
@@ -2049,6 +2111,7 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
         seek: seek.clone(),
         tabs: RefCell::new(Vec::new()),
         db: RefCell::new(db),
+        playlists_ready: Cell::new(false),
         order: crate::db::OrderSaver::new(),
         player,
         scan_tx,
@@ -2113,8 +2176,7 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
         }
     }
     for (id, name) in lists {
-        let tracks = ui.db.borrow().tracks(id).unwrap_or_default();
-        ui.add_tab(id, &name, tracks);
+        ui.add_tab(id, &name);
     }
 
     let action = |name: &str, accel: &[&str], f: Box<dyn Fn(&Rc<Ui>)>| {
@@ -2310,13 +2372,19 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
             ui.notebook.set_current_page(ui.notebook.page_num(&page));
         }
     }
-    ui.restore_scroll();
+    ui.apply_mode();
+    let loader = ui.load_playlists(app, root);
     {
         let u = ui.clone();
         win.connect_close_request(move |w| {
             // Silence first, then tidy up.
             u.player.quit();
-            u.save_view();
+            if u.playlists_ready.get() {
+                u.save_view();
+            } else if let Some(source) = glib::MainContext::default().find_source_by_id(&loader) {
+                // Release the reader before housekeeping checkpoints the database.
+                source.destroy();
+            }
             // Size and maximised state for next time (Wayland doesn't let a program place its
             // own window, so position is left to the desktop).
             let db = u.db.borrow();
@@ -2340,7 +2408,9 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
         // Also every few seconds, so a run stopped from the terminal keeps its place.
         let u = ui.clone();
         glib::timeout_add_seconds_local(5, move || {
-            u.save_view();
+            if u.playlists_ready.get() {
+                u.save_view();
+            }
             glib::ControlFlow::Continue
         });
     }
@@ -2355,14 +2425,14 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
 
     let u = ui.clone();
     glib::timeout_add_local(Duration::from_millis(50), move || {
-        u.tick();
+        // Remote calls and incoming scans must see complete playlists.
+        if u.playlists_ready.get() {
+            u.tick();
+        }
         glib::ControlFlow::Continue
     });
 
-    ui.apply_mode();
-    ui.fill_details();
     win.present();
-    ui.resume();
     ui
 }
 

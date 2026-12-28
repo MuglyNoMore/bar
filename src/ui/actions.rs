@@ -347,7 +347,7 @@ pub fn send_to_playlist(ui: &Rc<Ui>) {
                 let n = if n.is_empty() { format!("Playlist {}", lists.len() + 1) } else { n };
                 match ui.db.borrow().create_playlist(&n) {
                     Ok(id) => {
-                        ui.add_tab(id, &n, Vec::new());
+                        ui.add_tab(id, &n);
                         id
                     }
                     Err(e) => return message(&ui, &format!("Could not create the playlist: {e:#}")),

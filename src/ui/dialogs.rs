@@ -462,7 +462,7 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
             };
             match ui.db.borrow().create_playlist(&name) {
                 Ok(id) => {
-                    ui.add_tab(id, &name, Vec::new());
+                    ui.add_tab(id, &name);
                     ui.notebook.set_current_page(Some(ui.notebook.n_pages() - 1));
                     ui.scans.borrow_mut().push(crate::scan::spawn(paths, id, ui.scan_tx.clone(), None));
                     b.set_sensitive(false);
