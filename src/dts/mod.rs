@@ -21,6 +21,7 @@ mod core;
 mod exss;
 mod fast;
 mod synth;
+pub mod made;
 mod tables;
 #[cfg(test)]
 pub mod tests;

@@ -420,7 +420,7 @@ mod tests {
     fn dst_files_play_as_plain_ones() {
         crate::decode::init();
         let ids = [b"SLFT", b"SRGT"];
-        let frames = crate::dst::tests::frames(2, 40);
+        let frames = crate::dst::made::frames(2, 40);
         let mut dst = DstFrames::new(2, FRAME);
         let bits: Vec<u8> = dst.decode(&frames).into_iter().flat_map(|f| f.unwrap_or_else(|_| vec![crate::wavpack::DSD_SILENCE; 2 * FRAME])).collect();
         let packed = Temp::new("dst-packed.dff", &dst_file(&ids, RATE * 8, &frames));
@@ -454,7 +454,7 @@ mod tests {
     fn threads_change_nothing() {
         crate::decode::init();
         let ids = [b"MLFT", b"MRGT", b"C   ", b"LFE ", b"LS  ", b"RS  "];
-        let mut frames = crate::dst::tests::frames(6, 30);
+        let mut frames = crate::dst::made::frames(6, 30);
         frames[13] = vec![0xff; 9];
         let packed = Temp::new("dst-threads.dff", &dst_file(&ids, RATE * 8, &frames));
         let plain = Temp::new("dsd-threads.dff", &dff(&ids, b"DSD ", &plain(&noise(30 * FRAME * 6))));

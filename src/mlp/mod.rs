@@ -28,6 +28,7 @@
 mod bits;
 pub mod oamd;
 pub mod objects;
+pub mod made;
 #[cfg(test)]
 pub mod tests;
 #[cfg(target_arch = "aarch64")]

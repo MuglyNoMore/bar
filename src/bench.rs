@@ -1,51 +1,195 @@
-//! Times every codec on one thread, on made-up music held in memory (WavPack's in temporary files):
-//!
-//! `cargo test --release bench::codecs -- --ignored --nocapture --test-threads 1`
-//!
-//! `BARFOO_BENCH=wavpack` runs only the lines with that in their name. The figures are the best of
-//! several runs, in multiples of real time; `BARFOO_BENCH_SECONDS` is how long each line goes on, and
-//! `BARFOO_BENCH_CORE` where (on Windows). `BARFOO_DST` and the like (see CLAUDE.md) set to `plain`
-//! give the portable code's.
+//! `barfoo bench`: times every codec on one thread, on made-up music held in memory (WavPack's in
+//! temporary files). The figures are the best of several runs, in multiples of real time.
 
+use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
 use std::time::Instant;
 
-/// Keep to one core, so that a move to another isn't timed.
-fn pin() {
+pub const USAGE: &str = "bench [names...] [--seconds n] [--core n] [--plain]";
+
+/// What makes each codec take its portable code.
+const PLAIN: [&str; 5] = ["BARFOO_DST", "BARFOO_WAVPACK", "BARFOO_MLP", "BARFOO_DTS", "BARFOO_RENDER"];
+/// Set for the process that times the portable code. FLAC's is chosen by the caller.
+const PLAIN_ONLY: &str = "BARFOO_BENCH_PLAIN";
+
+struct Bench {
+    /// Only lines with one of these in their name, when there are any.
+    names: Vec<String>,
+    /// How long each line goes on at least, and for how many runs.
+    seconds: f64,
+    runs: usize,
+    plain: bool,
+    /// The portable code's figures, where they are asked for.
+    beside: Option<HashMap<String, f64>>,
+}
+
+/// `args`: names, or parts of them, and options as in `USAGE`.
+pub fn run(args: &[String]) -> Result<()> {
+    let plain = std::env::var_os(PLAIN_ONLY).is_some();
+    let mut b = Bench { names: vec![], seconds: 0.4, runs: 5, plain, beside: None };
+    let (mut core, mut both) = (None, false);
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        let mut number = || args.next().with_context(|| format!("{a} needs a number"));
+        match a.as_str() {
+            "--seconds" => b.seconds = number()?.parse().context("--seconds")?,
+            "--core" => core = Some(number()?.parse().context("--core")?),
+            "--plain" => both = true,
+            _ if a.starts_with('-') => bail!("barfoo {USAGE}"),
+            _ => b.names.push(a.clone()),
+        }
+    }
+    let core = pin(core)?;
+    if !plain {
+        println!("{}, {}, {}", processor(core), core.map_or("not kept to one core".into(), |c| format!("core {c}")), paths());
+    }
+    if both {
+        eprintln!("The portable code first...");
+        b.beside = Some(portable(&b, core)?);
+    }
+    if !plain {
+        println!("{:44} {:>9}{}", "", "x real time", if both { "   portable" } else { "" });
+    }
+    b.all();
+    Ok(())
+}
+
+/// The portable code's figures. Each codec asks only once which code to take, so another process has to.
+fn portable(b: &Bench, core: Option<usize>) -> Result<HashMap<String, f64>> {
+    let mut c = std::process::Command::new(std::env::current_exe()?);
+    c.arg("bench").args(&b.names).args(["--seconds", &b.seconds.to_string()]).env(PLAIN_ONLY, "1").envs(PLAIN.map(|p| (p, "plain")));
+    if let Some(core) = core {
+        c.args(["--core", &core.to_string()]);
+    }
+    let out = c.stderr(std::process::Stdio::inherit()).output()?;
+    if !out.status.success() {
+        bail!("the portable code: {}", out.status);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.lines().filter_map(|l| l.rsplit_once(' ')).filter_map(|(name, v)| Some((name.trim().to_string(), v.parse().ok()?))).collect())
+}
+
+/// Keep to one core, so that a move to another isn't timed: `wanted`, or else the one it is on. Which.
+fn pin(wanted: Option<usize>) -> Result<Option<usize>> {
     #[cfg(windows)]
-    {
+    let (now, done) = {
         #[link(name = "kernel32")]
         extern "system" {
             fn GetCurrentThread() -> isize;
+            fn GetCurrentProcessorNumber() -> u32;
             fn SetThreadAffinityMask(thread: isize, mask: usize) -> usize;
             fn SetThreadPriority(thread: isize, priority: i32) -> i32;
         }
-        // Not the first core, where Windows handles most interrupts.
-        // Safety: they only take numbers. If one fails the figures are less steady, no more.
+        // SAFETY: they only take and give numbers.
         unsafe {
-            SetThreadAffinityMask(GetCurrentThread(), 1 << setting("BARFOO_BENCH_CORE", 4.0) as usize);
+            // Not the first core of its own accord: Windows handles most interrupts there.
+            let now = wanted.unwrap_or(match GetCurrentProcessorNumber() {
+                0 | 1 => 2,
+                n => n as usize,
+            });
             SetThreadPriority(GetCurrentThread(), 2);
+            (now, now < usize::BITS as usize && SetThreadAffinityMask(GetCurrentThread(), 1 << now) != 0)
+        }
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (now, done) = {
+        // SAFETY: the kernel writes one number and reads a set of the size given.
+        unsafe {
+            let mut on: libc::c_uint = 0;
+            libc::syscall(libc::SYS_getcpu, &mut on, std::ptr::null_mut::<libc::c_void>(), std::ptr::null_mut::<libc::c_void>());
+            let now = wanted.unwrap_or(on as usize);
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            let fits = now < libc::CPU_SETSIZE as usize;
+            if fits {
+                libc::CPU_SET(now, &mut set);
+            }
+            (now, fits && libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set) == 0)
+        }
+    };
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+    let (now, done) = (wanted.unwrap_or(0), false);
+    match wanted {
+        Some(core) if !done => bail!("can't run on core {core}"),
+        _ => Ok(done.then_some(now)),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn processor(_: Option<usize>) -> String {
+    use std::arch::x86_64::__cpuid;
+    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+        return "x86-64".into();
+    }
+    let name: Vec<u8> = (0x8000_0002..=0x8000_0004).map(|n| __cpuid(n)).flat_map(|r| [r.eax, r.ebx, r.ecx, r.edx]).flat_map(u32::to_le_bytes).collect();
+    String::from_utf8_lossy(&name).trim_matches(['\0', ' ']).to_string()
+}
+
+/// ARM's cores have only numbers, which `/proc/cpuinfo` gives for each.
+#[cfg(not(target_arch = "x86_64"))]
+fn processor(core: Option<usize>) -> String {
+    let info = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let (mut at, mut found) = (None, String::new());
+    for (key, value) in info.lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim(), v.trim())) {
+        match key {
+            "processor" => at = value.parse().ok(),
+            "CPU implementer" | "CPU part" if core.is_some() && at == core => found += &format!(" {value}"),
+            _ => {}
         }
     }
+    format!("{}{found}", std::env::consts::ARCH)
 }
 
-fn setting(name: &str, usual: f64) -> f64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(usual)
+/// Which code this processor gets.
+#[cfg(target_arch = "x86_64")]
+fn paths() -> String {
+    use std::is_x86_feature_detected as has;
+    let vectors = match (has!("avx2"), has!("avx512f") && has!("avx512vl")) {
+        (_, true) => "AVX-512",
+        (true, _) => "AVX2",
+        _ => "no AVX2",
+    };
+    format!("{vectors}{}", if crate::flac::slow_vpmulld() { ", with Intel's own code" } else { "" })
 }
 
-/// Time `run`, which does `seconds` of music, and print it, if its name is wanted.
-fn time(name: &str, seconds: f64, mut run: impl FnMut()) {
-    let (mut best, mut runs, begun) = (f64::MAX, 0, Instant::now());
-    while runs < 5 || begun.elapsed().as_secs_f64() < setting("BARFOO_BENCH_SECONDS", 0.4) {
-        let t = Instant::now();
-        run();
-        best = best.min(t.elapsed().as_secs_f64());
-        runs += 1;
+#[cfg(target_arch = "aarch64")]
+fn paths() -> String {
+    if crate::flac::in_order() { "NEON for small cores" } else { "NEON for large cores" }.into()
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn paths() -> String {
+    if cfg!(target_arch = "arm") { "NEON, 32-bit" } else { "portable code" }.into()
+}
+
+impl Bench {
+    fn all(&self) {
+        flac(self);
+        wavpack(self);
+        dsd(self);
+        dst(self);
+        mlp(self);
+        dts(self);
     }
-    println!("{name:44} {:9.1}", seconds / best);
-}
 
-fn wanted(name: &str) -> bool {
-    std::env::var("BARFOO_BENCH").map_or(true, |w| w.split(',').any(|w| name.contains(w)))
+    /// Time `run`, which does `seconds` of music, and print it, if its name is wanted.
+    fn time(&self, name: &str, seconds: f64, mut run: impl FnMut()) {
+        if !self.wanted(name) {
+            return;
+        }
+        let (mut best, mut runs, begun) = (f64::MAX, 0, Instant::now());
+        while runs < self.runs || begun.elapsed().as_secs_f64() < self.seconds {
+            let t = Instant::now();
+            run();
+            best = best.min(t.elapsed().as_secs_f64());
+            runs += 1;
+        }
+        let beside = self.beside.as_ref().and_then(|b| b.get(name)).map_or(String::new(), |v| format!(" {v:12.1}"));
+        println!("{name:44} {:9.1}{beside}", seconds / best);
+    }
+
+    fn wanted(&self, name: &str) -> bool {
+        self.names.is_empty() || self.names.iter().any(|w| name.contains(w.as_str()))
+    }
 }
 
 /// Notes with overtones that fade, over a little noise, left-justified. The channels are alike, not the same.
@@ -77,53 +221,61 @@ pub fn music(frames: usize, channels: usize, bits: u32, rate: u32) -> Vec<i32> {
     out
 }
 
-#[test]
-#[ignore]
-fn codecs() {
-    pin();
-    crate::decode::init();
-    flac();
-    wavpack();
-    dsd();
-    dst();
-    mlp();
-    dts();
+/// Something like music as DSD: a slow wave through a one-bit modulator, `ch` channels in turn.
+pub fn made_dsd(len: usize, ch: usize) -> Vec<u8> {
+    let mut x = 1u32;
+    let mut state = vec![[0i64; 3]; ch];
+    let mut out = Vec::with_capacity(len * ch);
+    for _ in 0..len {
+        for (c, s) in state.iter_mut().enumerate() {
+            let mut byte = 0;
+            for _ in 0..8 {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                // A resonator by integers only, so that every machine makes the same.
+                s[0] += s[1] >> 9;
+                s[1] -= (s[0] >> 9) + if s[0] == 0 && s[1] == 0 { 200_000 + c as i64 } else { 0 };
+                let bit = s[2] + s[0] + (x >> 20) as i64 >= 0;
+                s[2] += s[0] - if bit { 1 << 20 } else { -(1 << 20) };
+                byte = byte << 1 | bit as u8;
+            }
+            out.push(byte);
+        }
+    }
+    out
 }
 
-fn flac() {
+fn flac(b: &Bench) {
     use crate::flac::{decoder, encoder};
     use std::io::Cursor;
     for (bits, rate) in [(16u32, 44_100u32), (24, 96_000)] {
         let secs = 10;
         let samples = music(rate as usize * secs, 2, bits, rate);
         for level in [0, 5, 8] {
-            for portable in [false, true] {
-                let name = |what: &str| format!("flac {what} {bits}/{} level {level}{}", rate / 1000, if portable { " plain" } else { "" });
-                if !wanted(&name("encode")) && !wanted(&name("decode")) {
-                    continue;
-                }
-                let encode = || {
-                    let mut c = encoder::Config::new(rate, 2, bits);
-                    (c.level, c.portable_code_only) = (level, portable);
-                    let mut e = encoder::Encoder::new_seekable(Cursor::new(Vec::with_capacity(1 << 24)), c).unwrap();
-                    samples.chunks(8192).for_each(|s| e.write_interleaved_left_justified(s).unwrap());
-                    e.finish().unwrap().into_inner()
-                };
-                let file = encode();
-                if wanted(&name("encode")) {
-                    time(&name("encode"), secs as f64, || drop(encode()));
-                }
-                if wanted(&name("decode")) {
-                    let mut out = Vec::new();
-                    time(&name("decode"), secs as f64, || {
-                        let o = decoder::Options { verify_md5: true, portable_code_only: portable, ..Default::default() };
-                        let mut d = decoder::Decoder::with_options(&file[..], o).unwrap();
-                        while d.read_interleaved(&mut out, decoder::Justify::Left).unwrap().is_some() {
-                            out.clear();
-                        }
-                        assert_eq!(d.md5_matches(), Some(true));
-                    });
-                }
+            let name = |what: &str| format!("flac {what} {bits}/{} level {level}", rate / 1000);
+            if !b.wanted(&name("encode")) && !b.wanted(&name("decode")) {
+                continue;
+            }
+            let encode = || {
+                let mut c = encoder::Config::new(rate, 2, bits);
+                (c.level, c.portable_code_only) = (level, b.plain);
+                let mut e = encoder::Encoder::new_seekable(Cursor::new(Vec::with_capacity(1 << 24)), c).unwrap();
+                samples.chunks(8192).for_each(|s| e.write_interleaved_left_justified(s).unwrap());
+                e.finish().unwrap().into_inner()
+            };
+            let file = encode();
+            if b.wanted(&name("encode")) {
+                b.time(&name("encode"), secs as f64, || drop(encode()));
+            }
+            if b.wanted(&name("decode")) {
+                let mut out = Vec::new();
+                b.time(&name("decode"), secs as f64, || {
+                    let o = decoder::Options { verify_md5: true, portable_code_only: b.plain, ..Default::default() };
+                    let mut d = decoder::Decoder::with_options(&file[..], o).unwrap();
+                    while d.read_interleaved(&mut out, decoder::Justify::Left).unwrap().is_some() {
+                        out.clear();
+                    }
+                    assert_eq!(d.md5_matches(), Some(true));
+                });
             }
         }
     }
@@ -146,12 +298,12 @@ impl Drop for Temporary {
     }
 }
 
-fn wavpack() {
+fn wavpack(b: &Bench) {
     use crate::wavpack::{correction, Decoder, Encoder};
     let file = Temporary::new();
     let decode = |name: &str, secs: usize| {
-        if wanted(name) {
-            time(name, secs as f64, || {
+        if b.wanted(name) {
+            b.time(name, secs as f64, || {
                 let mut d = Decoder::open(&file.0).unwrap().unwrap();
                 while d.read().unwrap() {
                     d.data.clear();
@@ -167,7 +319,7 @@ fn wavpack() {
         for (kind, hybrid, exact) in [("wavpack", false, false), ("wavpack hybrid", true, false), ("wavpack hybrid+wvc", true, true)] {
             for (quality, mode) in modes.iter().enumerate().take(if hybrid { 4 } else { 5 }) {
                 let name = |what: &str| format!("{kind} {what} {bits}/{} {mode}", rate / 1000);
-                if !wanted(&name("encode")) && !wanted(&name("decode")) {
+                if !b.wanted(&name("encode")) && !b.wanted(&name("decode")) {
                     continue;
                 }
                 let secs = if quality == 4 { 2 } else { secs };
@@ -182,8 +334,8 @@ fn wavpack() {
                 };
                 encode();
                 decode(&name("decode"), secs);
-                if wanted(&name("encode")) {
-                    time(&name("encode"), secs as f64, encode);
+                if b.wanted(&name("encode")) {
+                    b.time(&name("encode"), secs as f64, encode);
                 }
                 let _ = std::fs::remove_file(correction(&file.0));
             }
@@ -191,14 +343,18 @@ fn wavpack() {
     }
 }
 
-fn dsd() {
+fn dsd(b: &Bench) {
+    // `BARFOO_WAVPACK` leaves DSD alone.
+    if b.plain {
+        return;
+    }
     use crate::wavpack::{Decoder, DsdEncoder};
     let file = Temporary::new();
     let secs = 4;
-    let bytes = crate::wavpack::tests::dsd(352_800 * secs, 2);
+    let bytes = self::made_dsd(352_800 * secs, 2);
     for (high, mode) in [(false, "fast"), (true, "high")] {
         let name = |what: &str| format!("wavpack dsd64 {what} {mode}");
-        if !wanted(&name("encode")) && !wanted(&name("decode")) {
+        if !b.wanted(&name("encode")) && !b.wanted(&name("decode")) {
             continue;
         }
         let encode = || {
@@ -207,41 +363,41 @@ fn dsd() {
             e.finish().unwrap();
         };
         encode();
-        if wanted(&name("decode")) {
-            time(&name("decode"), secs as f64, || {
+        if b.wanted(&name("decode")) {
+            b.time(&name("decode"), secs as f64, || {
                 let mut d = Decoder::open(&file.0).unwrap().unwrap();
                 while d.read().unwrap() {
                     d.dsd.clear();
                 }
             });
         }
-        if wanted(&name("encode")) {
-            time(&name("encode"), secs as f64, encode);
+        if b.wanted(&name("encode")) {
+            b.time(&name("encode"), secs as f64, encode);
         }
     }
 }
 
-fn dst() {
-    use crate::dst::{tests::frames, DstDecoder, DstFrames};
+fn dst(b: &Bench) {
+    use crate::dst::{made::frames, DstDecoder, DstFrames};
     for channels in [2, 6] {
         let count = 120;
         let frames = frames(channels, count);
         let name = format!("dst dsd64 {channels} ch, frame by frame");
-        if wanted(&name) {
+        if b.wanted(&name) {
             let mut d = DstDecoder::new(channels, 4704);
             let mut out = vec![0; d.frame_bytes()];
-            time(&name, count as f64 / 75.0, || frames.iter().for_each(|f| drop(d.decode(f, &mut out))));
+            b.time(&name, count as f64 / 75.0, || frames.iter().for_each(|f| drop(d.decode(f, &mut out))));
         }
         let name = format!("dst dsd64 {channels} ch, together");
-        if wanted(&name) {
+        if b.wanted(&name) {
             let mut d = DstFrames::new(channels, 4704);
-            time(&name, count as f64 / 75.0, || frames.chunks(d.at_once()).for_each(|f| drop(d.decode(f))));
+            b.time(&name, count as f64 / 75.0, || frames.chunks(d.at_once()).for_each(|f| drop(d.decode(f))));
         }
     }
 }
 
-fn mlp() {
-    use crate::mlp::{tests::*, Decoder};
+fn mlp(b: &Bench) {
+    use crate::mlp::{made::*, Decoder};
     use ffmpeg_next::ChannelLayout;
     let decode = |name: &str, units: &[Vec<u8>], objects: bool| {
         let mut out = Vec::new();
@@ -255,16 +411,16 @@ fn mlp() {
             samples as f64 / d.format().unwrap().rate as f64
         };
         let secs = run();
-        time(name, secs, || {
+        b.time(name, secs, || {
             run();
         });
     };
     for (name, truehd, rate, layout, wide) in [
         ("mlp encoded 2.0 16/44", false, 44_100, ChannelLayout::STEREO, false),
-        ("mlp encoded 5.1 24/96", false, 96_000, ChannelLayout::_5POINT1, true),
+        ("mlp encoded 5.1 24/96", false, 96_000, ChannelLayout::_5POINT1_BACK, true),
         ("truehd encoded 5.1 24/48", true, 48_000, ChannelLayout::_5POINT1, true),
     ] {
-        if wanted(name) {
+        if b.wanted(name) {
             match encoded(truehd, rate, layout, wide, rate as usize * 5) {
                 Some((units, _)) => decode(name, &units, false),
                 None => println!("{name}: FFmpeg can't"),
@@ -272,7 +428,7 @@ fn mlp() {
         }
     }
     for (name, rate_code, assignment) in [("mlp disc-like 2.0 48", 0, 1), ("mlp disc-like 5.1 96", 1, 12)] {
-        if wanted(name) {
+        if b.wanted(name) {
             let units = random_stream(&mut Rng(7), Plan { rate_code, assignment, units: 3000, spare: 0, loud: false, kind: MLP });
             decode(name, &units, false);
         }
@@ -284,13 +440,13 @@ fn mlp() {
             break k;
         }
     };
-    if wanted("truehd") || wanted("atmos") {
+    if b.wanted("truehd") || b.wanted("atmos") {
         let units = random_stream(&mut rng, Plan { rate_code: 0, assignment: 0, units: 3000, spare: 0, loud: false, kind });
         decode("truehd without its objects", &units, false);
         decode("atmos objects only", &units, true);
         for layout in ["2.0", "7.1.4", "headphones"] {
             let mut out = Vec::new();
-            time(&format!("atmos {layout}"), 3000.0 / 1200.0, || {
+            b.time(&format!("atmos {layout}"), 3000.0 / 1200.0, || {
                 let mut d = Decoder::with_objects();
                 let mut r = crate::atmos::Renderer::new(layout, 48_000).unwrap();
                 for u in &units {
@@ -305,10 +461,10 @@ fn mlp() {
     }
 }
 
-fn dts() {
-    use crate::dts::{tests::for_a_file, Decoder};
+fn dts(b: &Bench) {
+    use crate::dts::{made::for_a_file, Decoder};
     for (name, seed) in [("dts-hd 7.1 24/48", 1), ("dts-hd 7.1 24/96", 2), ("dts-hd 7.1 24/96 two bands", 4)] {
-        if !wanted(name) {
+        if !b.wanted(name) {
             continue;
         }
         let packets = for_a_file(seed, 300);
@@ -322,8 +478,19 @@ fn dts() {
             samples as f64 / d.format().unwrap().rate as f64
         };
         let secs = run();
-        time(name, secs, || {
+        b.time(name, secs, || {
             run();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every line runs, and what is decoded is right where the codec can tell.
+    #[test]
+    fn all_codecs_can_be_timed() {
+        for plain in [false, true] {
+            super::Bench { names: vec![], seconds: 0.0, runs: 1, plain, beside: None }.all();
+        }
     }
 }

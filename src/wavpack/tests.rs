@@ -1,3 +1,4 @@
+use crate::bench::made_dsd as dsd;
 use super::{Decoder, Encoder};
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -352,29 +353,6 @@ fn checksums_by_eights_match_the_plain_ones() {
         let mono = super::sum3(u32::MAX, frames[..n].iter().map(|v| v[0] as u32));
         assert_eq!(super::sum_frames::<1>(u32::MAX, &frames[..n]), mono);
     }
-}
-
-/// Something like music as DSD: a slow wave through a one-bit modulator, `ch` channels in turn.
-pub(crate) fn dsd(len: usize, ch: usize) -> Vec<u8> {
-    let mut x = 1u32;
-    let mut state = vec![[0i64; 3]; ch];
-    let mut out = Vec::with_capacity(len * ch);
-    for _ in 0..len {
-        for (c, s) in state.iter_mut().enumerate() {
-            let mut byte = 0;
-            for _ in 0..8 {
-                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-                // A resonator by integers only, so that every machine makes the same.
-                s[0] += s[1] >> 9;
-                s[1] -= (s[0] >> 9) + if s[0] == 0 && s[1] == 0 { 200_000 + c as i64 } else { 0 };
-                let bit = s[2] + s[0] + (x >> 20) as i64 >= 0;
-                s[2] += s[0] - if bit { 1 << 20 } else { -(1 << 20) };
-                byte = byte << 1 | bit as u8;
-            }
-            out.push(byte);
-        }
-    }
-    out
 }
 
 fn encode_dsd(file: &Fixture, data: &[u8], layout: &[i32], rate: u32, high: bool) {

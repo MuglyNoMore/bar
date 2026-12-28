@@ -2415,7 +2415,7 @@ mod tests {
     /// with a damaged unit it keeps its length.
     #[test]
     fn mlp_is_decoded_by_barfoo_and_sought_exactly() {
-        use crate::mlp::tests::{random_stream, Kind, Plan, Rng, MLP};
+        use crate::mlp::made::{random_stream, Kind, Plan, Rng, MLP};
         ff::init().unwrap();
         // 7.1 in three substreams, and with objects in a fourth.
         let truehd = |substreams| Kind { truehd: true, six: 0xf, eight: 0x4f, substreams, ..MLP };
@@ -2469,7 +2469,7 @@ mod tests {
     /// they go where they belong in the first ones, as they are.
     #[test]
     fn truehd_that_changes_its_channels_plays_on() {
-        use crate::mlp::tests::{random_stream, Kind, Plan, Rng, MLP};
+        use crate::mlp::made::{random_stream, Kind, Plan, Rng, MLP};
         ff::init().unwrap();
         let wide = Kind { truehd: true, six: 0xf, eight: 0xf, substreams: 2, ..MLP };
         let stereo = Kind { six: 1, eight: 1, substreams: 1, ..wide };
@@ -2504,7 +2504,7 @@ mod tests {
     /// and sought as exactly; not for a stream without objects.
     #[test]
     fn atmos_is_rendered_when_wanted() {
-        use crate::mlp::tests::*;
+        use crate::mlp::made::*;
         ff::init().unwrap();
         for (name, rate_code) in [("7.1.4", 0), ("headphones", 1), ("2.0", 0)] {
             let kind = Kind::atmos(&mut Rng(rate_code as u64 + 7));
@@ -2544,7 +2544,7 @@ mod tests {
         std::thread::scope(|s| {
             for seed in 1..=4 {
                 s.spawn(move || {
-                    let mut packets = crate::dts::tests::for_a_file(seed, PACKETS);
+                    let mut packets = crate::dts::made::for_a_file(seed, PACKETS);
                     let mut decoder = crate::dts::Decoder::new();
                     let mut samples = Vec::new();
                     for p in &packets {
@@ -2589,7 +2589,7 @@ mod tests {
     #[test]
     fn dts_of_other_kinds_is_left_to_ffmpeg() {
         ff::init().unwrap();
-        let packets = crate::dts::tests::for_a_file(5, 50);
+        let packets = crate::dts::made::for_a_file(5, 50);
         let p = std::env::temp_dir().join(format!("barfoo-dts-other-{}.dts", std::process::id()));
         std::fs::write(&p, packets.concat()).unwrap();
         let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();

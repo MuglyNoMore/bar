@@ -5,7 +5,6 @@
 mod ahead;
 mod atmos;
 mod art;
-#[cfg(test)]
 mod bench;
 mod bluray;
 mod columns;
@@ -84,6 +83,8 @@ fn usage() {
          barfoo daemon               run without a window, controlled by the companion app\n\
          barfoo play <paths...>      play files/folders without the GUI\n\
          barfoo verify <paths...>    decode FLAC and WavPack files and compare with their stored MD5\n\
+         barfoo bench [names...]     time the codecs on this processor (--seconds n for each, --core n,\n\
+         \x20                           --plain: the portable code too; barfoo bench wavpack: only those)\n\
          barfoo decode <paths...>    decode fully and print the PCM format and MD5\n\
          barfoo probe <file>         show stream info and tags\n\
          barfoo isoformats           find the formats of every disc image in the playlists\n\
@@ -247,6 +248,13 @@ fn main() {
         }
         Some("play") => play(paths()),
         Some("verify") => verify(paths()),
+        // bench [names...] [--seconds n] [--core n] [--plain]: how fast every codec is here
+        Some("bench") => {
+            if let Err(e) = bench::run(&args[1..]) {
+                eprintln!("barfoo: {e:#}");
+                std::process::exit(1);
+            }
+        }
         // Every version of every disc image in the playlists, so ISO Track Loading can offer
         // their formats; prints how many disc versions come in each.
         Some("isoformats") => {

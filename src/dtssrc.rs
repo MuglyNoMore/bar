@@ -557,7 +557,7 @@ mod tests {
     fn what_a_seek_passes_over_has_its_time() {
         ff::init().unwrap();
         for seed in 1..=4 {
-            let packets = crate::dts::tests::for_a_file(seed, 20);
+            let packets = crate::dts::made::for_a_file(seed, 20);
             let p = std::env::temp_dir().join(format!("barfoo-dts-passed-{seed}-{}.dts", std::process::id()));
             std::fs::write(&p, packets.concat()).unwrap();
             let mut d = Dts::contained(ff::format::input(&p).unwrap(), 0, None).unwrap().unwrap();
@@ -606,7 +606,7 @@ mod tests {
     fn a_clip_at_another_rate() {
         ff::init().unwrap();
         for (first, second) in [(1, 2), (2, 1)] {
-            let (a, b) = (crate::dts::tests::for_a_file(first, 20), crate::dts::tests::for_a_file(second, 20));
+            let (a, b) = (crate::dts::made::for_a_file(first, 20), crate::dts::made::for_a_file(second, 20));
             let p = std::env::temp_dir().join(format!("barfoo-dts-rates-{first}-{}.dts", std::process::id()));
             std::fs::write(&p, a.concat()).unwrap();
             let mut d = Dts::contained(ff::format::input(&p).unwrap(), 0, None).unwrap().unwrap();
@@ -664,7 +664,7 @@ mod tests {
                 assert!(lpcm(&p[..p.len() - 1]).is_none());
             }
         }
-        assert!(crate::dts::tests::for_a_file(1, 3).iter().all(|p| lpcm(p).is_none()));
+        assert!(crate::dts::made::for_a_file(1, 3).iter().all(|p| lpcm(p).is_none()));
         assert!(lpcm(&[]).is_none() && lpcm(&[0, 0, 0x34, 0xc0]).is_none());
     }
 
@@ -673,7 +673,7 @@ mod tests {
     #[test]
     fn a_clip_in_pcm() {
         ff::init().unwrap();
-        let dts = crate::dts::tests::for_a_file(1, 20);
+        let dts = crate::dts::made::for_a_file(1, 20);
         let p = std::env::temp_dir().join(format!("barfoo-dts-pcm-{}.dts", std::process::id()));
         std::fs::write(&p, dts.concat()).unwrap();
         let mut d = Dts::contained(ff::format::input(&p).unwrap(), 0, None).unwrap().unwrap();

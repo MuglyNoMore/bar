@@ -827,7 +827,7 @@ mod tests {
     #[test]
     fn dst_dff_read_in_order_and_out_of_it() {
         const COUNT: usize = 30;
-        let packed = crate::dst::tests::frames(2, COUNT);
+        let packed = crate::dst::made::frames(2, COUNT);
         let body = [chunk(b"FRTE", &[0; 6]), packed.iter().flat_map(|f| chunk(b"DSTF", f)).collect()].concat();
         let f = Temp::new("order.dff", &dff(&[prop(2, b"DST "), chunk(b"DST ", &body)]));
         let mut one = crate::dst::DstDecoder::new(2, FRAME);

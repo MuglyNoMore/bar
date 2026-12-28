@@ -52,8 +52,11 @@ Write what is the case, without dates or history. Figures are for one thread, in
   - `vpmulld` takes 10 cycles and two steps, `vpmaddwd` and `vpmuldq` 5 and one. Shifts of 32-bit lanes by a vector (`vpsllvd` and the like) are three
     steps, of 64-bit lanes one. Variable blends take the one port for shuffles twice.
   - Loops of more than about 1000 instructions no longer come from its cache of decoded ones, and run at 2.5 a cycle instead of 4.
-- `cargo test --release bench::codecs -- --ignored --nocapture --test-threads 1` times all codecs ([src/bench.rs](src/bench.rs)); `BARFOO_BENCH=wavpack` only some.
-  Compare builds with the usual LTO: without it what isn't assembly is up to twice as slow.
+- `barfoo bench` times all codecs on made-up music, in every build and on every target ([src/bench.rs](src/bench.rs)): `barfoo bench wavpack` only some,
+  `--plain` the portable code beside them, `--core n` on that core (phones: a small and a large one), `--seconds n` for each line.
+  Compare builds with the usual LTO: without it what isn't assembly is up to twice as slow. On Android run `libbarfoo.so bench` with a `TMPDIR` it can write to.
+- The streams it decodes are made by `made.rs` in [src/mlp](src/mlp/made.rs), [src/dts](src/dts/made.rs) and [src/dst](src/dst/made.rs), which the tests share: a change
+  there changes the figures.
 - Not run on a Zen 2. On Windows the x86-64 assembly passes its tests with AVX2, but not run there with AVX-512.
 
 ## Who decodes what
