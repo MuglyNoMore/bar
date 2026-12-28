@@ -103,6 +103,8 @@ impl Format {
 pub struct Prefs {
     /// List every version of each disc, ignoring the lists.
     pub all: bool,
+    /// With `all`: the lossy copies of a Blu-ray's lossless streams too.
+    pub lossy: bool,
     /// List the best stereo version as well as the best multichannel one.
     pub both: bool,
     /// Format labels, best first.
@@ -111,6 +113,7 @@ pub struct Prefs {
 }
 
 pub const KEY_ALL: &str = "iso.all";
+pub const KEY_LOSSY: &str = "iso.lossy";
 pub const KEY_BOTH: &str = "iso.both";
 /// Ask which versions to add ("0": don't).
 pub const KEY_ASK: &str = "iso.ask";
@@ -146,6 +149,7 @@ pub fn load() {
     let Some(c) = db() else { return };
     let p = Prefs {
         all: setting(&c, KEY_ALL).as_deref() == Some("1"),
+        lossy: setting(&c, KEY_LOSSY).as_deref() == Some("1"),
         both: setting(&c, KEY_BOTH).as_deref() == Some("1"),
         multi: lines(setting(&c, KEY_MULTI)),
         stereo: lines(setting(&c, KEY_STEREO)),
@@ -204,6 +208,8 @@ pub fn save_combined(all: bool, both: bool, order: Vec<String>) {
     let kind = |l: &String, multi: bool| Format::parse(l).is_some_and(|f| f.multichannel() == multi);
     let p = Prefs {
         all,
+        // The app doesn't show it.
+        lossy: prefs().lossy,
         both,
         multi: order.iter().filter(|l| kind(l, true)).cloned().collect(),
         stereo: order.iter().filter(|l| kind(l, false)).cloned().collect(),
@@ -221,6 +227,7 @@ pub fn save(p: Prefs) {
             let _ = c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)", rusqlite::params![k, v]);
         };
         set(KEY_ALL, if p.all { "1" } else { "0" });
+        set(KEY_LOSSY, if p.lossy { "1" } else { "0" });
         set(KEY_BOTH, if p.both { "1" } else { "0" });
         set(KEY_MULTI, &p.multi.join("\n"));
         set(KEY_STEREO, &p.stereo.join("\n"));
@@ -338,6 +345,13 @@ pub fn reading_every() -> bool {
     EVERY.with(|e| e.get())
 }
 
+/// Are the lossy copies of lossless streams listed too: when a disc is read by `every`, or when the user
+/// wants them along with all tracks?
+pub fn listing_copies() -> bool {
+    let p = prefs();
+    reading_every() || (p.all && p.lossy)
+}
+
 /// One version of a disc's music, as offered when the disc is added.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Version {
@@ -383,17 +397,30 @@ pub fn usual(versions: &[Version]) -> Vec<usize> {
 }
 
 /// The choice made for one disc carried over to another: the same formats, or where it lacks
-/// one, its best version with the same channels. Only the disc's first programme with a match
-/// counts, so bonus material isn't added unseen. With no match at all, the usual pick.
+/// one, its best version with the same channels. Choices of one format in several programmes go to
+/// as many, the first with a match; otherwise only the first counts, so bonus material isn't added
+/// unseen. With no match at all, the usual pick.
 pub fn like(chosen: &[Version], versions: &[Version]) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();
+    let mut taken: Vec<(&Version, usize)> = Vec::new();
     for c in chosen {
         let same = |i: &usize| versions[*i].format == c.format;
         let close = |i: &usize| versions[*i].layout() == c.layout();
+        // Not one taken for a choice of the same format, and in the same programme as that or not, as here.
+        let free = |i: &usize| {
+            taken.iter().filter(|(t, _)| t.format == c.format).all(|&(t, j)| *i != j && (t.programme == c.programme) == (versions[*i].programme == versions[j].programme))
+        };
         let all = 0..versions.len();
-        let hit = all.clone().find(same).or_else(|| all.filter(close).min_by_key(|&i| (versions[i].programme, versions[i].format.default_key(), i)));
-        if let Some(i) = hit.filter(|i| !out.contains(i)) {
-            out.push(i);
+        let hit = if all.clone().any(|i| same(&i)) {
+            all.filter(same).find(free)
+        } else {
+            all.filter(close).filter(free).min_by_key(|&i| (versions[i].programme, versions[i].format.default_key(), i))
+        };
+        if let Some(i) = hit {
+            taken.push((c, i));
+            if !out.contains(&i) {
+                out.push(i);
+            }
         }
     }
     if out.is_empty() {
@@ -469,6 +496,16 @@ mod tests {
         let c = [v("PCM / 16bit / 48kHz / 2.0", 1, true), v("PCM / 24bit / 96kHz / 7.1", 2, false)];
         assert_eq!(like(&chosen, &c), [0]);
         assert_eq!(like(&[chosen[0].clone(), chosen[0].clone()], &a), [1]);
+        // An album in two titles, each with a stereo version too: both titles, on the next disc as well.
+        let (ac3, dts, pcm) = ("AC-3 / lossy / 48kHz / 5.1", "DTS / lossy / 48kHz / 5.1", "PCM / 16bit / 48kHz / 2.0");
+        let two = [v(ac3, 1, true), v(ac3, 2, true)];
+        assert_eq!(like(&two, &[v(ac3, 1, true), v(pcm, 1, false), v(ac3, 2, true), v(pcm, 2, false)]), [0, 2]);
+        // No version of a title twice in its place, and no second title for a second stream of one.
+        assert_eq!(like(&two, &[v(ac3, 1, true), v(dts, 1, false)]), [0]);
+        let dtses = [v(dts, 1, true), v("DTS-HD MA / 24bit / 48kHz / 5.1", 1, false), v(dts, 2, true)];
+        assert_eq!(like(&two, &dtses), [1, 2]);
+        assert_eq!(like(&[v(ac3, 1, true), v(ac3, 1, false)], &[v(ac3, 1, true), v(ac3, 2, true)]), [0]);
+        assert_eq!(like(&[v(ac3, 1, true), v(ac3, 1, false)], &[v(ac3, 1, true), v(ac3, 1, false)]), [0, 1]);
         assert!(v("PCM / 16bit / 48kHz / 2.0", 1, true).has(1) && !v("PCM / 16bit / 48kHz / 2.0", 1, true).has(2));
     }
 

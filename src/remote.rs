@@ -432,7 +432,7 @@ fn iso_set(body: &Value) -> Reply {
     if body["order"].is_array() {
         crate::isoformat::save_combined(all, both, list("order"));
     } else {
-        crate::isoformat::save(crate::isoformat::Prefs { all, both, multi: list("multi"), stereo: list("stereo") });
+        crate::isoformat::save(crate::isoformat::Prefs { all, lossy: crate::isoformat::prefs().lossy, both, multi: list("multi"), stereo: list("stereo") });
     }
     Ok(iso_json())
 }

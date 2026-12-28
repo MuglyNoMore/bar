@@ -65,6 +65,16 @@ fn file_name(t: &Track) -> String {
 /// Which song each track is, counted from 0 in the order given. A disc's versions of the same song
 /// (its stereo and surround streams, or playlists as long with as many songs) count as one.
 fn songs_of(tracks: &[Track]) -> Vec<usize> {
+    songs_with(tracks, crate::dvdv::is_dvd_video)
+}
+
+/// `songs_of`, with what tells whether a disc is a DVD-Video: some Blu-ray playlists' numbers are like its.
+fn songs_with(tracks: &[Track], is_dvd: impl Fn(&str) -> bool) -> Vec<usize> {
+    let mut dvds: HashMap<&str, bool> = HashMap::new();
+    for t in tracks.iter().filter(|t| crate::dvdv::locate(t.subtrack).is_some()) {
+        dvds.entry(&t.path).or_insert_with(|| is_dvd(&t.path));
+    }
+    let on_dvd = |t: &Track| crate::dvdv::locate(t.subtrack).filter(|_| dvds[t.path.as_str()]);
     let part = |t: &Track| crate::bluray::locate(t.subtrack);
     // Per disc and playlist, how many of one version's songs are selected and how long they are.
     let mut lists: HashMap<(&str, u32), HashMap<usize, f64>> = HashMap::new();
@@ -82,7 +92,7 @@ fn songs_of(tracks: &[Track]) -> Vec<usize> {
         .iter()
         .map(|t| {
             let same = |f: &&Track| {
-                if let (Some((a, sa, ca)), Some((b, sb, cb))) = (crate::dvdv::locate(f.subtrack), crate::dvdv::locate(t.subtrack)) {
+                if let (Some((a, sa, ca)), Some((b, sb, cb))) = (on_dvd(f), on_dvd(t)) {
                     return f.path == t.path && (a, ca) == (b, cb) && sa != sb;
                 }
                 let ((a, sa, ca), (b, sb, cb)) = (part(f), part(t));
@@ -944,7 +954,11 @@ mod tests {
         // A DVD-Video title's streams, and another title.
         let dvd = crate::dvdv::subtrack;
         let t = [track(dvd(1, 0, 1), 1, 60.0), track(dvd(1, 1, 1), 1, 60.0), track(dvd(1, 0, 2), 2, 60.0), track(dvd(2, 0, 1), 1, 60.0)];
-        assert_eq!(songs_of(&t), vec![0, 0, 1, 2]);
+        assert_eq!(songs_with(&t, |_| true), vec![0, 0, 1, 2]);
+        // Blu-ray playlists whose numbers a DVD-Video could have too.
+        let t = [track(sub(250, 0, 1), 1, 100.0), track(sub(251, 0, 1), 1, 100.5), track(sub(250, 0, 2), 2, 90.0), track(sub(251, 0, 2), 2, 90.0)];
+        assert!(t.iter().all(|t| crate::dvdv::locate(t.subtrack).is_some()));
+        assert_eq!(songs_with(&t, |_| false), vec![0, 0, 1, 1]);
         // An SACD's stereo and multichannel areas, and plain files.
         assert_eq!(songs_of(&[track(1, 1, 60.0), track(1001, 1, 60.0), track(2, 2, 60.0)]), vec![0, 0, 1]);
         assert_eq!(songs_of(&[track(0, 1, 60.0), track(0, 1, 60.0)]), vec![0, 1]);

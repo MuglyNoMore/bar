@@ -183,7 +183,7 @@ fn mode(path: &str, asking: bool) -> String {
         return String::new();
     }
     let p = crate::isoformat::prefs();
-    format!("{asking} {} {}\n{}\n\n{}", p.all, p.both, p.multi.join("\n"), p.stereo.join("\n"))
+    format!("{asking} {} {} {}\n{}\n\n{}", p.all, p.lossy, p.both, p.multi.join("\n"), p.stereo.join("\n"))
 }
 
 fn today() -> i64 {

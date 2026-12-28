@@ -21,6 +21,9 @@ const BASE: u32 = 1_000_000;
 /// stored a little apart from its picture.
 const LEAD_SECS: f64 = 1.0;
 const CLOCK: f64 = 90000.0;
+/// Sectors read without a packet of the audio stream before it is taken to be missing: 64 MB, most of a
+/// minute at a DVD's highest rate.
+const MISSING: u32 = 32768;
 
 pub fn subtrack(title: u32, stream: usize, chapter: usize) -> u32 {
     BASE + title * 1000 + stream as u32 * 100 + chapter as u32
@@ -341,13 +344,20 @@ fn listing(path: &str) -> Result<Listing> {
 pub fn open_disc(path: &str) -> Result<Vec<Title>> {
     let mut l = listing(path)?;
     let mut all = Vec::new();
+    let mut failed = None;
     for at in l.titles.clone() {
         let Ok(t) = read_title(&mut l.file, &l.files, &mut l.sets, at) else { continue };
         if t.duration() < MIN_TITLE_SECS - 1.0 || t.audio.iter().all(|a| a.number.is_none()) {
             continue;
         }
         let mut src = Vobs::new(File::open(path)?, &t);
-        let t = t.timed(&mut src)?;
+        let t = match t.timed(&mut src) {
+            Ok(t) => t,
+            Err(e) => {
+                failed.get_or_insert(e);
+                continue;
+            }
+        };
         if t.duration() >= MIN_TITLE_SECS {
             all.push(t);
         }
@@ -367,6 +377,9 @@ pub fn open_disc(path: &str) -> Result<Vec<Title>> {
         fresh
     });
     all.sort_by_key(|t| t.number);
+    if let (true, Some(e)) = (all.is_empty(), failed) {
+        return Err(e);
+    }
     if all.is_empty() {
         bail!("{path}: no DVD-Video title with sound longer than a minute");
     }
@@ -651,6 +664,8 @@ pub struct Reader {
     end: i64,
     done: bool,
     found: bool,
+    /// Sectors read since the last jump.
+    read: u32,
 }
 
 impl Reader {
@@ -679,6 +694,7 @@ impl Reader {
             end: i64::MAX,
             done: false,
             found: false,
+            read: 0,
         })
     }
 
@@ -701,6 +717,7 @@ impl Reader {
         self.parser = None;
         self.pcm.clear();
         self.done = false;
+        self.read = 0;
         let cells = &self.title.cells;
         let mut i = cells.iter().rposition(|c| c.start <= secs + 0.0001).unwrap_or(0);
         let want = (secs - LEAD_SECS).max(0.0);
@@ -735,6 +752,10 @@ impl Reader {
 
     /// Read one more sector.
     fn fill(&mut self) -> Result<()> {
+        if !self.found && self.read >= MISSING {
+            self.done = true;
+            bail!("the audio stream isn't on the disc");
+        }
         let Some(c) = self.title.cells.get(self.cell).cloned() else {
             if let Some(mut p) = self.parser.take() {
                 p.feed(&[], None, &mut self.out);
@@ -767,6 +788,7 @@ impl Reader {
         }
         let s = &self.src.sector(self.next, READ.min(c.last - self.next + 1))?.to_vec()[..];
         self.next += 1;
+        self.read = self.read.saturating_add(1);
         if let Some(n) = nav_of(s) {
             self.ours = n.vob == c.vob;
             return Ok(());
@@ -958,5 +980,110 @@ mod tests {
     fn stub_chapter_is_folded_in() {
         let t = Title { number: 1, audio: vec![], chapters: vec![(0.0, 60.0), (60.0, 0.5), (60.5, 30.0), (90.5, 1.0)], cells: vec![], set: 1, extents: vec![] };
         assert_eq!(t.songs(), vec![(0.0, 60.0), (60.0, 0.5), (60.5, 31.0)]);
+    }
+
+    /// A pack of 16-bit stereo LPCM at 48 kHz: 500 samples, the `n`th of its cell.
+    fn lpcm_pack(n: u32) -> Vec<u8> {
+        let mut s = vec![0u8; SECTOR];
+        let pts = n * 1875 / 2;
+        s[..4].copy_from_slice(&[0, 0, 1, 0xba]);
+        s[14..18].copy_from_slice(&[0, 0, 1, 0xbd]);
+        s[18..20].copy_from_slice(&(3 + 5 + 4 + 3 + 2000u16).to_be_bytes());
+        s[20..23].copy_from_slice(&[0x81, 0x80, 5]);
+        s[23..28].copy_from_slice(&[0x21, (pts >> 22) as u8, 1 | (pts >> 14) as u8 & 0xfe, (pts >> 7) as u8, 1 | (pts << 1) as u8]);
+        s[28..35].copy_from_slice(&[0xa0, 1, 0, 4, 0, 0x01, 0]);
+        s
+    }
+
+    /// A disc of one title set. Each title: its chapters' length in seconds, and their cells' sectors. All
+    /// name an LPCM stream and an AC-3 one, which isn't there. `vob`: how many sectors there are.
+    fn disc(tag: &str, titles: &[(u8, &[(u32, u32)])], vob: u32) -> crate::dvda::tests::Temp {
+        let put = |d: &mut Vec<u8>, o: usize, b: &[u8]| {
+            d.resize(d.len().max(o + b.len()), 0);
+            d[o..o + b.len()].copy_from_slice(b);
+        };
+        let (mut vmg, mut vts) = (b"DVDVIDEO-VMG".to_vec(), b"DVDVIDEO-VTS".to_vec());
+        put(&mut vmg, 0xc4, &1u32.to_be_bytes());
+        put(&mut vmg, SECTOR, &(titles.len() as u16).to_be_bytes());
+        put(&mut vts, 0xc8, &[0, 0, 0, 1, 0, 0, 0, 2]);
+        put(&mut vts, 0x202, &[0, 2, 4 << 5, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let (ptt, chains) = (SECTOR, 2 * SECTOR);
+        put(&mut vts, ptt, &(titles.len() as u16).to_be_bytes());
+        put(&mut vts, chains, &(titles.len() as u16).to_be_bytes());
+        let mut mark = 8 + 4 * titles.len();
+        for (i, (secs, cells)) in titles.iter().enumerate() {
+            put(&mut vmg, SECTOR + 8 + 12 * i + 6, &[1, i as u8 + 1]);
+            put(&mut vts, ptt + 8 + 4 * i, &(mark as u32).to_be_bytes());
+            let pgc = 1024 * (i + 1);
+            put(&mut vts, chains + 8 * (i + 1) + 4, &(pgc as u32).to_be_bytes());
+            let pgc = chains + pgc;
+            put(&mut vts, pgc + 2, &[cells.len() as u8; 2]);
+            put(&mut vts, pgc + 0x0c, &[0x80, 0, 0x81, 0]);
+            put(&mut vts, pgc + 0xe6, &[1, 0, 1, 32, 3, 0]);
+            for (j, (first, last)) in cells.iter().enumerate() {
+                put(&mut vts, ptt + mark, &[0, i as u8 + 1, 0, j as u8 + 1]);
+                mark += 4;
+                put(&mut vts, pgc + 0x100 + j, &[j as u8 + 1]);
+                let e = pgc + 0x120 + 24 * j;
+                put(&mut vts, e + 4, &[0, 0, secs / 10 << 4 | secs % 10, 0x40]);
+                put(&mut vts, e + 8, &first.to_be_bytes());
+                put(&mut vts, e + 16, &first.to_be_bytes());
+                put(&mut vts, e + 20, &last.to_be_bytes());
+                put(&mut vts, pgc + 0x300 + 4 * j, &[0, 1, 0, j as u8 + 1]);
+            }
+        }
+        put(&mut vts, ptt + 4, &(mark as u32 - 1).to_be_bytes());
+        let sound: Vec<u8> = (0..1000).flat_map(|n| lpcm_pack(n % 50)).collect();
+        let files = [("VIDEO_TS.IFO", vmg.len() as u32, vmg), ("VTS_01_0.IFO", vts.len() as u32, vts), ("VTS_01_1.VOB", vob * SECTOR as u32, sound)];
+        let d = crate::dvda::tests::Temp::new(tag, &crate::dvda::tests::image_with("VIDEO_TS", &files));
+        // What comes after the sound is empty, and takes no room on the disk.
+        let f = std::fs::File::options().write(true).open(d.path()).unwrap();
+        f.set_len(f.metadata().unwrap().len() + (vob as u64).saturating_sub(1000) * SECTOR as u64).unwrap();
+        d
+    }
+
+    fn cells(from: u32, n: u32) -> Vec<(u32, u32)> {
+        (0..n).map(|i| (from + 50 * i, from + 50 * i + 49)).collect()
+    }
+
+    /// Songs are called and numbered the same whether all titles are listed or only some.
+    #[test]
+    fn songs_keep_their_names() {
+        crate::decode::init();
+        let d = disc("dvdv-names", &[(13, &cells(0, 5)), (20, &cells(250, 10))], 1000);
+        let all = crate::isoformat::every(|| crate::decode::probe_disc(&d.path())).unwrap();
+        let some = crate::decode::probe_disc(&d.path()).unwrap();
+        assert_eq!((all.len(), some.len()), (15, 10));
+        for t in &some {
+            let same = all.iter().find(|a| a.subtrack == t.subtrack).unwrap();
+            assert_eq!((&t.title, &t.track_no), (&same.title, &same.track_no));
+        }
+        assert_eq!((some[0].track_no.as_str(), some[9].track_no.as_str()), ("1", "10"));
+    }
+
+    /// A title that lies outside the disc's files doesn't keep the others from being listed.
+    #[test]
+    fn a_bad_title_is_left_out() {
+        let bad = [(5000, 5100)];
+        let good = cells(0, 5);
+        let d = disc("dvdv-bad", &[(99 - 9, &bad), (20, &good)], 1000);
+        let titles = open_disc(&d.path()).unwrap();
+        assert_eq!(titles.iter().map(|t| t.number).collect::<Vec<_>>(), [2]);
+        let d = disc("dvdv-worse", &[(90, &bad)], 1000);
+        assert!(open_disc(&d.path()).unwrap_err().to_string().contains("ends early"));
+    }
+
+    /// A stream that isn't there is given up long before the end of a large title.
+    #[test]
+    fn a_missing_stream_is_given_up() {
+        let mut c = cells(0, 4);
+        c.push((200, 399_999));
+        let d = disc("dvdv-missing", &[(20, &c)], 400_000);
+        let title = open_disc(&d.path()).unwrap().remove(0);
+        let mut r = Reader::new(&d.path(), &title, 1).unwrap();
+        let e = (0..500_000).find_map(|_| r.fill().err()).unwrap();
+        assert!(e.to_string().contains("isn't on the disc"));
+        assert!(r.next < 100_000, "read up to sector {}", r.next);
+        assert!(Reader::new(&d.path(), &title, 0).unwrap().lpcm().unwrap().is_some());
     }
 }

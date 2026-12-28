@@ -7,6 +7,8 @@
 use crate::musicbrainz::{Candidate, MbTrack, Medium, Release};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
+use std::io::Write;
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -35,11 +37,18 @@ fn fetch(url: &str) -> Result<(u16, Vec<u8>)> {
         *last = Some(Instant::now());
     }
     let ua = format!("barfoo/{}", env!("CARGO_PKG_VERSION"));
-    let out = crate::config::tool("curl")
+    // The token goes through standard input: every user can read a program's arguments.
+    let mut curl = crate::config::tool("curl")
         .args(["-sS", "-L", "--max-time", "30", "--max-filesize", "67108864", "-w", "\n%{http_code}"])
-        .args(["-A", &ua, "-H", &format!("Authorization: Discogs token={token}"), "--", url])
-        .output()
+        .args(["-A", &ua, "-H", "@-", "--", url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("could not run curl")?;
+    // If curl has ended already, what it says tells why.
+    let _ = curl.stdin.take().unwrap().write_all(format!("Authorization: Discogs token={token}\n").as_bytes());
+    let out = curl.wait_with_output().context("could not run curl")?;
     if !out.status.success() {
         bail!("could not reach Discogs: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -114,15 +123,20 @@ fn seconds(text: &str) -> Option<f64> {
 }
 
 /// The disc a position such as "2-05", "CD2-5" or "1.03" names. Vinyl sides ("A1") name none.
-fn disc_of(position: &str) -> Option<u32> {
-    let (disc, track) = position.split_once(['-', '.'])?;
+/// `dotted`: the highest disc one with a dot can name, as "3.1" may be a part of track 3 too.
+fn disc_of(position: &str, dotted: u32) -> Option<u32> {
+    let at = position.find(['-', '.'])?;
+    let (disc, track) = (&position[..at], &position[at + 1..]);
+    let most = if position[at..].starts_with('.') { dotted } else { MOST_DISCS };
     if !track.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
     let digits = disc.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == ' ');
     // "12.a" style sub-tracks have no disc; nor do absurdly large numbers.
-    digits.parse().ok().filter(|d| (1..=50).contains(d))
+    digits.parse().ok().filter(|d| (1..=most).contains(d))
 }
+
+const MOST_DISCS: u32 = 50;
 
 /// The search address for whichever of the three are given.
 fn search_url(artist: &str, album: &str, catno: &str) -> String {
@@ -181,19 +195,22 @@ fn candidates(v: &Value) -> Vec<Candidate> {
 fn parse_release(r: &Value) -> Release {
     let artist = credit(&r["artists"]);
     // Index tracks hold their parts in sub_tracks; headings aren't tracks.
-    let mut entries: Vec<&Value> = Vec::new();
+    // With each, the highest disc a dot in its position can name: none for the parts.
+    let discs: u32 = list(&r["formats"]).iter().filter_map(|f| s(&f["qty"]).parse::<u32>().ok()).fold(0, u32::saturating_add);
+    let discs = if discs == 0 { MOST_DISCS } else { discs.min(MOST_DISCS) };
+    let mut entries: Vec<(&Value, u32)> = Vec::new();
     for t in list(&r["tracklist"]) {
         let subs = list(&t["sub_tracks"]);
         if !subs.is_empty() {
-            entries.extend(subs);
+            entries.extend(subs.iter().map(|t| (t, 0)));
         } else if t["type_"].as_str().unwrap_or("track") == "track" {
-            entries.push(t);
+            entries.push((t, discs));
         }
     }
     let format = s(&r["formats"][0]["name"]);
     let mut media: Vec<Medium> = Vec::new();
-    for t in entries {
-        let disc = disc_of(&s(&t["position"])).unwrap_or_else(|| media.last().map_or(1, |m| m.position));
+    for (t, dotted) in entries {
+        let disc = disc_of(&s(&t["position"]), dotted).unwrap_or_else(|| media.last().map_or(1, |m| m.position));
         if media.last().is_none_or(|m| m.position != disc) {
             media.push(Medium { position: disc, format: format.clone(), ..Default::default() });
         }
@@ -296,6 +313,55 @@ mod tests {
         assert_eq!(r.media[1].position, 2);
     }
 
+    /// Parts of a track ("3.1") name no disc, and no other does that the release hasn't got.
+    #[test]
+    fn parts_of_a_track_are_no_discs() {
+        let discs = |formats: Value, tracks: Value| -> Vec<(u32, usize)> {
+            parse_release(&serde_json::json!({"formats": formats, "tracklist": tracks})).media.iter().map(|m| (m.position, m.tracks.len())).collect()
+        };
+        let t = |p: &str| serde_json::json!({"type_": "track", "position": p, "title": "x"});
+        let index = serde_json::json!({"type_": "index", "position": "", "title": "x", "sub_tracks": [t("3.1"), t("3.2")]});
+        let cd = |n: &str| serde_json::json!([{"name": "CD", "qty": n}]);
+        assert_eq!(discs(cd("1"), serde_json::json!([t("1"), t("2"), index, t("4")])), [(1, 5)]);
+        assert_eq!(discs(cd("3"), serde_json::json!([t("1"), t("2"), index, t("4")])), [(1, 5)]);
+        assert_eq!(discs(cd("1"), serde_json::json!([t("1"), t("2.1"), t("2.2"), t("3")])), [(1, 4)]);
+        assert_eq!(discs(cd("2"), serde_json::json!([t("1.01"), t("1.02"), t("2.01")])), [(1, 2), (2, 1)]);
+        let parts = serde_json::json!({"type_": "index", "title": "x", "sub_tracks": [t("2-1.1"), t("2-1.2")]});
+        assert_eq!(discs(cd("2"), serde_json::json!([t("1-1"), parts])), [(1, 1), (2, 2)]);
+    }
+
+    /// The token gets there, and not by curl's arguments, which every user can read.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_token_stays_private() {
+        use std::io::{Read, Write};
+        if crate::config::tool("curl").arg("--version").output().is_err() {
+            return;
+        }
+        let token = format!("made-up-{}", std::process::id());
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        set_token(&token);
+        let client = std::thread::spawn(move || fetch(&url));
+        let (mut c, _) = server.accept().unwrap();
+        let (mut request, mut b) = (Vec::new(), [0; 1024]);
+        while !request.ends_with(b"\r\n\r\n") {
+            let n = c.read(&mut b).unwrap();
+            assert!(n > 0);
+            request.extend_from_slice(&b[..n]);
+        }
+        // curl waits for its answer meanwhile.
+        let seen = std::fs::read_dir("/proc").unwrap().flatten().any(|p| {
+            std::fs::read(p.path().join("cmdline")).is_ok_and(|a| a.windows(token.len()).any(|w| w == token.as_bytes()))
+        });
+        c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+        drop(c);
+        assert_eq!(client.join().unwrap().unwrap(), (200, b"{}".to_vec()));
+        set_token("");
+        assert!(String::from_utf8_lossy(&request).contains(&format!("Authorization: Discogs token={token}\r\n")));
+        assert!(!seen, "the token is among a program's arguments");
+    }
+
     #[test]
     fn search_addresses() {
         let base = format!("{API}/database/search?type=release&per_page=50");
@@ -320,6 +386,6 @@ mod tests {
         assert_eq!(parse_id("https://www.discogs.com/release/249504-Rick-Astley").as_deref(), Some("249504"));
         assert_eq!(parse_id("[r249504]").as_deref(), Some("249504"));
         assert_eq!(parse_id("https://www.discogs.com/master/96559"), None);
-        assert_eq!((disc_of("CD2-05"), disc_of("A1"), disc_of("7")), (Some(2), None, None));
+        assert_eq!((disc_of("CD2-05", 2), disc_of("A1", 2), disc_of("7", 2)), (Some(2), None, None));
     }
 }

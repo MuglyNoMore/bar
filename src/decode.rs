@@ -329,6 +329,8 @@ pub struct Decoder {
     trim_to: Option<f64>,
     pub fmt: PcmFormat,
     pub codec: String,
+    /// The PCM is really a DTS stream, delivered untouched: changing a sample would destroy it.
+    pub raw_dts: bool,
 }
 
 pub(crate) fn open_input(path: &str) -> Result<(ff::format::context::Input, usize)> {
@@ -406,9 +408,6 @@ impl Decoder {
 
     fn open_checked(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
         let mut d = Self::open_plain(path, subtrack, max_rate, input)?;
-        if !unwrap_dts {
-            return Ok(d);
-        }
         let candidate = matches!(d.src, Source::File { bd: None, .. } | Source::Flac(_) | Source::WavPack(_))
             && d.resampler.is_none()
             && d.fmt.bits == 16
@@ -461,6 +460,12 @@ impl Decoder {
             d.pos = from;
             return Ok(d);
         };
+        if !unwrap_dts {
+            d.pending = heard;
+            d.pos = from;
+            d.raw_dts = true;
+            return Ok(d);
+        }
         bytes.drain(..at);
         let codec = ff::decoder::find(ff::codec::Id::DTS).ok_or_else(|| anyhow!("FFmpeg lacks a DTS decoder"))?;
         let dec = ff::codec::context::Context::new_with_codec(codec).decoder().audio()?;
@@ -481,6 +486,7 @@ impl Decoder {
             remain: None,
             range_start: 0.0,
             range_len: None,
+            raw_dts: false,
             trim_to: None,
             fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: None },
             codec: "dts".to_string(),
@@ -701,6 +707,7 @@ impl Decoder {
             remain: None,
             range_start: 0.0,
             range_len: None,
+            raw_dts: false,
             trim_to: None,
             fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: None },
             codec,
@@ -817,6 +824,7 @@ impl Decoder {
             remain: None,
             range_start: 0.0,
             range_len: None,
+            raw_dts: false,
             trim_to: None,
             codec: codec.to_string(),
         };
@@ -1505,6 +1513,10 @@ impl Stream {
             Stream::Spdif(s) => &s.codec,
         }
     }
+    /// See `Decoder::raw_dts`.
+    pub fn raw_dts(&self) -> bool {
+        matches!(self, Stream::Pcm(d) if d.raw_dts)
+    }
     /// See `Decoder::spread`.
     pub fn spread(&mut self, threads: usize) {
         if let Stream::Pcm(d) = self {
@@ -1549,8 +1561,9 @@ pub fn probe(path: &str) -> Result<Vec<Track>> {
         return crate::cue::tracks(path);
     }
     if is_iso(path) {
-        // With every version listed, what the disc says is the same each time: kept a while.
-        return probe_iso(path, if crate::isoformat::listing_every() { crate::metabase::disc_tracks(path)? } else { probe_disc(path)? });
+        // Read again with every version, what the disc says is the same each time: kept a while. That has
+        // the lossy copies on Blu-rays too, which Load all tracks leaves out unless asked for them.
+        return probe_iso(path, if crate::isoformat::reading_every() { crate::metabase::disc_tracks(path)? } else { probe_disc(path)? });
     }
     let mut tracks = probe_file(path)?;
     // Tags edited in barfoo for a file it can't tag inside live in the folder's barfoo.xml.
@@ -1697,6 +1710,7 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
         copy: bool,
     }
     let every = crate::isoformat::reading_every();
+    let copies = crate::isoformat::listing_copies();
     // Each playlist worth listing, with its songs and the versions of them in its streams.
     let mut programmes: Vec<(&crate::bluray::Title, Vec<(f64, f64)>, Vec<Version>)> = Vec::new();
     for title in &disc.titles {
@@ -1707,7 +1721,7 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
         let mut versions = Vec::new();
         for (si, a) in title.audio.iter().enumerate() {
             let copy = lossless && !a.lossless();
-            if si > 39 || (copy && !every) {
+            if si > 39 || (copy && !copies) {
                 continue;
             }
             // FFmpeg's stream for this PID (not a TrueHD stream's AC-3 core).
@@ -1808,7 +1822,7 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
         };
         crate::isoformat::offer(listed.iter().map(version).collect());
     }
-    let chosen = if every { listed } else if crate::isoformat::listing_every() { all } else { picked };
+    let chosen = if copies { listed } else if crate::isoformat::listing_every() { all } else { picked };
     let mut out = Vec::new();
     for (p, vi) in chosen {
         let (title, songs, versions) = &programmes[p];
@@ -1979,24 +1993,18 @@ fn probe_dvdv(path: &str) -> Result<Vec<Track>> {
     }
     let chosen: Vec<&Version> = if crate::isoformat::listing_every() { versions.iter().collect() } else { picked.iter().map(|&i| &versions[i]).collect() };
     let album = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let many = chosen.iter().any(|v| v.title != chosen[0].title);
-    // Songs are counted through the titles, each format by itself.
-    let mut counts: Vec<(&crate::isoformat::Format, usize)> = Vec::new();
+    // Songs are named and counted within their title, whichever are listed: read again for a refresh, all are.
+    let many = titles.len() > 1;
     let mut out = Vec::new();
     for v in chosen {
         let t = &titles[v.title];
         for (i, (_, len)) in t.songs().iter().enumerate() {
-            let at = counts.iter().position(|c| *c.0 == v.format).unwrap_or_else(|| {
-                counts.push((&v.format, 0));
-                counts.len() - 1
-            });
-            counts[at].1 += 1;
             out.push(Track {
                 subtrack: dvdv::subtrack(t.number, v.si, i + 1),
                 path: path.to_string(),
                 title: if many { format!("Title {} Track {}", t.number, i + 1) } else { format!("Track {}", i + 1) },
                 album: album.clone(),
-                track_no: counts[at].1.to_string(),
+                track_no: (i + 1).to_string(),
                 duration: *len,
                 codec: t.audio[v.si].coding.names().0.to_string(),
                 rate: v.rate,
@@ -2205,6 +2213,35 @@ mod tests {
         let c = d.next().unwrap().expect("audio after the seek");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!((c.pos - 1.0).abs() < 0.1, "position after the seek: {}", c.pos);
+    }
+
+    /// DTS inside PCM is known when it is left for the amp to decode, and every sample stays as it is.
+    #[test]
+    fn dts_left_in_pcm_is_told_apart() {
+        let music: Vec<i32> = (0..100_000i32).map(|i| (i * 7919 % 20_000 - 10_000) << 16).collect();
+        let mut dts = music.clone();
+        // A sync word every 2048 bytes, after some silence.
+        dts[..30_000].fill(0);
+        for frame in dts[30_000..].chunks_mut(1024) {
+            frame[..2].copy_from_slice(&[0x7ffe << 16, (0x8001u32 << 16) as i32]);
+        }
+        for (name, samples, is_dts) in [("music", music, false), ("dts", dts, true)] {
+            let p = std::env::temp_dir().join(format!("barfoo-raw-{name}-{}.flac", std::process::id()));
+            let config = crate::flac::encoder::Config::new(44_100, 2, 16);
+            let mut e = crate::flac::encoder::Encoder::new_seekable(std::fs::File::create(&p).unwrap(), config).unwrap();
+            e.write_interleaved_left_justified(&samples).unwrap();
+            e.finish().unwrap();
+            let track = Track { path: p.to_string_lossy().into_owned(), ..Default::default() };
+            let mut s = Stream::open(&track, &["dts".to_string()]).unwrap();
+            let raw = s.raw_dts();
+            let mut all = Vec::new();
+            while let Some(c) = s.next().unwrap() {
+                all.extend(c.data);
+            }
+            std::fs::remove_file(&p).unwrap();
+            assert_eq!(raw, is_dts, "{name}");
+            assert!(all == samples, "{name}: the samples changed");
+        }
     }
 
     /// A decoder that fails every time it is asked ends the track with an error instead of being

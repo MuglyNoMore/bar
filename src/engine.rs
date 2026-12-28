@@ -229,7 +229,7 @@ impl Player {
                     rx, etx, queue: q, hdmi: (device.clone(), sink.clone()), device, buffer_ms, cur: None, next: None, sink, out: None,
                     paused: false, toggled: None, dlna: false, link: None, renderer: None, remote: None, shuffle: false, order: Vec::new(),
                     pipewire: false, gain_mode: Gain::Off, gain: 1.0, gain_info: String::new(),
-                    chan_db: Default::default(), chan_factor: Vec::new(),
+                    chan_db: Default::default(), chan_factor: Vec::new(), raw_dts: false,
                     volume: None, volume_check: Instant::now(),
                     phone: false, phone_client: String::new(), phone_quality: Quality::High, phone_server: None, phone_now: None,
                     phone_gen: 0, last_pos: std::cell::Cell::new(0.0), gone: std::cell::Cell::new(false),
@@ -339,6 +339,8 @@ struct Engine {
     /// in stream order (empty while every one is 0 dB, or for a bitstream).
     chan_db: std::collections::HashMap<i32, f64>,
     chan_factor: Vec<f64>,
+    /// The current track is DTS inside PCM, for the amp to decode: no trims, as for a bitstream.
+    raw_dts: bool,
     /// The amp's volume and mute as last read, and when to read them again.
     volume: Option<(u32, bool)>,
     volume_check: Instant,
@@ -968,7 +970,7 @@ impl Engine {
     fn refresh_channel_gain(&mut self) {
         self.chan_factor.clear();
         let Some(out) = self.out.as_ref() else { return };
-        if out.fmt.spdif.is_some() {
+        if out.fmt.spdif.is_some() || self.raw_dts {
             return;
         }
         let f: Vec<f64> = out.fmt.channel_ids().iter().map(|id| 10f64.powf(self.chan_db.get(id).copied().unwrap_or(0.0) / 20.0)).collect();
@@ -980,7 +982,7 @@ impl Engine {
     /// The open output's channels with their trims, for the window.
     fn channel_report(&self) -> Vec<(i32, f64)> {
         match self.out.as_ref() {
-            Some(o) if o.fmt.spdif.is_none() => o.fmt.channel_ids().into_iter().map(|id| (id, self.chan_db.get(&id).copied().unwrap_or(0.0))).collect(),
+            Some(o) if o.fmt.spdif.is_none() && !self.raw_dts => o.fmt.channel_ids().into_iter().map(|id| (id, self.chan_db.get(&id).copied().unwrap_or(0.0))).collect(),
             _ => Vec::new(),
         }
     }
@@ -1079,6 +1081,7 @@ impl Engine {
                 )
             };
             (self.gain, self.gain_info) = self.replaygain(&track);
+            self.raw_dts = dec.raw_dts();
             self.refresh_channel_gain();
             self.emit(Event::Channels(self.channel_report()));
             let info = if self.gain_info.is_empty() { info } else { format!("{info} | ReplayGain: {}", self.gain_info) };

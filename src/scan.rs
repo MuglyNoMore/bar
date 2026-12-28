@@ -136,27 +136,9 @@ pub struct Answer {
 fn keep(mut tracks: Vec<Track>, versions: &[Version], chosen: &[usize]) -> Vec<Track> {
     tracks.retain(|t| chosen.iter().any(|&i| versions[i].has(t.subtrack)));
     // DVD-Audio songs are numbered through all the titles listed, and named after theirs when
-    // there are several: count again over what is left.
+    // there are several: count again over what is left. DVD-Video songs keep theirs.
     let stand_in = |t: &Track| t.title.starts_with("Title ") && t.title.contains(" Track ");
-    if tracks.iter().any(|t| crate::dvdv::locate(t.subtrack).is_some()) {
-        // DVD-Video songs are counted through the titles too, but each format by itself: its
-        // versions of a song keep the same number.
-        let part = |t: &Track| crate::dvdv::locate(t.subtrack).map(|l| l.0);
-        let one = tracks.iter().all(|t| part(t) == part(&tracks[0]));
-        let mut counts: Vec<((String, u32, u8, u16), u32)> = Vec::new();
-        for t in tracks.iter_mut().filter(|t| t.title == format!("Track {}", t.subtrack % 100) || stand_in(t)) {
-            let format = (t.codec.clone(), t.rate, t.bits, t.channels);
-            let at = counts.iter().position(|c| c.0 == format).unwrap_or_else(|| {
-                counts.push((format, 0));
-                counts.len() - 1
-            });
-            counts[at].1 += 1;
-            t.track_no = counts[at].1.to_string();
-            if one {
-                t.title = format!("Track {}", t.subtrack % 100);
-            }
-        }
-    } else if tracks.iter().all(stand_in) {
+    if tracks.iter().all(|t| stand_in(t) && crate::dvdv::locate(t.subtrack).is_none()) {
         for (i, t) in tracks.iter_mut().enumerate() {
             t.track_no = (i + 1).to_string();
             if chosen.len() == 1 {
@@ -311,6 +293,30 @@ fn spawn_with<T: Copy + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A DVD-Video's songs keep their numbers, also where only some have a title of their own.
+    #[test]
+    fn partly_tagged_songs_keep_their_numbers() {
+        let song = |stream, n: u32| Track {
+            subtrack: crate::dvdv::subtrack(2, stream, n as usize),
+            title: if n <= 3 { format!("Song {n}") } else { format!("Title 2 Track {n}") },
+            track_no: n.to_string(),
+            ..Default::default()
+        };
+        let tracks: Vec<Track> = (0..2).flat_map(|s| (1..=10).map(move |n| (s, n))).map(|(s, n)| song(s, n)).collect();
+        let version = |stream| Version {
+            first: crate::dvdv::subtrack(2, stream, 1),
+            count: 10,
+            seconds: 600.0,
+            format: crate::isoformat::Format::parse("AC-3 / lossy / 48kHz / 5.1").unwrap(),
+            lang: String::new(),
+            programme: 2,
+            picked: stream == 0,
+        };
+        let kept = keep(tracks, &[version(0), version(1)], &[1]);
+        assert_eq!(kept.iter().map(|t| t.track_no.as_str()).collect::<Vec<_>>(), ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]);
+        assert_eq!((kept[2].title.as_str(), kept[3].title.as_str()), ("Song 3", "Title 2 Track 4"));
+    }
 
     #[test]
     fn playlist_files() {

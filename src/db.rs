@@ -124,7 +124,9 @@ impl Db {
 
     /// Append tracks, filling in their ids.
     pub fn add_tracks(&mut self, playlist: i64, tracks: &mut [Track]) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        // The right to write from the start: got only after the reading below, it would be refused at once if
+        // another connection (`OrderSaver`) wrote in between, however long the time to wait.
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !tx.prepare("SELECT 1 FROM playlists WHERE id=?1")?.exists([playlist])? {
             anyhow::bail!("the playlist is gone");
         }
@@ -274,13 +276,14 @@ impl Db {
     /// scrolled, and what was playing if it was in one: track ids are used again, so another track
     /// would answer to it.
     fn clear_ticked(&self) -> Result<()> {
-        self.conn.execute_batch(
-            "BEGIN;
-             DELETE FROM tracks WHERE playlist_id IN (SELECT id FROM playlists WHERE clear_on_close);
+        // Undone if it fails: left open, it would keep everything after it from being saved.
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "DELETE FROM tracks WHERE playlist_id IN (SELECT id FROM playlists WHERE clear_on_close);
              DELETE FROM settings WHERE key IN (SELECT 'ui.scroll.' || id FROM playlists WHERE clear_on_close)
-                 OR (key='ui.resume' AND EXISTS (SELECT 1 FROM playlists WHERE clear_on_close AND value LIKE id || ':%'));
-             COMMIT;",
+                 OR (key='ui.resume' AND EXISTS (SELECT 1 FROM playlists WHERE clear_on_close AND value LIKE id || ':%'));",
         )?;
+        tx.commit()?;
         let _ = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         Ok(())
     }
@@ -429,6 +432,51 @@ mod tests {
         add(&mut db, ticked);
         db.window_closes();
         assert_eq!((left(&db), db.setting("ui.resume").is_some()), ([(2, true), (1, true)], true));
+        drop(db);
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+        }
+    }
+
+    /// Another program is writing just then: the clearing fails, and what comes after it is still saved.
+    #[test]
+    fn a_failed_clearing_leaves_nothing_open() {
+        let file = std::env::temp_dir().join(format!("barfoo-clear-busy-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut db = Db::open_at(&file).unwrap();
+        let p = db.create_playlist("x").unwrap();
+        db.set_clears_on_close(p, true).unwrap();
+        db.conn.busy_timeout(std::time::Duration::from_millis(1)).unwrap();
+        let other = Connection::open(&file).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(db.clear_ticked().is_err());
+        assert!(db.conn.is_autocommit());
+        other.execute_batch("COMMIT").unwrap();
+        db.add_tracks(p, &mut [Track { path: "a".into(), ..Default::default() }]).unwrap();
+        assert_eq!(db.tracks(p).unwrap().len(), 1);
+        drop((db, other));
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+        }
+    }
+
+    /// Tracks added while another connection writes wait for it.
+    #[test]
+    fn adding_waits_for_another_writer() {
+        let file = std::env::temp_dir().join(format!("barfoo-add-busy-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut db = Db::open_at(&file).unwrap();
+        let p = db.create_playlist("x").unwrap();
+        let other = Db::open_at(&file).unwrap();
+        other.conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO settings(key, value) VALUES('k', '1');").unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            other.conn.execute_batch("COMMIT").unwrap();
+        });
+        let added = db.add_tracks(p, &mut [Track { path: "a".into(), ..Default::default() }]);
+        writer.join().unwrap();
+        added.unwrap();
+        assert_eq!(db.tracks(p).unwrap().len(), 1);
         drop(db);
         for end in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{end}", file.display()));

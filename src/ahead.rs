@@ -17,14 +17,14 @@ const PIECE: f64 = 0.05;
 pub struct Opening {
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
-    opened: std::sync::mpsc::Receiver<Result<(PcmFormat, String)>>,
+    opened: std::sync::mpsc::Receiver<Result<(PcmFormat, String, bool)>>,
 }
 
 impl Opening {
     /// Waits until it is open.
     pub fn finish(mut self) -> Result<Ahead> {
-        let (fmt, codec) = self.opened.recv().map_err(|_| anyhow!("the decoder crashed"))??;
-        Ok(Ahead { shared: self.shared.clone(), thread: self.thread.take(), fmt, codec })
+        let (fmt, codec, raw_dts) = self.opened.recv().map_err(|_| anyhow!("the decoder crashed"))??;
+        Ok(Ahead { shared: self.shared.clone(), thread: self.thread.take(), fmt, codec, raw_dts })
     }
 }
 
@@ -44,6 +44,7 @@ pub struct Ahead {
     thread: Option<std::thread::JoinHandle<()>>,
     fmt: PcmFormat,
     codec: String,
+    raw_dts: bool,
 }
 
 #[derive(Default)]
@@ -108,7 +109,7 @@ impl Ahead {
                 Ok(s) => s,
                 Err(e) => return drop(tx.send(Err(e))),
             };
-            let _ = tx.send(Ok((stream.fmt().clone(), stream.codec().to_string())));
+            let _ = tx.send(Ok((stream.fmt().clone(), stream.codec().to_string(), stream.raw_dts())));
             decode(stream, &theirs.0);
         })?;
         Ok(Opening { shared, thread: Some(thread), opened })
@@ -125,6 +126,11 @@ impl Ahead {
 
     pub fn codec(&self) -> &str {
         &self.codec
+    }
+
+    /// See `Decoder::raw_dts`.
+    pub fn raw_dts(&self) -> bool {
+        self.raw_dts
     }
 
     /// The next piece of audio, waiting for it if need be.

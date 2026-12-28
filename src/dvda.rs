@@ -682,19 +682,19 @@ impl Reader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A disc image in the temporary folder, removed when the test ends (also when it fails).
-    struct Temp(std::path::PathBuf);
+    pub(crate) struct Temp(std::path::PathBuf);
 
     impl Temp {
-        fn new(tag: &str, data: &[u8]) -> Self {
+        pub(crate) fn new(tag: &str, data: &[u8]) -> Self {
             let p = std::env::temp_dir().join(format!("barfoo-dvda-{tag}-{}.iso", std::process::id()));
             std::fs::write(&p, data).unwrap();
             Temp(p)
         }
-        fn path(&self) -> String {
+        pub(crate) fn path(&self) -> String {
             self.0.to_string_lossy().into_owned()
         }
     }
@@ -725,13 +725,18 @@ mod tests {
     /// An ISO image whose AUDIO_TS holds the files given as (name, size its directory entry
     /// claims, contents), each from a sector of its own after the directories.
     fn image(files: &[(&str, u32, Vec<u8>)]) -> Vec<u8> {
+        image_with("AUDIO_TS", files)
+    }
+
+    /// The same with another folder.
+    pub(crate) fn image_with(folder: &str, files: &[(&str, u32, Vec<u8>)]) -> Vec<u8> {
         let (pvd, root, audio_ts) = (16 * SECTOR, 18u32, 19u32);
         let mut img = vec![0u8; 20 * SECTOR];
         img[pvd] = 1;
         img[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
         img[pvd + 158..pvd + 162].copy_from_slice(&root.to_le_bytes());
         img[pvd + 166..pvd + 170].copy_from_slice(&(SECTOR as u32).to_le_bytes());
-        let r = record("AUDIO_TS", audio_ts, SECTOR as u32, true);
+        let r = record(folder, audio_ts, SECTOR as u32, true);
         img[root as usize * SECTOR..][..r.len()].copy_from_slice(&r);
         let mut dir = Vec::new();
         for (name, size, data) in files {
