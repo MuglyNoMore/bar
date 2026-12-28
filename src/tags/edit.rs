@@ -346,6 +346,39 @@ mod tests {
         out.status.success().then(|| path.to_string_lossy().into_owned())
     }
 
+    /// Exercise the installed utility paths without needing an external fixture generator.
+    #[test]
+    fn strip_and_faststart_without_external_tools() {
+        use crate::lossy::{Encoder, Spec};
+        crate::decode::init();
+        let dir = std::env::temp_dir().join(format!("barfoo-strip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, spec) in [("a.mp3", Spec::Mp3Vbr(4)), ("a.m4a", Spec::Aac(128))] {
+            let file = dir.join(name);
+            let path = file.to_str().unwrap();
+            let mut enc = Encoder::to_file(spec, 2, 3, 44100, &[("title".into(), "Old".into())], &file).unwrap();
+            let samples: Vec<i32> = (0..44100).map(|i: i32| i.wrapping_mul(1234567)).collect();
+            enc.write(&samples).unwrap();
+            enc.finish().unwrap();
+            let before = sound(path);
+            if name.ends_with(".m4a") {
+                super::super::optimize(path, false).unwrap();
+                let bytes = std::fs::read(path).unwrap();
+                let at = |id: &[u8]| bytes.windows(4).position(|w| w == id).unwrap();
+                assert!(at(b"moov") < at(b"mdat"));
+                assert_eq!(super::super::read(path).unwrap()["title"], "Old");
+            }
+            super::super::remove_all(path).unwrap();
+            assert!(super::super::read(path).unwrap().is_empty());
+            assert!(sound(path) == before);
+            let bad = b"ID3\x04\x00\x00\x00\x00\x01\x00truncated";
+            std::fs::write(path, bad).unwrap();
+            assert!(super::super::remove_all(path).is_err());
+            assert_eq!(std::fs::read(path).unwrap(), bad);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Each operation on a file that holds tags barfoo doesn't show: they stay, and so does the sound.
     #[test]
     fn edits_keep_the_rest() {
@@ -404,6 +437,7 @@ mod tests {
             assert!(audio(&path) == before);
             super::super::remove_all(&path).unwrap();
             assert!(super::super::read(&path).unwrap().is_empty());
+            assert!(std::fs::read(&path).unwrap() == before);
         }
         // Only an ID3v1 tag: what it says moves to the new one.
         if let Some(path) = made(&dir, "b.mp3", &["-id3v2_version", "0"]) {
@@ -418,7 +452,14 @@ mod tests {
         }
 
         for (name, codec) in [("a.ogg", "libvorbis"), ("a.opus", "libopus"), ("b.ogg", "flac")] {
-            let Some(path) = made(&dir, name, &["-c:a", codec, "-metadata", "title=Old", "-metadata", "TOTALTRACKS=12", "-metadata", "track=3", "-metadata", "ALBUM ARTIST=X"]) else { continue };
+            let cover = picture(lofty::picture::PictureType::CoverFront);
+            let encoded = String::from_utf8(cover.as_flac_bytes(Default::default(), true)).unwrap();
+            let comment = format!("METADATA_BLOCK_PICTURE={encoded}");
+            let mut options = vec!["-c:a", codec, "-metadata", "title=Old", "-metadata", "TOTALTRACKS=12", "-metadata", "track=3", "-metadata", "ALBUM ARTIST=X"];
+            if codec == "flac" {
+                options.extend(["-metadata", &comment]);
+            }
+            let Some(path) = made(&dir, name, &options) else { continue };
             let before = sound(&path);
             if codec != "flac" {
                 let mut tag = ogg_comments(Path::new(&path)).unwrap().unwrap();
@@ -428,20 +469,26 @@ mod tests {
                 tag.save_to_path(&path, WriteOptions::default()).unwrap();
             }
             write(&path, &[("title", "New"), ("totaltracks", "20"), ("album artist", "Y")]);
+            assert_eq!(super::super::embedded_cover(&path).unwrap().unwrap().0, cover.data());
             assert_eq!((get(&path, "title").as_str(), get(&path, "totaltracks").as_str()), ("New", "20"), "{name}");
             if codec != "flac" {
                 assert_eq!((get(&path, "artist").as_str(), get(&path, "album artist").as_str()), ("A; B", "Y"), "{name}");
                 let tag = ogg_comments(Path::new(&path)).unwrap().unwrap();
                 assert_eq!(tag.get_all("ARTIST").count(), 2, "{name}");
                 assert_eq!(lofty::ogg::OggPictureStorage::pictures(&tag).len(), 1, "{name}");
-                super::super::clear_pictures(&path).unwrap();
-                assert_eq!(lofty::ogg::OggPictureStorage::pictures(&ogg_comments(Path::new(&path)).unwrap().unwrap()).len(), 0);
             }
+            super::super::clear_pictures(&path).unwrap();
+            assert!(!super::super::has_picture(&path));
             super::super::rewrite(&path).unwrap();
             assert!(sound(&path) == before, "{name}");
+            super::super::remove_all(&path).unwrap();
+            assert!(super::super::read(&path).unwrap().is_empty(), "{name}");
+            assert!(sound(&path) == before, "{name} after removing tags");
         }
 
-        if let Some(path) = made(&dir, "a.m4a", &["-c:a", "aac", "-metadata", "title=Old", "-metadata", "track=3/12", "-metadata", "genre=Rock"]) {
+        let chapters = dir.join("chapters.txt");
+        std::fs::write(&chapters, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=First\n").unwrap();
+        if let Some(path) = made(&dir, "a.m4a", &["-i", chapters.to_str().unwrap(), "-map_chapters", "1", "-c:a", "aac", "-metadata", "title=Old", "-metadata", "track=3/12", "-metadata", "genre=Rock"]) {
             let own = |name: &str, v: &str| Atom::new(AtomIdent::Freeform { mean: "com.apple.iTunes".into(), name: name.to_string().into() }, AtomData::UTF8(v.into()));
             let mut tag = ilst(Path::new(&path)).unwrap();
             tag.insert(own("iTunSMPB", " 00000000 00000400 0000020C 0000000000017700"));
@@ -451,6 +498,8 @@ mod tests {
             let before = sound(&path);
             write(&path, &[("title", "New"), ("totaltracks", "20"), ("replaygain_track_gain", "-3.00 dB")]);
             super::super::optimize(&path, false).unwrap();
+            let chapters = || ffmpeg_next::format::input(&path).unwrap().nb_chapters();
+            assert_eq!(chapters(), 1);
             super::super::rewrite(&path).unwrap();
             for (k, v) in [("title", "New"), ("genre", "Rock"), ("tracknumber", "3"), ("totaltracks", "20"), ("musicbrainz album id", "xyz"), ("replaygain_track_gain", "-3.00 dB")] {
                 assert_eq!(get(&path, k), v, "{k}");
@@ -460,6 +509,7 @@ mod tests {
             assert!(!super::super::has_picture(&path));
             super::super::remove_all(&path).unwrap();
             assert!(super::super::read(&path).unwrap().is_empty());
+            assert_eq!(chapters(), 0);
             assert_eq!(ilst(Path::new(&path)).unwrap().into_iter().filter(|a| atom_is(a.ident(), "itunsmpb")).count(), 1);
             assert!(sound(&path) == before);
             // Refused, and as it was.

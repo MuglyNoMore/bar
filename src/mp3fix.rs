@@ -410,6 +410,20 @@ pub fn rebuild(d: &[u8]) -> Result<(Vec<u8>, Report)> {
     Ok((out, Report { frames: audio.len(), junk, header, changed }))
 }
 
+/// Strip the tags without rebuilding the Xing/LAME frame and losing gapless information.
+pub fn remove_tags(path: &str) -> Result<()> {
+    let d = crate::vfs::read(path)?;
+    let (start, end) = audio_region(&d);
+    let audio = &d[start..end];
+    if !Header::parse(audio).is_some_and(|h| h.len() <= audio.len()) {
+        bail!("no complete MP3 frame after the tags");
+    }
+    if start != 0 || end != d.len() {
+        crate::tags::replace(path, |_, to| std::fs::write(to, audio).context("write MP3 audio"))?;
+    }
+    Ok(())
+}
+
 /// Repair an MP3 file in place (through a temporary file, keeping its permissions). The file
 /// is only rewritten when something needed repairing.
 pub fn repair(path: &str) -> Result<Report> {

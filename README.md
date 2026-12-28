@@ -204,7 +204,8 @@ cargo build --release --no-default-features
 barfoo has its own codecs, in Rust with assembly for x86-64 and ARM: FLAC and WavPack (PCM
 and DSD) both ways, and decoders for DST, MLP, TrueHD with Atmos, and DTS-HD Master
 Audio. FFmpeg's libraries do the rest, floating-point WavPack and MP3 and AAC encoding
-included. Some utilities call `ffmpeg` and `curl`.
+included. Barfoo links [four FFmpeg libraries](FFMPEG.md). The
+`ffmpeg` program is only used to prepare some test and benchmark files. Online lookups use `curl`.
 
 ### Windows
 
@@ -217,8 +218,8 @@ windows\build.ps1        # target\release\barfoo.exe, with everything it needs b
 windows\package.ps1      # packs it all into dist\barfoo-windows-x64.7z (-Apk adds the Android app)
 ```
 
-Add `-DaemonOnly` to the first two for the build without a window. The command-line tools other than
-`ffmpeg` and `curl` aren't included: put them beside `barfoo.exe` or on the `PATH`.
+Add `-DaemonOnly` to the first two for the build without a window. Online lookups need `curl` beside
+`barfoo.exe` or on the `PATH`.
 
 Two outputs play on the PC itself:
 

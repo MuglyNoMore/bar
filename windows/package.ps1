@@ -22,7 +22,7 @@ New-Item -ItemType Directory -Force "$out\licenses" | Out-Null
 
 # The programs, and only the DLLs they lead to. The Visual C++ runtime goes along too, as not
 # every PC has it.
-$queue = [System.Collections.Queue]@('barfoo.exe', 'ffmpeg.exe', 'gdbus.exe')
+$queue = [System.Collections.Queue]@('barfoo.exe', 'gdbus.exe')
 $seen = @{}
 while ($queue.Count) {
     $name = $queue.Dequeue()

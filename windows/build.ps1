@@ -63,7 +63,6 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if (-not $test) {
     $out = "$repo\target\release"
     Copy-Item "$deps\bin\*.dll" $out
-    Copy-Item "$deps\tools\ffmpeg\ffmpeg.exe" $out
     if (-not $DaemonOnly) {
         # GLib starts this for the message bus that keeps barfoo to one running copy.
         Copy-Item "$deps\tools\glib\gdbus.exe" $out

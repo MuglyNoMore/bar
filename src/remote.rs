@@ -464,7 +464,7 @@ fn allowed(path: &str) -> Result<PathBuf, String> {
     }
     let real = Path::new(path).canonicalize().map_err(|e| format!("{path}: {e}"))?;
     let inside = crate::config::library().iter().filter_map(|r| r.canonicalize().ok()).any(|r| real.starts_with(r));
-    if inside { Ok(plain(real)) } else { Err(format!("{path} is outside the library")) }
+    if inside { Ok(crate::vfs::plain(real)) } else { Err(format!("{path} is outside the library")) }
 }
 
 /// A share path that is `root` or inside it, ignoring ASCII case. Compares bytes: the path
@@ -473,17 +473,6 @@ fn allowed(path: &str) -> Result<PathBuf, String> {
 fn within(path: &str, root: &str) -> bool {
     let (p, r) = (path.as_bytes(), root.as_bytes());
     p.eq_ignore_ascii_case(r) || (p.len() > r.len() && p[..r.len()].eq_ignore_ascii_case(r) && p[r.len()] == b'/')
-}
-
-/// Windows returns canonical paths in their `\\?\` form, which FFmpeg and libbluray may not open:
-/// back to the ordinary one. Other paths are left alone.
-fn plain(p: PathBuf) -> PathBuf {
-    let Some(s) = p.to_str().filter(|_| cfg!(windows)) else { return p };
-    match (s.strip_prefix(r"\\?\UNC\"), s.strip_prefix(r"\\?\")) {
-        (Some(share), _) => PathBuf::from(format!(r"\\{share}")),
-        (_, Some(local)) => PathBuf::from(local),
-        _ => p,
-    }
 }
 
 /// One folder of the library: sub-folders and audio files. An empty path lists the library roots.

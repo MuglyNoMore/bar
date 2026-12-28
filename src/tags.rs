@@ -13,6 +13,8 @@ use anyhow::{bail, Context, Result};
 use std::path::Path;
 
 mod edit;
+mod remux;
+use remux::{remux, Edit};
 pub(crate) use edit::replace;
 
 /// Shown in the Properties dialog in this order, even when empty (as foobar2000 does).
@@ -268,7 +270,7 @@ pub fn write(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
         "m4a" | "mp4" => edit::mp4(path, current, changes, true),
         "ogg" | "oga" | "opus" => match edit::ogg(path, changes, true)? {
             true => Ok(()),
-            false => write_ffmpeg(path, current, changes),
+            false => remux(path, Edit::Update(current, changes)),
         },
         e => bail!("cannot write tags to .{e} files"),
     }
@@ -444,40 +446,6 @@ pub(crate) fn write_wavpack(path: &str, current: &Fields, changes: &Fields) -> R
 /// one, joined by "; ", as FFmpeg reads only the first of them.
 pub const MP3_ID3V2: &str = "4";
 
-/// Change the comments of a file only FFmpeg can rewrite: FLAC in Ogg.
-fn write_ffmpeg(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
-    let mut args = Vec::new();
-    // Under all the names they may have.
-    for key in vorbis_changes(changes).0 {
-        args.extend(["-metadata:s:a:0".to_string(), format!("{key}=")]);
-    }
-    for (k, v) in ffmpeg_pairs(&with_partners(current, changes)) {
-        // Ogg keeps its tags on the stream.
-        args.extend(["-metadata:s:a:0".to_string(), format!("{k}={v}")]);
-    }
-    remux(path, &args.iter().map(String::as_str).collect::<Vec<_>>(), true)
-}
-
-/// Rewrite a file through FFmpeg with the audio copied: `extra` adds arguments (tag removal,
-/// faststart...).
-fn remux(path: &str, extra: &[&str], keep_tags: bool) -> Result<()> {
-    replace(path, |from, to| {
-        let mut cmd = crate::config::tool("ffmpeg");
-        cmd.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(from).args(["-c", "copy"]);
-        if keep_tags {
-            cmd.args(["-map", "0", "-map_metadata", "0"]);
-        }
-        let out = cmd.args(extra).arg(to).output().context("run ffmpeg")?;
-        if !out.status.success() {
-            bail!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        if matches!(ext(path).as_str(), "m4a" | "mp4") {
-            edit::restore_mp4(from, to, keep_tags)?;
-        }
-        Ok(())
-    })
-}
-
 /// Utilities > Optimize file layout: tags ahead of the audio with modest padding (FLAC 4 KiB),
 /// or with `minimize` no padding at all. MP4 gets its index moved to the front (faststart).
 /// MP3, Ogg and WavPack have their tags written again either way.
@@ -486,7 +454,7 @@ pub fn optimize(path: &str, minimize: bool) -> Result<()> {
         "flac" => {
             edit_flac(path, Padding::Exact(if minimize { 0 } else { 4096 }), |_| Ok(()))
         }
-        "m4a" | "mp4" => remux(path, &["-movflags", "+faststart"], true),
+        "m4a" | "mp4" => remux(path, Edit::FastStart),
         // The APEv2 tag sits after the audio and has no padding: saving it again tidies it.
         "wv" => save_ape(path, &read_wavpack_ape(path)?),
         "mp3" | "ogg" | "oga" | "opus" => rewrite(path),
@@ -509,7 +477,7 @@ pub fn rewrite(path: &str) -> Result<()> {
         "mp3" => edit::mp3(path, &read(path)?, &Fields::new(), true),
         "ogg" | "oga" | "opus" => match edit::ogg(path, &Fields::new(), true)? {
             true => Ok(()),
-            false => remux(path, &[], true),
+            false => remux(path, Edit::Rewrite),
         },
         e => bail!("can't rewrite tags of .{e} files"),
     }
@@ -527,9 +495,8 @@ pub fn remove_all(path: &str) -> Result<()> {
             lofty::ape::ApeTag::new().remove_from_path(path, lofty::config::WriteOptions::default()).context("remove WavPack tags")?;
             Ok(())
         }
-        "mp3" => remux(path, &["-map", "0:a", "-map_metadata", "-1", "-id3v2_version", "0", "-write_id3v1", "0"], false),
-        "ogg" | "oga" | "opus" => remux(path, &["-map", "0:a", "-map_metadata", "-1", "-map_metadata:s:a", "-1"], false),
-        "m4a" | "mp4" => remux(path, &["-map", "0:a", "-map_metadata", "-1", "-map_chapters", "-1"], false),
+        "mp3" => crate::mp3fix::remove_tags(path),
+        "ogg" | "oga" | "opus" | "m4a" | "mp4" => remux(path, Edit::RemoveAll),
         e => bail!("can't remove tags from .{e} files"),
     }
 }
@@ -567,7 +534,7 @@ pub fn clear_pictures(path: &str) -> Result<()> {
         "mp3" => edit::mp3(path, &read(path)?, &Fields::new(), false),
         "ogg" | "oga" | "opus" => match edit::ogg(path, &Fields::new(), false)? {
             true => Ok(()),
-            false => remux(path, &["-map", "-0:v"], true),
+            false => remux(path, Edit::RemovePictures),
         },
         e => bail!("can't remove pictures from .{e} files"),
     }

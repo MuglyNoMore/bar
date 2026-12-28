@@ -4,6 +4,18 @@
 
 use anyhow::Result;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+
+/// Windows returns canonical paths in their `\\?\` form, which FFmpeg and libbluray may not open:
+/// back to the ordinary one. Other paths are left alone.
+pub fn plain(p: PathBuf) -> PathBuf {
+    let Some(s) = p.to_str().filter(|_| cfg!(windows)) else { return p };
+    match (s.strip_prefix(r"\\?\UNC\"), s.strip_prefix(r"\\?\")) {
+        (Some(share), _) => PathBuf::from(format!(r"\\{share}")),
+        (_, Some(local)) => PathBuf::from(local),
+        _ => p,
+    }
+}
 
 /// A path that starts with `scheme` (`smb://`, `nfs://`; any case) and has more after it.
 /// Compares bytes: a path from the API can start with any characters, and slicing the text at
