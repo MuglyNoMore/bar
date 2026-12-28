@@ -396,14 +396,14 @@ pub(super) unsafe fn decode_groups<const N: usize>(work: &mut Work) {
             }
         }};
     }
-    // Keep the A55 schedule for the full, varying case.
+    // Long filters keep the A55 schedule, with constant tables too: these loops are a quarter slower there.
     unsafe {
         match N {
             2 => run!(groups_2),
-            3 if work.small && !short && !fixed => small::groups_3(work),
-            4 if work.small && !short && !fixed => small::groups_4(work),
-            5 if work.small && !short && !fixed => small::groups_5(work),
-            6 if work.small && !short && !fixed => small::groups_6(work),
+            3 if work.small && !short => small::groups_3(work),
+            4 if work.small && !short => small::groups_4(work),
+            5 if work.small && !short => small::groups_5(work),
+            6 if work.small && !short => small::groups_6(work),
             3 => run!(groups_3),
             4 => run!(groups_4),
             5 => run!(groups_5),

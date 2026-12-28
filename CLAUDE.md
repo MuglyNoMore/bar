@@ -122,12 +122,12 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 | A76 | 109 → 164 | 88 → 156 | 20 → 42 | 17 → 30 |
 | A55 | 42 → 52 | 33 → 55 | 7.2 → 11.5 | 6.1 → 10.0 |
 
-**DST** (128-tap filters)
+**DST** (128-tap filters; the A76 at 2.42 GHz)
 
 | | Stereo | 5.1 |
 |---|---|---|
 | Zen 4 | 22 → 133 | 7.1 → 39 |
-| A76 | 8.9 → 26 | 3.0 → 10 |
+| A76 | 8.9 → 28 | 3.0 → 10 |
 | A55 | 3.6 → 6.6 | 0.8 → 3.2 |
 
 **MLP** (FFmpeg's encoder: stereo 16/44.1, 5.1 24/96; disc-like, with every feature: stereo 48 kHz, 5.1 96 kHz)
@@ -276,7 +276,8 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 - Portable Rust expands the probability tables for mono and stereo. From three channels up it uses a shorter loop
   when every filter in the frame has at most 32 taps.
 - Both ARM assembly loops skip the unused sums for frames with at most 32 taps throughout. They use fixed probabilities
-  when each channel has a constant table for the current stretch. ARM64 also expands varying stereo probabilities.
+  when each channel has a constant table for the current stretch, except on small 64-bit cores with longer filters from
+  three channels up, where [small.rs](src/dst/arm/small.rs) is faster. ARM64 also expands varying stereo probabilities.
 - Four-frame NEON is experimental. It needs four coded frames with valid headers per batch. With fewer it reuses the
   parsed headers for single-frame decoding. Enabling it replaces the usual ARM playback thread splitting.
 - On x86-64 the bit loop rounds filter lengths up to 16, 64 or 128 taps and skips the rest. Batches also have 32- and 96-tap paths.
