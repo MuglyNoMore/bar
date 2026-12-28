@@ -3,6 +3,9 @@
 # folder: some libraries keep the path they were built for.
 # -DaemonOnly leaves GTK out.
 #
+# FFmpeg must be 9.1 or later, as in the other builds: `git pull` in the vcpkg folder brings its
+# ports up to date. An FFmpeg of another version than the port's is built again.
+#
 # vcpkg's ffmpeg port has no libbluray option, and barfoo reads Blu-ray discs through FFmpeg's
 # `bluray:` protocol, so the port is copied and given a `bluray` feature. Its LAME is 3.100,
 # so barfoo has its own port of 4.1, in windows\ports.
@@ -12,6 +15,9 @@ param([switch]$DaemonOnly)
 $ErrorActionPreference = 'Stop'
 $vcpkg = $env:VCPKG_ROOT
 if (-not $vcpkg -or -not (Test-Path "$vcpkg\vcpkg.exe")) { throw 'Set VCPKG_ROOT to a bootstrapped vcpkg folder.' }
+
+$version = [string](Get-Content -Raw "$vcpkg\ports\ffmpeg\vcpkg.json" | ConvertFrom-Json).version
+if ([version]$version -lt [version]'9.1') { throw "vcpkg's FFmpeg is $version, and barfoo needs 9.1: run git pull in $vcpkg." }
 
 $root = "$vcpkg\barfoo"
 $overlay = "$root\overlay-ports"
@@ -53,6 +59,12 @@ if("xml2" IN_LIST FEATURES)
 '@
 
 $triplet = 'x64-windows-release'
+# "install" leaves an older version as it is.
+$header = "$root\$triplet\include\libavutil\ffversion.h"
+if ((Test-Path $header) -and (Get-Content -Raw $header) -notmatch ('"n?' + [regex]::Escape($version) + '"')) {
+    & "$vcpkg\vcpkg.exe" remove "ffmpeg:$triplet" --classic --overlay-ports $overlay --x-install-root $root
+    if ($LASTEXITCODE -ne 0) { throw "vcpkg failed ($LASTEXITCODE)" }
+}
 # --recurse below lets a changed feature list rebuild what is installed. soxr is the resampler barfoo asks FFmpeg for, mp3lame its MP3 encoder.
 $packages = @('ffmpeg[core,avcodec,avdevice,avfilter,avformat,swresample,swscale,ffmpeg,zlib,bluray,soxr,mp3lame]')
 # pkgconf is how the GTK crates find the libraries.
