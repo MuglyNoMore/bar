@@ -1050,4 +1050,4 @@ pub fn stored_md5(path: &str) -> Option<StoredMd5> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

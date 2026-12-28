@@ -5,6 +5,8 @@
 mod ahead;
 mod atmos;
 mod art;
+#[cfg(test)]
+mod bench;
 mod bluray;
 mod columns;
 mod config;

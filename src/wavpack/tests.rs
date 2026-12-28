@@ -355,7 +355,7 @@ fn checksums_by_eights_match_the_plain_ones() {
 }
 
 /// Something like music as DSD: a slow wave through a one-bit modulator, `ch` channels in turn.
-fn dsd(len: usize, ch: usize) -> Vec<u8> {
+pub(crate) fn dsd(len: usize, ch: usize) -> Vec<u8> {
     let mut x = 1u32;
     let mut state = vec![[0i64; 3]; ch];
     let mut out = Vec::with_capacity(len * ch);
