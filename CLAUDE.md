@@ -391,6 +391,8 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 
 - FFmpeg's `correct_ts_overflow` is off for Blu-rays: it takes a clip whose times are lower than the first one's for a clock that has run over.
 - libbluray seeks by the picture, and the sound there may begin later: `Decoder::seek` then goes back further and trims.
+- Clips with a still for a picture may have one entry point, at their start, and libbluray goes nowhere else. `Playlist` then reads the clip's file itself,
+  and `Seeker` finds the place by the stream's clock. Hence FFmpeg gets the stream from barfoo, not from its `bluray:` protocol.
 - Some home-made DVD-Audio discs have times at half the speed, or none that move: `clock_of` finds out at the first seek.
 
 ## DLNA ([src/httpd.rs](src/httpd.rs), [src/profile.rs](src/profile.rs))
