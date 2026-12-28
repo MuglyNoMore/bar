@@ -385,7 +385,7 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 
 - Through FFmpeg's libraries, in the process. Never run `lame` or `ffmpeg` to encode.
 - Android and Windows have LAME 4.1 inside libavcodec. A new version: `LAME=` in `android/native/build-deps.sh`; `version` and `SHA512` in
-  [windows/ports/mp3lame](windows/ports/mp3lame/portfile.cmake). The Windows libraries have not been rebuilt with it.
+  [windows/ports/mp3lame](windows/ports/mp3lame/portfile.cmake). Then run `windows\setup-deps.ps1` again before `windows\build.ps1`, which does not notice old libraries.
 
 ## Seeking on discs ([src/bluray.rs](src/bluray.rs), [src/dvda.rs](src/dvda.rs))
 
