@@ -23,3 +23,30 @@ first part says what is done:
 - Any other: decoding. A file that begins with `@` is one that an `enc` job wrote, as `@enc-cd-wv1.wv`.
 
 `bench.rs` goes into the program of each version for this; its parts are left out where a version lacks what they time.
+
+# Against FFmpeg, on real music
+
+`suite.py` times barfoo's decoders beside FFmpeg's, and what FFmpeg has no counterpart for (the encoders, WavPack with a
+correction file, Dolby Atmos) beside the version of barfoo that first did it. The speed tables in CLAUDE.md come from it.
+
+    tools/bench/ffmpeg.sh x86_64-linux          # once: the same FFmpeg for every device; arm64-v8a, armeabi-v7a too
+    tools/bench/suite.py build x86_64           # or arm64, arm32: the working tree and the first versions
+    tools/bench/suite.py time x86_64 here 2=zen4
+    tools/bench/suite.py time arm64 adb 1=small,8=large --tag phone
+    tools/bench/report.py phone.small phone.large --spread
+    tools/bench/report.py X3=phone.large A510=phone.small --markdown    # the tables of CLAUDE.md
+
+- The music is listed in `~/.config/barfoo/suite.tsv`: clip, subtrack, start, seconds, file. `choose.py` chose it from the
+  tracks in barfoo's playlists, up to five albums for each codec, size of sample, rate and number of channels, and cuts the clips into
+  `~/.local/share/barfoo-suite`. With a list there it only cuts those clips again. It needs `suite.py build x86_64 . --cut` first.
+- A clip is some seconds from the middle of a track (DSD: from its beginning), its packets as they are. WavPack files are made
+  from the clips with the official `wavpack`, but for a few real ones. All clips are real music.
+- Both decoders get the packets from memory, in one process, on one thread and one core, by turns. The best of at least two turns
+  counts, in cycles outside the kernel, or in time where those can't be counted. FFmpeg decodes DSD to DSD, not to PCM.
+- `same` at the end of a line: both gave the same samples. FLAC's MD5 is checked by neither.
+- Programs for ARM are static, so one runs on Android and on Linux. `suite.rs` goes into the program of each version, without the parts
+  between `//? file: text` and `//? end` that a version has no code for.
+- Windows: `ffmpeg.sh x86_64-windows` makes DLLs with import libraries. `FFMPEG_DIR` is that folder when barfoo is built there with
+  `suite.rs` in it (`suite.py source <folder>` writes each version's sources); then
+  `start /affinity <mask> /wait /b barfoo.exe suite run <jobs> <folder> 0.15`.
+- `speeds.tsv` is what `--spread` gave for the tables in CLAUDE.md: the middle of the clips, the range, and the multiple of real time.
