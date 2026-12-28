@@ -127,6 +127,22 @@ pub fn read_log() -> String {
     std::fs::read_to_string(log_path()).unwrap_or_default()
 }
 
+/// Where in a line of the log the folder of its file is, in bytes. None for the lines that
+/// say what went wrong, and where no folder is named.
+pub fn folder_in(line: &str) -> Option<std::ops::Range<usize>> {
+    const START: usize = "2026-12-12 21:04:05  ".len();
+    let time = line.as_bytes().get(..START)?;
+    if !time.iter().zip(b"0000-00-00 00:00:00  ").all(|(c, like)| if *like == b'0' { c.is_ascii_digit() } else { c == like }) {
+        return None;
+    }
+    let source = &line[START..];
+    // What `source` adds after the file's name has no separators in it.
+    let last = source.rfind(std::path::is_separator)?;
+    // The top folder is named with its separator: "/", "C:\".
+    let folder = [&source[..last], &source[..=last]].into_iter().find(|f| std::path::Path::new(f).has_root())?;
+    std::path::Path::new(folder).is_absolute().then(|| START..START + folder.len())
+}
+
 pub fn clear_log() -> std::io::Result<()> {
     match std::fs::remove_file(log_path()) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -141,6 +157,31 @@ mod tests {
         let m = super::early_end(17.8, 30.0, 20.0);
         assert!(m.starts_with("the audio ends at 0:00, 0:10 before the track should (0:10)"), "{m}");
         assert!(super::early_end(8.0, 217.0, 0.0).starts_with("the audio ends at 0:08, 3:29 before the track should (3:37)"));
+    }
+
+    #[test]
+    fn folders_in_the_log() {
+        let folder = |source: &str| {
+            let line = format!("2026-12-12 21:04:05  {source}");
+            super::folder_in(&line).map(|r| line[r].to_string())
+        };
+        #[cfg(not(windows))]
+        let cases = [("/m/Bjö · rk/a.iso · track 3 (stereo)", "/m/Bjö · rk"), ("/a.flac", "/")];
+        #[cfg(windows)]
+        let cases = [
+            (r"Z:\m\Bjö · rk\a.iso · track 3 (stereo)", r"Z:\m\Bjö · rk"),
+            (r"Z:\a.flac", r"Z:\"),
+            ("Z:/m/a.flac", "Z:/m"),
+            (r"\\nas\music\a\b.flac", r"\\nas\music\a"),
+        ];
+        for (source, is) in cases {
+            assert_eq!(folder(source).as_deref(), Some(is));
+        }
+        assert_eq!(folder("a.flac"), None);
+        assert_eq!(folder("smb://nas/music/a.flac"), None);
+        assert_eq!(super::folder_in("    not added: open /m/a.iso: Z:\\a\\b"), None);
+        assert_eq!(super::folder_in("    ééééééééééééééé/a"), None);
+        assert_eq!(super::folder_in(""), None);
     }
 
     #[test]

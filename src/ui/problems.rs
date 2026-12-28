@@ -50,6 +50,8 @@ impl Indicator {
 pub struct Tab {
     pub root: gtk::Box,
     view: gtk::TextView,
+    /// On the folders in the log, which open when clicked.
+    link: gtk::TextTag,
 }
 
 impl Tab {
@@ -68,7 +70,10 @@ impl Tab {
         let clear = gtk::Button::with_label("Clear log…");
         clear.set_halign(gtk::Align::Start);
         root.append(&clear);
-        let tab = Tab { root, view };
+        let link = gtk::TextTag::builder().underline(gtk::pango::Underline::Single).build();
+        view.buffer().tag_table().add(&link);
+        let tab = Tab { root, view, link };
+        tab.follow_links(win);
         let (me, w) = (tab.clone(), win.clone());
         clear.connect_clicked(move |_| me.clear(&w));
         tab
@@ -80,9 +85,68 @@ impl Tab {
         let text = if text.is_empty() { "No decode problems logged.".to_string() } else { text };
         let buf = self.view.buffer();
         buf.set_text(&text);
+        // A blue that can be read on the theme's background, told by its text.
+        let c = self.view.color();
+        let dark = c.red() + c.green() + c.blue() > 1.5;
+        self.link.set_foreground(Some(if dark { "#78aeed" } else { "#1b6acb" }));
+        // The buffer counts in characters.
+        let mut at = 0;
+        for line in text.split_inclusive('\n') {
+            if let Some(r) = crate::errlog::folder_in(line) {
+                let from = at + line[..r.start].chars().count() as i32;
+                let to = from + line[r].chars().count() as i32;
+                buf.apply_tag(&self.link, &buf.iter_at_offset(from), &buf.iter_at_offset(to));
+            }
+            at += line.chars().count() as i32;
+        }
         // Newest at the bottom: show it. (By a mark, which waits for the text to be laid out.)
         let end = buf.create_mark(None, &buf.end_iter(), false);
         self.view.scroll_to_mark(&end, 0.0, false, 0.0, 1.0);
+    }
+
+    /// The folder at a place in the view, if there is one.
+    fn folder_at(&self, x: f64, y: f64) -> Option<String> {
+        let (x, y) = self.view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+        let at = self.view.iter_at_location(x, y)?;
+        if !at.has_tag(&self.link) {
+            return None;
+        }
+        let (mut from, mut to) = (at, at);
+        if !from.starts_tag(Some(&self.link)) {
+            from.backward_to_tag_toggle(Some(&self.link));
+        }
+        to.forward_to_tag_toggle(Some(&self.link));
+        Some(self.view.buffer().text(&from, &to, true).to_string())
+    }
+
+    /// Open a folder that is clicked, and show a hand over it.
+    fn follow_links(&self, win: &gtk::Window) {
+        let click = gtk::GestureClick::builder().button(gtk::gdk::BUTTON_PRIMARY).build();
+        let (me, w) = (self.clone(), win.clone());
+        click.connect_released(move |_, _, x, y| {
+            // Marking text to copy isn't a click.
+            if me.view.buffer().has_selection() {
+                return;
+            }
+            let Some(folder) = me.folder_at(x, y) else { return };
+            let w = w.clone();
+            // Looked for on another thread: a network drive that is off takes long to say so.
+            gtk::glib::spawn_future_local(async move {
+                let f = folder.clone();
+                if gtk::gio::spawn_blocking(move || crate::vfs::is_dir(&f)).await.unwrap_or(false) {
+                    super::actions::show_folder(std::path::Path::new(&folder));
+                } else {
+                    gtk::AlertDialog::builder().message("The folder can't be opened").detail(format!("{folder} isn't there now.")).modal(true).build().show(Some(&w));
+                }
+            });
+        });
+        self.view.add_controller(click);
+        let motion = gtk::EventControllerMotion::new();
+        let me = self.clone();
+        motion.connect_motion(move |_, x, y| {
+            me.view.set_cursor_from_name(Some(if me.folder_at(x, y).is_some() { "pointer" } else { "text" }));
+        });
+        self.view.add_controller(motion);
     }
 
     fn clear(&self, win: &gtk::Window) {

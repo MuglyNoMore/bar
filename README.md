@@ -129,7 +129,7 @@ barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
 - **MP3 stream repair** removes junk and damaged frames, rebuilds the Xing/LAME header and seek
   table, and keeps tags byte for byte.
 - **Decode problem log**: damaged frames found during playback are logged next to the playlist
-  database, and shown in **Settings > Decode Problem Log**.
+  database, and shown in **Settings > Decode Problem Log**, where a click on a folder opens it.
 
 ## Remote control
 

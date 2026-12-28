@@ -362,10 +362,30 @@ pub fn send_to_playlist(ui: &Rc<Ui>) {
     win.present();
 }
 
+/// Start Explorer with an option and a path. It reads its own command line: the quotes go round
+/// the path only, and always, as a comma would end it. It knows only backslashes. No file name
+/// can hold a quote.
+#[cfg(windows)]
+fn explorer(option: &str, path: &str) {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    // Without its console (`leave_console`) barfoo has no valid handles to pass on, and nothing
+    // starts that is to have them.
+    let started = std::process::Command::new("explorer")
+        .raw_arg(format!("{option}\"{}\"", path.replace('/', "\\")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Err(e) = started {
+        eprintln!("barfoo: can't start Explorer: {e}");
+    }
+}
+
 /// Open a folder in the file manager.
 pub fn show_folder(dir: &Path) {
     #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    explorer("", &dir.to_string_lossy());
     #[cfg(not(windows))]
     let _ = gio::AppInfo::launch_default_for_uri(&gio::File::for_path(dir).uri(), gio::AppLaunchContext::NONE);
 }
@@ -373,11 +393,8 @@ pub fn show_folder(dir: &Path) {
 /// Show the file in Explorer, selected.
 #[cfg(windows)]
 pub fn open_folder(ui: &Rc<Ui>) {
-    use std::os::windows::process::CommandExt;
     let Some(t) = selected(ui).into_iter().next() else { return };
-    // Explorer reads its own command line: the quotes go round the path only, and it knows
-    // only backslashes. No file name can hold a quote.
-    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", t.path.replace('/', "\\"))).spawn();
+    explorer("/select,", &t.path);
 }
 
 /// Show the file in the file manager, selected (freedesktop FileManager1), or open its folder.
