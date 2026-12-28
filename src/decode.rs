@@ -2211,6 +2211,8 @@ mod tests {
         while d.next().unwrap().is_some() {}
         d.seek(1.0).unwrap();
         let c = d.next().unwrap().expect("audio after the seek");
+        // Windows deletes no file that is still open.
+        drop(d);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!((c.pos - 1.0).abs() < 0.1, "position after the seek: {}", c.pos);
     }
