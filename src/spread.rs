@@ -1,7 +1,9 @@
 //! One track's work shared out over several threads, for what a slow processor can't do in time on
-//! one core: playing and streaming ask for it, the converter has a track for each thread instead.
+//! one core: playing and streaming ask for it. The converter has a track for each thread instead, and
+//! lends the threads it has no tracks for to those that are unpacking DST.
 //! What comes out is the same with any number of threads.
 
+use std::cell::Cell;
 use std::sync::Mutex;
 
 /// More threads than this gain little: most work comes in as many parts as there are channels.
@@ -13,6 +15,20 @@ pub fn threads() -> usize {
         return 1;
     }
     std::thread::available_parallelism().map_or(1, |n| n.get()).min(MOST)
+}
+
+thread_local! {
+    static LENT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Let the track that is converted on this thread use so many threads, this one among them.
+pub fn lend(threads: usize) {
+    LENT.set(threads);
+}
+
+/// How many the track converted on this thread may use now. None where nothing is converted.
+pub fn lent() -> Option<usize> {
+    Some(LENT.get()).filter(|&n| n > 0)
 }
 
 /// Does `f` for each of `items`, on as many threads as there are `workers`, this one among them. Each

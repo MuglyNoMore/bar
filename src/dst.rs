@@ -703,10 +703,20 @@ impl DstFrames {
         }
     }
 
+    /// Use this many threads in any case: for the converter, which wants it done as fast as can be.
+    pub fn share(&mut self, threads: usize) {
+        if self.workers.len() != threads.max(1) {
+            self.workers.resize_with(threads.max(1), || Worker::new(self.channels, self.frame_len));
+        }
+    }
+
     /// How many frames to give `decode` for the best speed.
     pub fn at_once(&self) -> usize {
-        // Two for each thread, as they differ in how long they take.
-        if self.workers.len() > 1 { self.workers.len() * 2 } else { self.workers[0].decoders.len() }
+        match (self.workers.len(), self.workers[0].decoders.len()) {
+            // Two for each thread, as they differ in how long they take.
+            (threads, 1) if threads > 1 => threads * 2,
+            (threads, lot) => threads * lot,
+        }
     }
 
     pub fn frame_bytes(&self) -> usize {

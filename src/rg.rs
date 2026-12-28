@@ -220,9 +220,10 @@ pub enum Progress {
     Finished,
 }
 
-pub fn spawn(tracks: Vec<Track>, cancel: Arc<AtomicBool>) -> Receiver<Progress> {
+/// `threads`: how many at once, or else one for each core.
+pub fn spawn(tracks: Vec<Track>, threads: Option<usize>, cancel: Arc<AtomicBool>) -> Receiver<Progress> {
     let (tx, rx) = channel();
-    let threads = std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, 8).min(tracks.len().max(1));
+    let threads = threads.unwrap_or_else(crate::crew::cores).clamp(1, tracks.len().max(1));
     let tracks = Arc::new(tracks);
     let next = Arc::new(AtomicUsize::new(0));
     let running = Arc::new(AtomicUsize::new(threads));

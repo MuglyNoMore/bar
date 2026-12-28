@@ -540,7 +540,7 @@ pub fn replaygain(ui: &Rc<Ui>, mode: Mode) {
             glib::Propagation::Proceed
         });
     }
-    let rx = rg::spawn(tracks.clone(), cancel.clone());
+    let rx = rg::spawn(tracks.clone(), None, cancel.clone());
     let mut at = vec![0.0; n];
     let mut finished = false;
     let mut results: Vec<Option<Result<rg::Measure, String>>> = vec![None; n];

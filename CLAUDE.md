@@ -35,7 +35,7 @@ Write what is the case, without dates or history. Figures are for one thread.
   - Bit readers there load a word for each code: shifting 64 bits takes several instructions.
   - Run its tests with `qemu-arm-static` and small process numbers (`unshare --user --pid --fork`), each run with a `TMPDIR` of its own. FFmpeg's
     own MLP decoder is wrong there in one of `random_streams_as_ffmpeg`'s streams.
-- One thread per track in the converter, which runs a track per thread. Playback and streaming may use more (see Playback threads).
+- One thread per track in the converter, which runs a track per thread ([src/crew.rs](src/crew.rs) measures how many are fastest, each format against itself). Playback and streaming may use more (see Playback threads).
 - No closures with vector instructions in a hot loop unless timed: whether they are inlined changes with unrelated code.
 - On ARM ask `core` ([src/flac/cores.rs](src/flac/cores.rs)) which kind of core the thread is on, now and then: `A55`, `A510`, `A715`, `X3` or `Large` for
   all others, as the A76. What suits one kind slows another; `in_order` is true for the first two. Tests of code that differs run in `on_all_cores`. Phones change their clock: compare cycles there, not times.
@@ -349,9 +349,11 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
   that can take longer than the device's buffer lasts.
   `next` and `seek` wait for it. A seek must work after the end was decoded, as that is still to be heard.
 - Heavy work is shared out over up to four threads by `spread`, only where `Decoder::spread` or `DsfStream::spread` was called: by the engine and
-  the media server, never by the converter. What comes out must be the same with any number: `threads_change_nothing`, `dsd_threads_change_nothing`.
-- The setting `threaded` (Settings window, the app's Player settings, `BARFOO_THREADED=off`) keeps that work on one thread: `spread::threads` is then 1.
+  the media server. The converter lends spare threads to DST tracks only (`spread::lend`, `DstFrames::share`), also where AVX2 does eight frames at once. What comes out must be the same with any number: `threads_change_nothing`, `dsd_threads_change_nothing`.
+- The setting `threaded` (Settings > DSD, the app's Player settings, `BARFOO_THREADED=off`) keeps that work on one thread: `spread::threads` is then 1.
   On is the default. The thread that decodes ahead stays.
+- DSD is resampled once, from the DSD filter's rate (an eighth of DSD's) to that of the output: 176.4 kHz, the setting `dsd_rate` (Settings > DSD; only
+  `Stream::open`, so not DLNA or phones), or what the converter was asked for (`Decoder::open_dsd_at`, with 32 bits).
 - DSD to PCM ([src/dsdpcm.rs](src/dsdpcm.rs)) has a decoder and a resampler for each channel, whatever the number of threads. With more channels
   than threads the stretch is cut into parts, so that no thread is idle.
 - Where DSD is unpacked first, the next stretch is while the one before is converted (`convert_dsd`), as neither can use all threads all the time.

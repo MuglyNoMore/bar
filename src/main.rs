@@ -10,6 +10,7 @@ mod bluray;
 mod columns;
 mod config;
 mod convert;
+mod crew;
 mod cue;
 mod db;
 mod decode;
@@ -141,6 +142,8 @@ fn main() {
                     _ => convert::InputGain::Off,
                 },
                 prevent_clipping: std::env::var("BARFOO_GAIN_CLIP").is_err(),
+                // BARFOO_CONVERT_THREADS=<n>; else as many as turn out to be fastest.
+                threads: std::env::var("BARFOO_CONVERT_THREADS").ok().map(|n| n.parse().expect("threads")),
                 scan_output: match std::env::var("BARFOO_SCAN_OUTPUT").as_deref() {
                     Ok("tracks") => convert::OutputScan::Tracks,
                     Ok("albums") => convert::OutputScan::Albums,
@@ -158,7 +161,8 @@ fn main() {
                     convert::Progress::Done(i, r) => println!("{} -> {r:?}", tracks[i].path),
                     convert::Progress::Finished => break,
                     convert::Progress::Scanned(i, r) => println!("{} scan: {r:?}", tracks[i].path),
-                    convert::Progress::At(..) | convert::Progress::Scanning(_) => {}
+                    convert::Progress::Threads(n, Some(note)) => println!("{note} ({n} threads)"),
+                    convert::Progress::At(..) | convert::Progress::Threads(..) | convert::Progress::Left(_) | convert::Progress::Scanning(_) => {}
                 }
             }
         }

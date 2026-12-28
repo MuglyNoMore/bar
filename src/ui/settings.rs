@@ -1,9 +1,10 @@
-//! The Settings window (right-click > Settings), in tabs: library folders and outputs, which
+//! The Settings window (right-click > Settings), in tabs: library folders, outputs and DSD, which
 //! `config::save` keeps in the settings file, ISO Track Loading (`isoload`) and the decode
 //! problem log (`problems`).
 
 use super::Ui;
 use crate::config::{self, Settings};
+use crate::convert::RATES;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use gtk4 as gtk;
@@ -345,16 +346,6 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
     atmos.set_selected(crate::atmos::LAYOUTS.iter().position(|l| l.0 == current.atmos).map_or(0, |i| i as u32 + 1));
     root.append(&atmos);
 
-    // Threads.
-    root.append(&heading("DSD Threaded Playback"));
-    root.append(&note("Shares the heavy work of DSD out over up to four processor cores, for processors that are too slow for it on one. What is heard is the same either way. Other formats are always decoded on one core. A change is used from the next track."));
-    if let Some(n) = override_note("BARFOO_THREADED") {
-        root.append(&n);
-    }
-    let threaded = gtk::CheckButton::with_label("Use several cores");
-    threaded.set_active(!current.one_thread);
-    root.append(&threaded);
-
     // DLNA devices.
     root.append(&heading("DLNA devices"));
     root.append(&note("Network amplifiers, streamers and TVs. Search to find them: each one is then offered in the list of outputs. This takes effect at once."));
@@ -396,6 +387,26 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
             glib::ControlFlow::Break
         });
     });
+
+    // DSD.
+    let root = page(8);
+    tabs.append_page(&root, Some(&gtk::Label::new(Some("DSD"))));
+    root.append(&heading("DSD output sample rate"));
+    root.append(&note("The rate DSD (SACD, DSF, DFF and WavPack) is played at as PCM, on this computer's outputs. It is resampled once, straight to this rate. 352.8 kHz is what DSD64 is unpacked to, and isn't resampled. Choose a rate your device accepts. DLNA devices, phones and the converter don't use this setting. A change is used from the next track."));
+    let names: Vec<String> = std::iter::once("Automatic: 176.4 kHz (192 kHz for DSD of the 48 kHz family)".to_string()).chain(RATES.iter().map(|r| format!("{} kHz", *r as f64 / 1000.0))).collect();
+    let dsd_rate = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    dsd_rate.set_selected(RATES.iter().position(|r| *r == current.dsd_rate).map_or(0, |i| i as u32 + 1));
+    root.append(&dsd_rate);
+
+    // Threads.
+    root.append(&heading("DSD Threaded Playback"));
+    root.append(&note("Shares the heavy work of DSD out over up to four processor cores, for processors that are too slow for it on one. What is heard is the same either way. Other formats are always decoded on one core. A change is used from the next track."));
+    if let Some(n) = override_note("BARFOO_THREADED") {
+        root.append(&n);
+    }
+    let threaded = gtk::CheckButton::with_label("Use several cores");
+    threaded.set_active(!current.one_thread);
+    root.append(&threaded);
 
     let problems = super::problems::Tab::new(&win);
     let log_page = tabs.append_page(&problems.root, Some(&gtk::Label::new(Some("Decode Problem Log"))));
@@ -440,7 +451,8 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
                 i => ports[i as usize - 1].device.clone(),
             };
             let layout = (atmos.selected() as usize).checked_sub(1).map_or(String::new(), |i| crate::atmos::LAYOUTS[i].0.to_string());
-            let s = Settings { library: folders.folders.borrow().clone(), device: dev, atmos: layout, one_thread: !threaded.is_active(), ..config::settings() };
+            let rate = (dsd_rate.selected() as usize).checked_sub(1).map_or(0, |i| RATES[i]);
+            let s = Settings { library: folders.folders.borrow().clone(), device: dev, atmos: layout, one_thread: !threaded.is_active(), dsd_rate: rate, ..config::settings() };
             match config::save(&s) {
                 Ok(()) => {
                     iso.save(&ui);

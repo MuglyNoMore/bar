@@ -56,7 +56,8 @@ pub struct DsdPcm {
 }
 
 impl DsdPcm {
-    pub fn new(layout: Layout, channels: usize, rate: u32, out_rate: u32, gain: f64) -> Result<Self> {
+    /// `whole`: with all 32 bits, not 24.
+    pub fn new(layout: Layout, channels: usize, rate: u32, out_rate: u32, gain: f64, whole: bool) -> Result<Self> {
         let mono = ff::ChannelLayout::default(1);
         let id = if layout.lsb { ff::codec::Id::DSD_LSBF } else { ff::codec::Id::DSD_MSBF };
         let codec = ff::decoder::find(id).context("FFmpeg lacks a DSD decoder")?;
@@ -67,12 +68,15 @@ impl DsdPcm {
         let channel = || -> Result<Channel> {
             let mut ctx = ff::codec::context::Context::new_with_codec(codec);
             // SAFETY: the context is allocated and not opened yet; the frame has its format set.
-            let resampler = unsafe {
+            let mut resampler = unsafe {
                 let p = ctx.as_mut_ptr();
                 (*p).sample_rate = rate as i32;
                 ff::ffi::av_channel_layout_default(&mut (*p).ch_layout, 1);
                 if out_rate == rate { None } else { Some(Resampler::new(like.as_ptr(), out_rate, gain, false)?) }
             };
+            if let Some(r) = resampler.as_mut() {
+                r.whole = whole;
+            }
             Ok(Channel { dec: ctx.decoder().audio()?, frame: ff::frame::Audio::empty(), resampler, bytes: Vec::new(), out: Vec::new() })
         };
         let channels = (0..channels).map(|_| channel()).collect::<Result<Vec<_>>>()?;

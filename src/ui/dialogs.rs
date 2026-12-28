@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn window(ui: &Ui, title: &str, width: i32) -> gtk::Window {
     gtk::Window::builder().title(title).transient_for(&ui.win).modal(true).default_width(width).build()
@@ -178,6 +178,17 @@ pub fn convert(ui: &Rc<Ui>) {
     scan.set_tooltip_text(Some(
         "After converting, measure the new files and write ReplayGain tags into them, as the ReplayGain scan does.",
     ));
+    let most = crate::crew::logical().max(1);
+    let mut thread_names = vec!["Automatic".to_string()];
+    thread_names.extend((1..=most).map(|n| n.to_string()));
+    let threads = gtk::DropDown::from_strings(&thread_names.iter().map(String::as_str).collect::<Vec<_>>());
+    threads.set_selected(mem.num("threads", 0).min(most as u32));
+    threads.set_tooltip_text(Some(&format!(
+        "How many tracks are converted at once. Automatic begins with one for each of the {} cores, and measures \
+         while converting whether more threads (Hyper-Threading, SMT) are faster here. Either way it also measures \
+         whether keeping each thread to one core helps.",
+        crate::crew::cores()
+    )));
     let dest_kind = gtk::DropDown::from_strings(&["Specify folder", "Source track folder"]);
     dest_kind.set_selected(mem.num("dest", 0).min(1));
     let folder = gtk::Entry::new();
@@ -205,23 +216,24 @@ pub fn convert(ui: &Rc<Ui>) {
     row(&g, 8, "ReplayGain on input", &in_gain);
     g.attach(&clip, 1, 9, 2, 1);
     row(&g, 10, "ReplayGain scan of output", &scan);
-    g.attach(&gtk::Separator::new(gtk::Orientation::Horizontal), 0, 11, 3, 1);
-    row(&g, 12, "Output path", &dest_kind);
-    g.attach(&label("Folder"), 0, 13, 1, 1);
+    row(&g, 11, "Threads", &threads);
+    g.attach(&gtk::Separator::new(gtk::Orientation::Horizontal), 0, 12, 3, 1);
+    row(&g, 13, "Output path", &dest_kind);
+    g.attach(&label("Folder"), 0, 14, 1, 1);
     folder.set_hexpand(true);
-    g.attach(&folder, 1, 13, 1, 1);
-    g.attach(&choose, 2, 13, 1, 1);
-    row(&g, 14, "File name", &pattern);
-    g.attach(&label("Output files"), 0, 15, 1, 1);
-    g.attach(&preview_scroll, 1, 15, 2, 1);
-    row(&g, 16, "If a file exists", &exists);
+    g.attach(&folder, 1, 14, 1, 1);
+    g.attach(&choose, 2, 14, 1, 1);
+    row(&g, 15, "File name", &pattern);
+    g.attach(&label("Output files"), 0, 16, 1, 1);
+    g.attach(&preview_scroll, 1, 16, 2, 1);
+    row(&g, 17, "If a file exists", &exists);
     let note = label("Changed audio is worked on in 64-bit float and dithered (TPDF) when the bit depth goes down. \
                       MP3 and AAC take 24-bit input; MP3 is limited to stereo at 48 kHz, AAC to 96 kHz.");
     note.set_wrap(true);
     note.add_css_class("dim-label");
-    g.attach(&note, 0, 17, 3, 1);
+    g.attach(&note, 0, 18, 3, 1);
     let (bbox, cancel, go) = buttons("Convert");
-    g.attach(&bbox, 0, 18, 3, 1);
+    g.attach(&bbox, 0, 19, 3, 1);
     win.set_child(Some(&g));
 
     // Tags of every track, read in the background (they can be many, on the NAS).
@@ -230,6 +242,7 @@ pub fn convert(ui: &Rc<Ui>) {
         let (codec, quality, bits, rate, layout, downmix, dest_kind, folder, pattern, exists) =
             (codec.clone(), quality.clone(), bits.clone(), rate.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone(), pattern.clone(), exists.clone());
         let (in_gain, clip, scan) = (in_gain.clone(), clip.clone(), scan.clone());
+        let threads = threads.clone();
         let (hybrid, correction) = (hybrid.clone(), correction.clone());
         // A codec, bit depth, rate or layout beyond its list (none chosen) counts as the
         // list's first entry: FLAC, or "As source".
@@ -250,6 +263,7 @@ pub fn convert(ui: &Rc<Ui>) {
             input_gain: [InputGain::Off, InputGain::Track, InputGain::Album][in_gain.selected().min(2) as usize],
             prevent_clipping: clip.is_active(),
             scan_output: [OutputScan::Off, OutputScan::Tracks, OutputScan::Albums][scan.selected().min(2) as usize],
+            threads: Some(threads.selected() as usize).filter(|n| (1..=most).contains(n)),
         })
     };
     let refresh = {
@@ -338,6 +352,7 @@ pub fn convert(ui: &Rc<Ui>) {
         let (codec, quality, bits, rate, layout, downmix, dest_kind, folder, pattern, exists) =
             (codec.clone(), quality.clone(), bits.clone(), rate.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone(), pattern.clone(), exists.clone());
         let (in_gain, clip, scan) = (in_gain.clone(), clip.clone(), scan.clone());
+        let threads = threads.clone();
         let (hybrid, correction) = (hybrid.clone(), correction.clone());
         go.connect_clicked(move |_| {
             let s = settings();
@@ -360,11 +375,20 @@ pub fn convert(ui: &Rc<Ui>) {
             mem.set("in_gain", in_gain.selected());
             mem.set("clip", clip.is_active() as u32);
             mem.set("scan", scan.selected());
+            mem.set("threads", threads.selected());
             w.close();
             run_conversion(&ui, tracks.clone(), s);
         });
     }
     win.present();
+}
+
+/// The time of day in `seconds` from now, with the weekday when that isn't today.
+fn clock_in(seconds: f64) -> Option<String> {
+    let now = glib::DateTime::now_local().ok()?;
+    let then = now.add_seconds(seconds).ok()?;
+    let format = if now.ymd() == then.ymd() { "%H:%M" } else { "%a %H:%M" };
+    then.format(format).ok().map(|s| s.to_string())
 }
 
 fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
@@ -376,6 +400,7 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
     let status = label(&format!("Converting {n} track{}…", if n == 1 { "" } else { "s" }));
     let bar = gtk::ProgressBar::new();
     bar.set_show_text(true);
+    let times = label("Elapsed 0:00");
     let log = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).wrap_mode(gtk::WrapMode::WordChar).build();
     let scroll = gtk::ScrolledWindow::builder().child(&log).vexpand(true).hexpand(true).min_content_height(120).build();
     let bbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -390,12 +415,14 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
     bbox.append(&stop);
     g.attach(&status, 0, 0, 1, 1);
     g.attach(&bar, 0, 1, 1, 1);
-    g.attach(&scroll, 0, 2, 1, 1);
-    g.attach(&bbox, 0, 3, 1, 1);
+    g.attach(&times, 0, 2, 1, 1);
+    g.attach(&scroll, 0, 3, 1, 1);
+    g.attach(&bbox, 0, 4, 1, 1);
     win.set_child(Some(&g));
     win.present();
 
     let cancel = Arc::new(AtomicBool::new(false));
+    let started = Instant::now();
     let rx = convert::spawn(tracks.clone(), s.clone(), cancel.clone());
     let finished = Rc::new(Cell::new(false));
     {
@@ -449,6 +476,23 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
     let (mut ok, mut failed) = (0, 0);
     // The ReplayGain scan of the converted files, once it has started: how far.
     let mut scanning: Option<f64> = None;
+    let mut scan_started: Option<Instant> = None;
+    // About how long converting still takes, and when that was said.
+    let mut left_then: Option<(f64, Instant)> = None;
+    // The progress bar, and the seconds after which it was last moved.
+    let (mut bar_at, mut bar_moved) = (0.0f64, None::<f64>);
+    let mut threads = 0;
+    // How long the converting itself took, once it is over.
+    let mut converted: Option<Duration> = None;
+    // How many times as fast as playing: the audio converted so far over the time taken.
+    let lengths: Vec<f64> = tracks.iter().map(|t| crate::crew::seconds(t).max(0.0)).collect();
+    let mut bad = vec![false; n];
+    let speed = move |at: &[f64], bad: &[bool], took: Duration| {
+        let audio: f64 = lengths.iter().zip(at).zip(bad).filter(|(_, bad)| !**bad).map(|((l, f), _)| l * f).sum();
+        format!("{:.2}x", audio / took.as_secs_f64().max(0.001))
+    };
+    // The second that the times were last shown for.
+    let mut shown = 0;
     let append = {
         let log = log.clone();
         move |text: &str| {
@@ -474,10 +518,18 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
                         }
                         Err(e) => {
                             failed += 1;
+                            bad[i] = true;
                             append(&format!("✗ {name}: {e}"));
                         }
                     }
                 }
+                Progress::Threads(n, note) => {
+                    threads = n;
+                    if let Some(note) = note {
+                        append(&note);
+                    }
+                }
+                Progress::Left(s) => left_then = Some((s, Instant::now())),
                 Progress::Scanning(f) => scanning = Some(f),
                 Progress::Scanned(i, r) => {
                     scanning.get_or_insert(0.0);
@@ -498,6 +550,9 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
                         if cancelled { "Cancelled" } else { "Done" },
                         if ok + failed < n { format!(", {} not started", n - ok - failed) } else { String::new() }
                     ));
+                    let took = started.elapsed();
+                    let speed = speed(&at, &bad, converted.unwrap_or(took));
+                    times.set_text(&format!("Took {}  ·  Converted at {speed} real time", fmt_time(took.as_secs_f64())));
                     bar.set_fraction(1.0);
                     stop.set_label("Close");
                     open.set_visible(s.folder.is_some() && ok > 0);
@@ -511,9 +566,52 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
             bar.set_fraction(f);
             bar.set_text(Some(&format!("ReplayGain scan {:.0}%", f * 100.0)));
         } else {
-            let total: f64 = at.iter().sum::<f64>() / n as f64;
-            bar.set_fraction(total);
+            // By time, not by tracks: those differ in length and speed, and the last ones leave threads
+            // idle. Each step is the part of what is left that has gone by, so the bar never goes back
+            // when the estimate changes, and still arrives at the end in time.
+            let now = started.elapsed().as_secs_f64();
+            if let Some(left) = left_then.map(|(s, then)| s - then.elapsed().as_secs_f64()).filter(|_| now >= 3.0) {
+                let gone = now - bar_moved.unwrap_or(0.0);
+                bar_at += (1.0 - bar_at) * gone / (gone + left.max(1.0));
+                bar_moved = Some(now);
+            }
+            bar.set_fraction(bar_at.min(1.0));
             bar.set_text(Some(&format!("{} of {n} done", ok + failed)));
+        }
+        if converted.is_none() && (scanning.is_some() || ok + failed == n) {
+            converted = Some(started.elapsed());
+        }
+        let elapsed = started.elapsed();
+        if elapsed.as_secs() != shown {
+            shown = elapsed.as_secs();
+            // Not in the first seconds, when it would only be a wild guess.
+            let left = match scanning {
+                Some(f) => {
+                    let gone = scan_started.get_or_insert_with(Instant::now).elapsed().as_secs_f64();
+                    (gone >= 3.0 && f > 0.0).then(|| gone * (1.0 - f) / f)
+                }
+                None if shown >= 5 => left_then.map(|(s, then)| (s - then.elapsed().as_secs_f64()).max(0.0)),
+                None => None,
+            };
+            let speed = speed(&at, &bad, converted.unwrap_or(elapsed));
+            let mut text = format!("Elapsed {}  ·  {speed} real time", fmt_time(elapsed.as_secs_f64()));
+            if scanning.is_none() {
+                text += &format!("  ·  {threads} thread{}", if threads == 1 { "" } else { "s" });
+            }
+            if cancel.load(Ordering::Relaxed) {
+                text += "  ·  Stopping…";
+            } else if let Some(left) = left {
+                text += &format!("  ·  About {} left", fmt_time(left));
+                if let Some(clock) = clock_in(left) {
+                    text += &format!(", until {clock}");
+                }
+                if scanning.is_none() && s.scan_output != OutputScan::Off {
+                    text += ", then the ReplayGain scan";
+                }
+            } else {
+                text += "  ·  Estimating the time left…";
+            }
+            times.set_text(&text);
         }
         glib::ControlFlow::Continue
     });

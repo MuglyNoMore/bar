@@ -5,6 +5,7 @@
 //! float and quantised once at the end, with TPDF dither below 32 bits.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
+use crate::crew::{self, Crew, Worker};
 use crate::decode::{Decoder, PcmFormat};
 use crate::flac::encoder::{Config as FlacConfig, Encoder as FlacEncoder};
 use crate::lossy;
@@ -13,6 +14,7 @@ use crate::tags;
 use crate::titlefmt::{self, Fields};
 use crate::track::Track;
 use anyhow::{bail, Context, Result};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -133,6 +135,8 @@ pub struct Settings {
     /// Lower the input gain so the source's peak doesn't clip.
     pub prevent_clipping: bool,
     pub scan_output: OutputScan,
+    /// How many tracks at once. None: as many as turn out to be fastest.
+    pub threads: Option<usize>,
 }
 
 pub const DEFAULT_PATTERN: &str = "%album artist%/[%date% - ]%album%/[%discnumber%.]%tracknumber%. %title%";
@@ -142,6 +146,10 @@ pub enum Progress {
     At(usize, f64),
     /// Job index and the output file, or why it failed. `Ok` may carry a note.
     Done(usize, Result<(PathBuf, String), String>),
+    /// How many threads there are now, and what was found out about them.
+    Threads(usize, Option<String>),
+    /// The seconds that converting will still take, about.
+    Left(f64),
     /// The ReplayGain scan of the converted files, after the last one: how far (0 to 1).
     Scanning(f64),
     /// A converted file's scan: what was written to its tags, or why not.
@@ -162,7 +170,9 @@ pub fn output_path(t: &Track, fields: &Fields, s: &Settings) -> PathBuf {
 /// Convert `tracks` on background threads. Set `cancel` to stop.
 pub fn spawn(tracks: Vec<Track>, settings: Settings, cancel: Arc<AtomicBool>) -> Receiver<Progress> {
     let (tx, rx) = channel();
-    let threads = std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, 8).min(tracks.len().max(1));
+    let crew = Crew::new(&tracks, settings.threads);
+    let threads = crew.size;
+    let _ = tx.send(Progress::Threads(crew.threads(), None));
     let tracks = Arc::new(tracks);
     let next = Arc::new(AtomicUsize::new(0));
     let running = Arc::new(AtomicUsize::new(threads));
@@ -174,24 +184,42 @@ pub fn spawn(tracks: Vec<Track>, settings: Settings, cancel: Arc<AtomicBool>) ->
     for _ in 0..threads {
         let (tracks, next, running, tx, cancel, s, outputs, taken) =
             (tracks.clone(), next.clone(), running.clone(), tx.clone(), cancel.clone(), settings.clone(), outputs.clone(), taken.clone());
+        let crew = crew.clone();
         std::thread::spawn(move || {
-            loop {
+            let worker = RefCell::new(Worker::new(crew));
+            while worker.borrow_mut().enter(&cancel) {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 if i >= tracks.len() || cancel.load(Ordering::Relaxed) {
                     break;
                 }
+                worker.borrow_mut().begin(i);
                 let r = convert(&tracks[i], &s, &taken, &cancel, &|f| {
                     let _ = tx.send(Progress::At(i, f));
+                    let mut worker = worker.borrow_mut();
+                    let (change, left) = worker.progress(f);
+                    if let Some(c) = change {
+                        let _ = tx.send(Progress::Threads(c.threads, c.note));
+                    }
+                    if let Some(left) = left {
+                        let _ = tx.send(Progress::Left(left));
+                    }
+                    if f < 1.0 {
+                        worker.hold(&cancel);
+                    }
                 });
+                if r.is_err() {
+                    worker.borrow_mut().failed();
+                }
                 if let Ok((path, _)) = &r {
                     outputs.lock().unwrap()[i] = Some(path.clone());
                 }
                 let _ = tx.send(Progress::Done(i, r.map_err(|e| format!("{e:#}"))));
             }
+            drop(worker);
             if running.fetch_sub(1, Ordering::SeqCst) == 1 {
                 if s.scan_output != OutputScan::Off && !cancel.load(Ordering::Relaxed) {
                     let outputs = std::mem::take(&mut *outputs.lock().unwrap());
-                    scan_outputs(&outputs, s.scan_output, &cancel, &tx);
+                    scan_outputs(&outputs, s.scan_output, s.threads, &cancel, &tx);
                 }
                 let _ = tx.send(Progress::Finished);
             }
@@ -202,7 +230,7 @@ pub fn spawn(tracks: Vec<Track>, settings: Settings, cancel: Arc<AtomicBool>) ->
 
 /// Measure the converted files' loudness and write ReplayGain tags into them: track gain, and
 /// with `Albums` album gain for the files of each album (by tags). `outputs` is by job.
-fn scan_outputs(outputs: &[Option<PathBuf>], mode: OutputScan, cancel: &Arc<AtomicBool>, tx: &std::sync::mpsc::Sender<Progress>) {
+fn scan_outputs(outputs: &[Option<PathBuf>], mode: OutputScan, threads: Option<usize>, cancel: &Arc<AtomicBool>, tx: &std::sync::mpsc::Sender<Progress>) {
     // The converted files as tracks, and which job each is.
     let mut jobs = Vec::new();
     let mut tracks = Vec::new();
@@ -226,7 +254,7 @@ fn scan_outputs(outputs: &[Option<PathBuf>], mode: OutputScan, cancel: &Arc<Atom
         return;
     }
     let n = tracks.len();
-    let rx = crate::rg::spawn(tracks.clone(), cancel.clone());
+    let rx = crate::rg::spawn(tracks.clone(), threads, cancel.clone());
     let mut at = vec![0.0f64; n];
     let mut measured: Vec<Option<Result<crate::rg::Measure, String>>> = (0..n).map(|_| None).collect();
     let mut last = 0.0;
@@ -738,7 +766,7 @@ impl StreamKind {
         Settings {
             codec, quality, hybrid: None, bits: Some(16), rate, layout: Some(1), foobar_downmix: false, folder: None,
             pattern: String::new(), overwrite: false, input_gain: InputGain::Off, prevent_clipping: true,
-            scan_output: OutputScan::Off,
+            scan_output: OutputScan::Off, threads: None,
         }
     }
 
@@ -888,11 +916,12 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
     let part = PART.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{}.barfoo-part{part}.{}", out.file_stem().unwrap_or_default().to_string_lossy(), s.codec.ext()));
 
-    let duration = if t.end > t.start { t.end - t.start } else { t.duration }.max(0.001);
+    let duration = crew::seconds(t).max(0.001);
     let last = std::cell::Cell::new(0.0);
     let report = |seconds: f64| {
         let at = (seconds / duration).min(1.0);
-        if at - last.get() >= 0.01 {
+        // Often enough to measure the threads by it.
+        if at - last.get() >= 0.001 {
             progress(at);
             last.set(at);
         }
@@ -931,9 +960,13 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
     }
 
     let mut dec = Decoder::open(&t.path, t.subtrack)?;
+    let p = plan(&dec.fmt, s);
+    if dec.is_from_dsd() && p.rate != dec.fmt.rate {
+        // Straight to the rate wanted, not to 176.4 kHz first.
+        dec = Decoder::open_dsd_at(&t.path, t.subtrack, p.rate)?;
+    }
     dec.set_range(t.start, t.end)?;
     let fmt = dec.fmt.clone();
-    let p = plan(&fmt, s);
     let mut mix = match s.foobar_downmix {
         // foobar2000's own table where it has one (stereo, mono), its manner elsewhere.
         true => foobar_matrix(&fmt.chmap, &p.layout).unwrap_or_else(|| fold(&fmt.chmap, &p.layout, true)),
@@ -1061,7 +1094,7 @@ mod tests {
             let t = Track { path: source.to_string_lossy().into_owned(), title: "b".into(), duration: 1.13, ..Default::default() };
             let s = Settings {
                 codec: Codec::Flac, quality: 8, hybrid: None, bits: None, rate: None, layout: None, foobar_downmix: false, folder: Some(dir.join("out")),
-                pattern: "%title%".into(), overwrite: true, input_gain: InputGain::Off, prevent_clipping: true, scan_output: OutputScan::Off,
+                pattern: "%title%".into(), overwrite: true, input_gain: InputGain::Off, prevent_clipping: true, scan_output: OutputScan::Off, threads: None,
             };
             let (out, _) = convert(&t, &s, &Default::default(), &AtomicBool::new(false), &|_| {}).unwrap();
             let mut d = Decoder::open(&out.to_string_lossy(), 0).unwrap();
@@ -1120,7 +1153,7 @@ mod tests {
         for (codec, quality) in [(Codec::Mp3, 0), (Codec::Mp3, 5), (Codec::Aac, 1)] {
             let s = Settings {
                 codec, quality, hybrid: None, bits: None, rate: None, layout: None, foobar_downmix: false, folder: Some(dir.join("out")),
-                pattern: "%title%".into(), overwrite: true, input_gain: InputGain::Off, prevent_clipping: true, scan_output: OutputScan::Off,
+                pattern: "%title%".into(), overwrite: true, input_gain: InputGain::Off, prevent_clipping: true, scan_output: OutputScan::Off, threads: None,
             };
             let (out, notes) = convert(&t, &s, &Default::default(), &AtomicBool::new(false), &|_| {}).unwrap();
             assert_eq!(notes, "");

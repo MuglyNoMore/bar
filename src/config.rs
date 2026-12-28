@@ -92,6 +92,9 @@ pub struct Settings {
     pub atmos: String,
     /// Playing a track keeps to one thread, instead of sharing heavy work out over several.
     pub one_thread: bool,
+    /// The rate of the PCM made of DSD for this computer's outputs, one of `convert::RATES`. 0: 176.4 kHz, or
+    /// 192 kHz for the 48 kHz family.
+    pub dsd_rate: u32,
 }
 
 impl Settings {
@@ -105,6 +108,7 @@ impl Settings {
                 "dlna_renderer" => s.dlna_renderer = v,
                 "atmos" if crate::atmos::known(&v) => s.atmos = v,
                 "threaded" => s.one_thread = is_off(&v),
+                "dsd_rate" => s.dsd_rate = v.parse().ok().filter(|r| crate::convert::RATES.contains(r)).unwrap_or(0),
                 "nfs_export" if !v.is_empty() => s.nfs_exports.push(v),
                 // These end in a field that may be empty or end in a space (a password, a
                 // name): split as written, before anything is trimmed from the end.
@@ -146,6 +150,9 @@ impl Settings {
         }
         if self.one_thread {
             t += "threaded = off\n";
+        }
+        if self.dsd_rate != 0 {
+            t += &format!("dsd_rate = {}\n", self.dsd_rate);
         }
         // Ids and names come from the network: nothing in them may start a line of its own.
         let pair = |id: &str, name: &str| format!("{id} | {name}").replace(|c: char| c.is_control(), " ");
@@ -220,6 +227,11 @@ pub fn with_atmos<T>(layout: &str, f: impl FnOnce() -> T) -> T {
 /// Whether playing a track may use several threads.
 pub fn threaded() -> bool {
     overridden("BARFOO_THREADED").map_or_else(|| !settings().one_thread, |v| !is_off(&v))
+}
+
+/// The rate chosen for playing DSD as PCM, if there is one.
+pub fn dsd_rate() -> Option<u32> {
+    Some(settings().dsd_rate).filter(|r| *r != 0)
 }
 
 fn is_off(value: &str) -> bool {
@@ -362,7 +374,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())], nfs_exports: vec!["//nas/srv/music".into()], atmos: "7.1.4".into(), one_thread: true };
+        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())], nfs_exports: vec!["//nas/srv/music".into()], atmos: "7.1.4".into(), one_thread: true, dsd_rate: 192000 };
         assert_eq!(Settings::from_text(&s.to_text()), s);
         let odd = Settings { dlna_devices: vec![crate::dlna::Device { id: "a".into(), name: "b\ndevice = c".into() }], ..Default::default() };
         assert_eq!(Settings::from_text(&odd.to_text()).device, "");
@@ -379,6 +391,7 @@ mod tests {
         assert_eq!(Settings::from_text("atmos = 9.9\n").atmos, "");
         assert!(Settings::from_text("threaded = off\n").one_thread);
         assert!(!Settings::from_text("threaded = on\n").one_thread);
+        assert_eq!(Settings::from_text("dsd_rate = 12345\n").dsd_rate, 0);
     }
     #[test]
     fn expands_home() {

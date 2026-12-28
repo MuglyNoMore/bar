@@ -208,6 +208,9 @@ impl Dsd {
                 return Ok(None);
             }
             if self.ahead.is_empty() {
+                if let (Some(dst), Some(threads)) = (self.dst.as_mut(), crate::spread::lent()) {
+                    dst.share(threads);
+                }
                 // Several DST frames at once are faster.
                 let mut pieces = Vec::new();
                 let most = self.dst.as_ref().map_or(1, |d| d.at_once());

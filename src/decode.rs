@@ -40,6 +40,14 @@ impl PcmFormat {
     }
 }
 
+/// The PCM to make of DSD, instead of the usual.
+#[derive(Clone, Copy)]
+struct DsdAs {
+    rate: u32,
+    /// With all 32 bits, not 24.
+    whole: bool,
+}
+
 pub struct Chunk {
     /// Interleaved samples, left-justified in i32.
     pub data: Vec<i32>,
@@ -76,6 +84,8 @@ pub struct Resampler {
     gain: f64,
     /// TPDF dither state for the 24-bit output (PCM rate reduction only).
     dither: Option<u64>,
+    /// All 32 bits are kept, not 24, for the converter to reduce with dither at the end.
+    pub whole: bool,
 }
 unsafe impl Send for Resampler {}
 
@@ -129,7 +139,7 @@ impl Resampler {
             ff::ffi::swr_free(&mut swr);
             return Err(anyhow!("cannot set up sample rate conversion"));
         }
-        Ok(Resampler { swr, ch: (*f).ch_layout.nb_channels as usize, gain, dither: None })
+        Ok(Resampler { swr, ch: (*f).ch_layout.nb_channels as usize, gain, dither: None, whole: false })
     }
 
     /// Convert one decoded frame, or drain the filter tail when `f` is null.
@@ -142,6 +152,9 @@ impl Resampler {
         let got = ff::ffi::swr_convert(self.swr, &mut op as *mut *mut u8 as _, cap, input as _, n).max(0);
         out.truncate(got as usize * self.ch);
         let gain = self.gain;
+        if self.whole && gain == 1.0 {
+            return out;
+        }
         if let Some(state) = self.dither.as_mut() {
             for v in out.iter_mut() {
                 *v = tpdf24(*v, state);
@@ -387,6 +400,18 @@ impl Decoder {
         Self::open_limited(path, subtrack, None)
     }
 
+    /// Like `open`, for DSD: resampled only once, from the rate of the DSD filter (352.8 kHz for DSD64) to
+    /// `rate`, and with 32 bits.
+    pub fn open_dsd_at(path: &str, subtrack: u32, rate: u32) -> Result<Self> {
+        Self::open_plain(path, subtrack, None, Some(DsdAs { rate, whole: true }), None)
+            .inspect_err(|e| crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}")))
+    }
+
+    /// Whether it makes PCM of DSD, at a rate that `open_dsd_at` can choose.
+    pub fn is_from_dsd(&self) -> bool {
+        self.dsd.is_some()
+    }
+
     /// Like `open`, but PCM above `max_rate` is divided down by a whole number to fit under it
     /// (352.8 kHz becomes 176.4 kHz). Used for DLNA, where the renderer is silent above 192 kHz;
     /// HDMI playback never passes a limit.
@@ -398,16 +423,16 @@ impl Decoder {
     /// stream. With false the PCM is delivered untouched (a receiver fed bit-perfect PCM over
     /// HDMI can decode the DTS itself, and checksums need the raw samples).
     pub fn open_opts(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool) -> Result<Self> {
-        Self::open_from(path, subtrack, max_rate, unwrap_dts, None)
+        Self::open_from(path, subtrack, max_rate, None, unwrap_dts, None)
     }
 
     /// `open_opts`, from the file's input when it is already open (`open_input`).
-    fn open_from(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
-        Self::open_checked(path, subtrack, max_rate, unwrap_dts, input).inspect_err(|e| crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}")))
+    fn open_from(path: &str, subtrack: u32, max_rate: Option<u32>, dsd_as: Option<DsdAs>, unwrap_dts: bool, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
+        Self::open_checked(path, subtrack, max_rate, dsd_as, unwrap_dts, input).inspect_err(|e| crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}")))
     }
 
-    fn open_checked(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
-        let mut d = Self::open_plain(path, subtrack, max_rate, input)?;
+    fn open_checked(path: &str, subtrack: u32, max_rate: Option<u32>, dsd_as: Option<DsdAs>, unwrap_dts: bool, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
+        let mut d = Self::open_plain(path, subtrack, max_rate, dsd_as, input)?;
         let candidate = matches!(d.src, Source::File { bd: None, .. } | Source::Flac(_) | Source::WavPack(_))
             && d.resampler.is_none()
             && d.fmt.bits == 16
@@ -508,7 +533,7 @@ impl Decoder {
         Ok(w)
     }
 
-    fn open_plain(path: &str, subtrack: u32, max_rate: Option<u32>, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
+    fn open_plain(path: &str, subtrack: u32, max_rate: Option<u32>, dsd_as: Option<DsdAs>, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
         if input.is_none() && crate::flacsrc::is_flac(path) {
             if let Some(f) = Flac::open(path)? {
                 return Self::open_native(path, subtrack, max_rate, Source::Flac(f));
@@ -545,8 +570,8 @@ impl Decoder {
         let limited = |rate: u32| max_rate.map_or(rate, |m| under(rate, m));
         // DSD's conversion, at a rate in bytes a second.
         let from_dsd = |layout: Layout, rate: u32, channels: usize| -> Result<Option<Box<DsdPcm>>> {
-            let out = limited(if rate >= 352800 { dsd_pcm_rate(rate) } else { rate });
-            Ok(Some(Box::new(DsdPcm::new(layout, channels, rate, out, 10f64.powf(crate::config::DSD_GAIN_DB / 20.0))?)))
+            let out = dsd_as.map_or_else(|| limited(if rate >= 352800 { dsd_pcm_rate(rate) } else { rate }), |a| a.rate);
+            Ok(Some(Box::new(DsdPcm::new(layout, channels, rate, out, 10f64.powf(crate::config::DSD_GAIN_DB / 20.0), dsd_as.is_some_and(|a| a.whole))?)))
         };
         let mut dsd = None;
         let sacd = if is_iso(path) { sacd::Image::open(path).ok() } else { None };
@@ -713,7 +738,7 @@ impl Decoder {
             codec,
         };
         if let Some(dsd) = &d.dsd {
-            let bits = if dsd.out_rate == dsd.rate { 32 } else { 24 };
+            let bits = if dsd.out_rate == dsd.rate || dsd_as.is_some_and(|a| a.whole) { 32 } else { 24 };
             let chmap = layout.take().map(|l| l.0).unwrap_or_default();
             d.fmt = PcmFormat { rate: dsd.out_rate, channels: dsd.channels() as u16, bits, chmap, spdif: None };
         }
@@ -793,6 +818,27 @@ impl Decoder {
             Source::Sacd { own_dst: Some(dst), .. } | Source::DstFile { dst, .. } => dst.frames.spread(threads),
             Source::WavPackDsd(w) => w.spread(threads),
             _ => {}
+        }
+    }
+
+    /// As `spread`, but for DST in the converter: with the threads that it lends just now. Unpacking takes
+    /// most of the time, and goes on while what came before is converted.
+    fn use_lent(&mut self, dsd: &mut DsdPcm) {
+        let Some(threads) = crate::spread::lent() else { return };
+        let (Source::Sacd { own_dst: Some(dst), .. } | Source::DstFile { dst, .. }) = &mut self.src else { return };
+        let converting = if threads > 1 { (threads / 2).clamp(2, dsd.channels().max(2)) } else { 1 };
+        dsd.spread(converting);
+        dst.frames.share(if threads > 1 { threads.saturating_sub(converting).max(1) } else { 1 });
+    }
+
+    /// How many bytes of DSD to read and convert at once.
+    fn dsd_at_once(&self, dsd: &DsdPcm) -> usize {
+        match &self.src {
+            // All that is unpacked at once, so that unpacking and converting always go on together.
+            Source::Sacd { own_dst: Some(dst), .. } | Source::DstFile { dst, .. } if dsd.is_spread() && crate::spread::lent().is_some() => {
+                dsd.at_once().max(dst.frames.at_once() * dst.frames.frame_bytes())
+            }
+            _ => dsd.at_once(),
         }
     }
 
@@ -1035,12 +1081,13 @@ impl Decoder {
 
     /// Reads as much DSD as it is best to convert at once. Returns false at the end.
     fn pull_dsd(&mut self, dsd: &mut DsdPcm) -> Result<bool> {
+        self.use_lent(dsd);
         // It may have been read while what came before was converted.
         if dsd.packets.is_empty() {
             if let Some(e) = self.failed.take() {
                 return Err(e);
             }
-            dsd.packets = self.read_dsd(dsd.at_once(), dsd.bytes_per_second(), self.pos)?;
+            dsd.packets = self.read_dsd(self.dsd_at_once(dsd), dsd.bytes_per_second(), self.pos)?;
         }
         Ok(!dsd.packets.is_empty())
     }
@@ -1052,7 +1099,7 @@ impl Decoder {
         if !unpacks || !dsd.is_spread() {
             return dsd.convert();
         }
-        let (at_once, rate) = (dsd.at_once(), dsd.bytes_per_second());
+        let (at_once, rate) = (self.dsd_at_once(dsd), dsd.bytes_per_second());
         let next = self.pos + dsd.packets.iter().map(Vec::len).sum::<usize>() as f64 / rate;
         let (done, read) = std::thread::scope(|s| {
             let converting = std::thread::Builder::new().name("converting".into()).spawn_scoped(s, || dsd.convert());
@@ -1497,7 +1544,8 @@ impl Stream {
         };
         // A sink that decodes DTS gets DTS-CD rips as untouched PCM and unwraps them itself.
         let sink_does_dts = sink.iter().any(|c| c == "dts");
-        let mut d = Decoder::open_from(path, subtrack, None, !sink_does_dts, input)?;
+        let dsd_as = crate::config::dsd_rate().map(|rate| DsdAs { rate, whole: false });
+        let mut d = Decoder::open_from(path, subtrack, None, dsd_as, !sink_does_dts, input)?;
         d.set_range(track.start, track.end)?;
         Ok(Stream::Pcm(d))
     }
@@ -1674,7 +1722,7 @@ pub fn probe_disc(path: &str) -> Result<Vec<Track>> {
 /// decoded frame at the song `subtrack` names. None when that fails.
 fn stream_details(path: &str, subtrack: u32) -> Option<(u32, u16, u8, Option<bool>)> {
     // What the disc has, not what is made of it.
-    let mut d = crate::config::with_atmos("", || Decoder::open_plain(path, subtrack, None, None)).ok()?;
+    let mut d = crate::config::with_atmos("", || Decoder::open_plain(path, subtrack, None, None, None)).ok()?;
     let f = &d.fmt;
     let out = (f.rate > 0).then(|| (f.rate, f.channels, f.bits, Some(f.chmap.contains(&3))));
     // What it met getting there isn't a problem with playback.
@@ -1932,7 +1980,7 @@ fn probe_dvdv(path: &str) -> Result<Vec<Track>> {
     for (title, t) in titles.iter().enumerate() {
         for (si, a) in t.audio.iter().enumerate() {
             // What the disc says of a stream is often wrong: decode a frame.
-            let mut d = match Decoder::open_plain(path, dvdv::subtrack(t.number, si, 1), None, None) {
+            let mut d = match Decoder::open_plain(path, dvdv::subtrack(t.number, si, 1), None, None, None) {
                 Ok(d) => d,
                 Err(e) => {
                     failed.get_or_insert(e);

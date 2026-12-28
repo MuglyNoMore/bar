@@ -102,7 +102,7 @@ barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
   receiver as IEC 61937 bitstreams whenever the sink supports them. Otherwise they're decoded
   to PCM.
 - **DSD to PCM** at 176.4 kHz (or 192 kHz for the 48 kHz family), with no added gain, so it
-  never clips.
+  never clips. **Settings > DSD** has other rates for this computer's outputs. The converter goes straight to the output's sample rate, resampling only once.
 - **System output** through PipeWire, for when you want the desktop's own sink and volume, with
   ReplayGain applied on playback.
 
@@ -125,7 +125,8 @@ barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
 
 - **Converter** to FLAC, WavPack, MP3 or AAC, with optional remixing, resampling and bit-depth
   reduction. Audio you don't change stays bit-exact. Processing is done in 64-bit float, with
-  TPDF dither.
+  TPDF dither. Uses as many threads as it measures to be fastest, or as many as you set, and
+  shows its speed, the time left and when it will be done.
 - **MP3 stream repair** removes junk and damaged frames, rebuilds the Xing/LAME header and seek
   table, and keeps tags byte for byte.
 - **Decode problem log**: damaged frames found during playback are logged next to the playlist
