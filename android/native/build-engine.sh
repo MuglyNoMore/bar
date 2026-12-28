@@ -66,7 +66,9 @@ JNI=$REPO/android/app/src/$SET/jniLibs/$ABI
 rm -rf "$REPO/android/app/src/debug/jniLibs/$ABI"
 mkdir -p "$JNI"
 cp "target/$TARGET/$PROFILE/barfoo" "$JNI/libbarfoo.so"
-for l in avcodec avdevice avformat avutil avfilter swresample swscale; do
+# Discard obsolete libraries from earlier builds of this ABI.
+rm -f "$JNI/libavdevice.so" "$JNI/libavfilter.so" "$JNI/libswscale.so"
+for l in avcodec avformat avutil swresample; do
     cp "$DEPS/$ABI/lib/lib$l.so" "$JNI/"
 done
 echo "Engine in $JNI"

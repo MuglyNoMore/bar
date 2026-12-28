@@ -5,7 +5,7 @@ edition = "2021"
 description = "Bit-perfect audio player"
 
 [dependencies]
-ffmpeg-next = "9.1"
+ffmpeg-next = { version = "9.1", default-features = false, features = ["format", "software-resampling"] }
 rusqlite = "0.40"
 gtk4 = { version = "0.11", features = ["v4_12"], optional = true }
 walkdir = "2"

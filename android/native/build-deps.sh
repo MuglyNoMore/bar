@@ -24,7 +24,7 @@ SOXR=soxr-0.1.3-Source
 LAME=lame-4.1
 # What FFmpeg is and is built with: a change rebuilds it, and so does a new LAME. For a new version
 # of one of the others, delete its library in $OUT/lib first.
-FFMPEG_WITH="$FFMPEG libbluray libsoxr $LAME aac"
+FFMPEG_WITH="$FFMPEG libbluray libsoxr $LAME aac mp4 ogg"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in
@@ -124,9 +124,9 @@ PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" PKG_CONFIG_PATH= \
     --disable-programs --disable-doc --disable-network \
     --disable-encoders --disable-muxers --enable-muxer=spdif \
     --enable-libmp3lame --enable-encoder=libmp3lame --enable-encoder=aac \
-    --enable-muxer=mp3 --enable-muxer=ipod --enable-protocol=file \
+    --enable-muxer=mp3 --enable-muxer=ipod --enable-muxer=mp4 --enable-muxer=ogg --enable-protocol=file \
     --disable-hwaccels --disable-indevs --disable-outdevs --disable-filters \
-    --enable-filter=aresample --enable-filter=anull --enable-filter=abuffer --enable-filter=abuffersink \
+    --disable-avdevice --disable-avfilter --disable-swscale \
     --enable-libbluray --pkg-config=pkg-config --pkg-config-flags=--static --enable-libsoxr --extra-libs=-lm \
     --extra-cflags=-I../../../$ABI/include --extra-ldflags=-L../../../$ABI/lib \
     --disable-debug
