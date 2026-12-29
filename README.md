@@ -94,8 +94,14 @@ barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
 
 ## HDMI output
 
-- **Exclusive ALSA output.** barfoo opens the device directly, with no resampling, mixing or
+- **Exclusive ALSA output.** By default barfoo opens the device directly, with no resampling, mixing or
   software volume. It picks the HDMI output whose ELD advertises the most capability.
+- **Settings > Resampling** lets you choose a target PCM sample rate for local playback.
+  Keep the box ticked to leave lower rates unchanged, or clear it to upsample them.
+  For example, a 96 kHz target always reduces 192 kHz to 96 kHz. With the box ticked,
+  44.1 kHz stays at 44.1 kHz. Choose Original sample rate to disable the target.
+  SoX precision (16, 20, 24, 28 or 32 bits) applies to local PCM and DSD resampling.
+  The DSD tab controls the DSD output rate. Changes take effect when a track opens.
 - **Dolby Atmos without a receiver.** barfoo can render the Atmos objects in TrueHD itself, for
   headphones, stereo, 5.1, 7.1 or layouts with two or four height speakers up to 7.1.4, on every
   output and when converting. It is barfoo's own renderer, not Dolby's. Off by default: Settings >
@@ -205,7 +211,7 @@ barfoo has its own codecs, in Rust with assembly for x86-64 and ARM: FLAC and Wa
 and DSD) both ways, and decoders for DST, MLP, TrueHD with Atmos, and DTS-HD Master
 Audio. Barfoo reads DSF, DFF and uncompressed WAV and AIFF directly. Its DSD filter
 produces one PCM sample per byte. For sample rate changes Barfoo uses libsoxr directly
-when available, with FFmpeg as a fallback. The 28-bit Very High Quality setting controls
+when available, with FFmpeg as a fallback. The default 28-bit Very High Quality setting controls
 filter precision independently of the output bit depth. FFmpeg's libraries handle other formats
 including floating-point WavPack, and encode MP3 and AAC. Barfoo links [four FFmpeg libraries](FFMPEG.md). The
 `ffmpeg` program is only used to prepare some test and benchmark files. Online lookups use `curl`.

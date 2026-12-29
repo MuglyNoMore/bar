@@ -21,7 +21,7 @@ pub const PASSTHROUGH: bool = true;
 pub const DLNA_PORT: u16 = 8973;
 
 /// Highest PCM rate sent over DLNA. Faster material is divided down by a whole number to fit
-/// (a Sony TA-AN1000 is silent above 192 kHz). HDMI output is never resampled.
+/// (a Sony TA-AN1000 is silent above 192 kHz). Local playback has its own rate setting.
 pub const DLNA_MAX_RATE: u32 = 192_000;
 
 /// Over DLNA, send SACD ISO tracks, DST-compressed DFF files and DSD64 in WavPack as native DSD
@@ -68,6 +68,28 @@ pub fn path() -> PathBuf {
     config_home().join("barfoo/config")
 }
 
+/// Local playback only. Zero keeps the original PCM rate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Resampling {
+    pub rate: u32,
+    pub precision: u8,
+    pub keep_lower: bool,
+}
+
+pub const PRECISIONS: [u8; 5] = [16, 20, 24, 28, 32];
+
+impl Default for Resampling {
+    fn default() -> Self {
+        Self { rate: 0, precision: 28, keep_lower: true }
+    }
+}
+
+impl Resampling {
+    pub fn output_rate(self, source: u32) -> u32 {
+        if self.rate == 0 || self.keep_lower && source < self.rate { source } else { self.rate }
+    }
+}
+
 /// The machine-specific settings, as the Settings window edits them (before any environment
 /// variable overrides them).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -95,6 +117,7 @@ pub struct Settings {
     /// The rate of the PCM made of DSD for this computer's outputs, one of `convert::RATES`. 0: 176.4 kHz, or
     /// 192 kHz for the 48 kHz family.
     pub dsd_rate: u32,
+    pub resampling: Resampling,
 }
 
 impl Settings {
@@ -109,6 +132,9 @@ impl Settings {
                 "atmos" if crate::atmos::known(&v) => s.atmos = v,
                 "threaded" => s.one_thread = is_off(&v),
                 "dsd_rate" => s.dsd_rate = v.parse().ok().filter(|r| crate::convert::RATES.contains(r)).unwrap_or(0),
+                "resample_rate" => s.resampling.rate = v.parse().ok().filter(|r| crate::convert::RATES.contains(r)).unwrap_or(0),
+                "resample_precision" => s.resampling.precision = v.parse().ok().filter(|b| PRECISIONS.contains(b)).unwrap_or(28),
+                "resample_keep_lower" => s.resampling.keep_lower = !is_off(&v),
                 "nfs_export" if !v.is_empty() => s.nfs_exports.push(v),
                 // These end in a field that may be empty or end in a space (a password, a
                 // name): split as written, before anything is trimmed from the end.
@@ -153,6 +179,15 @@ impl Settings {
         }
         if self.dsd_rate != 0 {
             t += &format!("dsd_rate = {}\n", self.dsd_rate);
+        }
+        if self.resampling.rate != 0 {
+            t += &format!("resample_rate = {}\n", self.resampling.rate);
+        }
+        if self.resampling.precision != 28 {
+            t += &format!("resample_precision = {}\n", self.resampling.precision);
+        }
+        if !self.resampling.keep_lower {
+            t += "resample_keep_lower = off\n";
         }
         // Ids and names come from the network: nothing in them may start a line of its own.
         let pair = |id: &str, name: &str| format!("{id} | {name}").replace(|c: char| c.is_control(), " ");
@@ -227,11 +262,6 @@ pub fn with_atmos<T>(layout: &str, f: impl FnOnce() -> T) -> T {
 /// Whether playing a track may use several threads.
 pub fn threaded() -> bool {
     overridden("BARFOO_THREADED").map_or_else(|| !settings().one_thread, |v| !is_off(&v))
-}
-
-/// The rate chosen for playing DSD as PCM, if there is one.
-pub fn dsd_rate() -> Option<u32> {
-    Some(settings().dsd_rate).filter(|r| *r != 0)
 }
 
 fn is_off(value: &str) -> bool {
@@ -374,7 +404,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())], nfs_exports: vec!["//nas/srv/music".into()], atmos: "7.1.4".into(), one_thread: true, dsd_rate: 192000 };
+        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())], nfs_exports: vec!["//nas/srv/music".into()], atmos: "7.1.4".into(), one_thread: true, dsd_rate: 192000, resampling: Resampling { rate: 96000, precision: 32, keep_lower: false } };
         assert_eq!(Settings::from_text(&s.to_text()), s);
         let odd = Settings { dlna_devices: vec![crate::dlna::Device { id: "a".into(), name: "b\ndevice = c".into() }], ..Default::default() };
         assert_eq!(Settings::from_text(&odd.to_text()).device, "");
@@ -391,6 +421,7 @@ mod tests {
         assert_eq!(Settings::from_text("atmos = 9.9\n").atmos, "");
         assert!(Settings::from_text("threaded = off\n").one_thread);
         assert!(!Settings::from_text("threaded = on\n").one_thread);
+        assert_eq!(Settings::from_text("resample_rate = 12345\nresample_precision = 27\n").resampling, Resampling::default());
         assert_eq!(Settings::from_text("dsd_rate = 12345\n").dsd_rate, 0);
     }
     #[test]

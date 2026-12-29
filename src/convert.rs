@@ -536,7 +536,7 @@ enum RateConverter {
 
 impl RateConverter {
     fn new(ch: usize, from: u32, to: u32) -> Result<Self> {
-        match crate::soxr::Stream::double(ch, from, to) {
+        match crate::soxr::Stream::double(ch, from, to, 28) {
             Some(s) => Ok(Self::Sox(s)),
             None => Swr::new(ch, from, to).map(Self::Av),
         }
@@ -1038,7 +1038,7 @@ mod tests {
         crate::decode::init();
         let ch = 6;
         for (from, to) in [(96_000, 44_100), (44_100, 192_000)] {
-            let Some(mut direct) = crate::soxr::Stream::double(ch, from, to) else { return };
+            let Some(mut direct) = crate::soxr::Stream::double(ch, from, to, 28) else { return };
             let mut reference = Swr::new(ch, from, to).unwrap();
             let mut samples = vec![0.0; 12345 * ch];
             for (i, frame) in samples.chunks_exact_mut(ch).enumerate() {

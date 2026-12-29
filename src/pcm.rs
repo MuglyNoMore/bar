@@ -330,10 +330,18 @@ impl Reader {
         Self::open(path, false).filter(|p| !p.needs_float_resampling(max_rate))
     }
 
+    pub fn local(path: &str, options: crate::config::Resampling) -> Option<Self> {
+        if options.rate == 0 { return Self::playback(path, None); }
+        Self::open(path, false).filter(|p| !p.is_float() || options.output_rate(p.fmt.rate) == p.fmt.rate)
+    }
+
     // A rate change must see the original float samples before integer conversion.
     fn needs_float_resampling(&self, max_rate: Option<u32>) -> bool {
+        self.is_float() && (self.fmt.rate >= 352800 || max_rate.is_some_and(|max| self.fmt.rate > max))
+    }
+
+    fn is_float(&self) -> bool {
         matches!(self.sample, Sample::F32Le | Sample::F32Be | Sample::F64Le | Sample::F64Be)
-            && (self.fmt.rate >= 352800 || max_rate.is_some_and(|max| self.fmt.rate > max))
     }
 
     pub fn codec(&self) -> &'static str {

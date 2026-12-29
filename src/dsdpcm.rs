@@ -58,7 +58,7 @@ pub struct DsdPcm {
 
 impl DsdPcm {
     /// `whole`: with all 32 bits, not 24.
-    pub fn new(layout: Layout, channels: usize, rate: u32, out_rate: u32, gain: f64, whole: bool) -> Result<Self> {
+    pub fn new(layout: Layout, channels: usize, rate: u32, out_rate: u32, gain: f64, whole: bool, precision: u8) -> Result<Self> {
         if channels == 0 || rate == 0 || out_rate == 0 {
             return Err(anyhow!("DSD without channels or a rate"));
         }
@@ -72,7 +72,7 @@ impl DsdPcm {
                 None
             } else {
                 // SAFETY: the frame describes our mono, planar float samples.
-                let mut r = unsafe { Resampler::new(like.as_ptr(), out_rate, gain, false)? };
+                let mut r = unsafe { Resampler::new(like.as_ptr(), out_rate, gain, false, precision)? };
                 r.whole = whole;
                 Some(r)
             };
@@ -238,7 +238,7 @@ mod tests {
         for out_rate in [352_800, 176_400, 48_000] {
             let mut expected = None;
             for layout in [Layout::PLAIN, Layout { planar: true, lsb: false }, Layout { planar: false, lsb: true }, Layout { planar: true, lsb: true }] {
-                let mut d = DsdPcm::new(layout, channels, 352_800, out_rate, 1.0, true).unwrap();
+                let mut d = DsdPcm::new(layout, channels, 352_800, out_rate, 1.0, true, 28).unwrap();
                 for threads in [1, 4] {
                     d.spread(threads);
                     d.reset().unwrap();

@@ -83,7 +83,7 @@ Write what is the case, without dates or history. Figures are for one thread.
 | DVD-Video | Titles, chapters, streams and LPCM ([src/dvdv.rs](src/dvdv.rs)); refuses CSS | Decodes AC-3, DTS and MPEG |
 | Blu-ray | Playlists and chapters, with libbluray ([src/bluray.rs](src/bluray.rs)) | Demuxes |
 | DSD to PCM | [96-tap filter](src/dsdpcm/filter.rs), one float sample per DSD byte | Fallback resampling |
-| Sample rate changes | Direct [libsoxr](src/soxr.rs), 28-bit linear phase | Fallback and encoder sample formats |
+| Sample rate changes | Direct [libsoxr](src/soxr.rs), linear phase, 28-bit by default | Fallback and encoder sample formats |
 | DSD over DLNA | DSF made on the fly, 3.0 to 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
 | MP3 repair, ReplayGain | [src/mp3fix.rs](src/mp3fix.rs), [src/rg.rs](src/rg.rs) | Decodes |
 | MP3 and AAC encoding | Drives it, in the process ([src/lossy.rs](src/lossy.rs)) | `libmp3lame`, `aac` |
@@ -356,6 +356,9 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
   the media server. The converter lends spare threads to DST tracks only (`spread::lend`, `DstFrames::share`), also where AVX2 does eight frames at once. What comes out must be the same with any number: `threads_change_nothing`, `dsd_threads_change_nothing`.
 - The setting `threaded` (Settings > DSD, the app's Player settings, `BARFOO_THREADED=off`) keeps that work on one thread: `spread::threads` is then 1.
   On is the default. The thread that decodes ahead stays.
+- Settings > Resampling selects an optional local PCM target (`resample_rate`), whether lower rates pass through
+  (`resample_keep_lower`, on by default) and SoX precision for local PCM and DSD (`resample_precision`).
+  Check for DTS in PCM before resampling. Keep raw DTS and IEC 61937 passthrough intact.
 - DSD is resampled once, from the DSD filter's rate (an eighth of DSD's) to that of the output: 176.4 kHz, the setting `dsd_rate` (Settings > DSD; only
   `Stream::open`, so not DLNA or phones), or what the converter was asked for (`Decoder::open_dsd_at`, with 32 bits).
 - DSD to PCM ([src/dsdpcm.rs](src/dsdpcm.rs)) has a native filter and a resampler for each channel, whatever the number of threads. With more channels

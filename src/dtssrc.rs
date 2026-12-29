@@ -431,7 +431,7 @@ impl Dts {
                 None
             } else {
                 let like = crate::flacsrc::frame(&[], channels, f.rate);
-                Some(unsafe { Resampler::new(like.as_ptr(), self.fmt.rate, 1.0, false)? })
+                Some(unsafe { Resampler::new(like.as_ptr(), self.fmt.rate, 1.0, false, 28)? })
             };
             let weights = (*chmap != self.fmt.chmap).then(|| crate::convert::matrix(chmap, &self.fmt.chmap));
             self.converter = Some(Converter { from: f.clone(), weights, resampler });
