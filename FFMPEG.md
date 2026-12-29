@@ -59,6 +59,6 @@ ReplayGain scanning, device profiling, conversion, command-line probing, PCM ext
 ## Builds and further reductions
 
 - [Cargo](Cargo.toml) enables format (which includes codec). Only the test dependency enables software resampling. Device registration, filter graphs and video scaling are disabled.
-- [Android](android/native/build-deps.sh) builds the four libraries without programs. The [engine build](android/native/build-engine.sh) stages them beside Barfoo. [Windows](windows/setup-deps.ps1) requests the same components and [packages](windows/package.ps1) DLLs by following imports.
+- [Android](android/native/build-deps.sh) builds the four libraries without programs. The [engine build](android/native/build-engine.sh) stages three shared libraries beside Barfoo. [Windows](windows/setup-deps.ps1) installs libsoxr separately from FFmpeg. Barfoo imports the SoX DLL directly so the [packager](windows/package.ps1) includes it and its dependencies.
 - Removing libswresample code entirely would also require building FFmpeg without it and supplying another Opus decoder. Verify DSD, DST and WavPack fallback decoding before doing so.
 - Android and Windows link libbluray directly. [Barfoo supplies its own playlist stream](src/bluray.rs#L785), so neither package needs FFmpeg’s Blu-ray protocol. Android also avoids embedding a second copy of libbluray in libavformat.

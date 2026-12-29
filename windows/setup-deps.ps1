@@ -31,22 +31,22 @@ Copy-Item -Recurse "$PSScriptRoot\ports\mp3lame" $lame
 
 $triplet = 'x64-windows-release'
 # vcpkg install retains features. Drop older FFmpeg builds that included the
-# custom bluray feature before installing the stock port.
-$oldBluray = $false
+# custom bluray or soxr feature before installing the stock port.
+$oldFeatures = $false
 if (Test-Path "$root\vcpkg\status") {
     $installed = & "$vcpkg\vcpkg.exe" list ffmpeg --classic --x-install-root $root
     if ($LASTEXITCODE -ne 0) { throw "vcpkg failed ($LASTEXITCODE)" }
-    $oldBluray = $installed -match "^ffmpeg\[bluray\]:$triplet\s"
+    $oldFeatures = $installed -match "^ffmpeg\[(bluray|soxr)\]:$triplet\s"
 }
 $tools = "$root\$triplet\tools\ffmpeg\ffmpeg.exe"
 $header = "$root\$triplet\include\libavutil\ffversion.h"
-if ($oldBluray -or (Test-Path $tools) -or ((Test-Path $header) -and (Get-Content -Raw $header) -notmatch ('"n?' + [regex]::Escape($version) + '"'))) {
+if ($oldFeatures -or (Test-Path $tools) -or ((Test-Path $header) -and (Get-Content -Raw $header) -notmatch ('"n?' + [regex]::Escape($version) + '"'))) {
     & "$vcpkg\vcpkg.exe" remove "ffmpeg:$triplet" --classic --overlay-ports $overlay --x-install-root $root
     if ($LASTEXITCODE -ne 0) { throw "vcpkg failed ($LASTEXITCODE)" }
 }
-# --recurse below lets a changed feature list rebuild what is installed. Barfoo loads the soxr DLL directly and uses mp3lame through FFmpeg.
+# --recurse below lets a changed feature list rebuild what is installed. Barfoo links the soxr DLL directly and uses mp3lame through FFmpeg.
 # Keep swresample for FFmpeg's built-in Opus decoder.
-$packages = @('ffmpeg[core,avcodec,avformat,swresample,zlib,soxr,mp3lame]', 'libbluray')
+$packages = @('ffmpeg[core,avcodec,avformat,swresample,zlib,mp3lame]', 'soxr', 'libbluray')
 # pkgconf is how the GTK crates find the libraries.
 if (-not $DaemonOnly) { $packages += 'gtk', 'pkgconf' }
 & "$vcpkg\vcpkg.exe" install @packages `

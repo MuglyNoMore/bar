@@ -1,5 +1,5 @@
-//! Rate changes use libsoxr. Load it on demand on desktop, so playback at
-//! the source rate still works without it. Android links it statically.
+//! Rate changes use libsoxr. Linux loads it on demand. Windows ships
+//! the DLL alongside Barfoo and Android links it statically.
 use anyhow::{ensure, Context, Result};
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr};
 use std::marker::PhantomData;
@@ -33,34 +33,23 @@ macro_rules! api {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)+) => {
         struct Api {
             $($name: unsafe extern "C" fn($($ty),*) -> $ret,)+
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(windows, target_os = "android")))]
             _library: libloading::Library,
         }
 
-        #[cfg(target_os = "android")]
+        #[cfg(any(windows, target_os = "android"))]
         fn load() -> Option<Api> {
-            #[link(name = "soxr", kind = "static")]
+            #[cfg_attr(windows, link(name = "soxr"))]
+            #[cfg_attr(target_os = "android", link(name = "soxr", kind = "static"))]
             extern "C" { $(fn $name($($arg: $ty),*) -> $ret;)+ }
             Some(Api { $($name,)+ })
         }
 
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(windows, target_os = "android")))]
         fn load() -> Option<Api> {
-            #[cfg(windows)]
-            let path = std::env::current_exe().ok()?;
-            // windows/build.ps1 test runs in Cargo's deps folder before DLLs
-            // are staged beside the release executable.
-            #[cfg(all(windows, test))]
-            let path = std::env::var_os("FFMPEG_DIR")
-                .map(|dir| std::path::PathBuf::from(dir).join("bin/barfoo.exe")).unwrap_or(path);
-            #[cfg(windows)]
-            let names = ["soxr.dll", "libsoxr.dll", "libsoxr-0.dll", "soxr-0.dll"].map(|n| path.with_file_name(n));
-            #[cfg(not(windows))]
-            let names = ["libsoxr.so.0"];
-            // SAFETY: use the system ABI or a DLL beside the executable. Retain the
-            // library for the lifetime of all the function pointers.
+            // SAFETY: retain the library for the lifetime of all the function pointers.
             unsafe {
-                let library = names.iter().find_map(|n| libloading::Library::new(n).ok())?;
+                let library = libloading::Library::new("libsoxr.so.0").ok()?;
                 Some(Api {
                     $($name: *library.get(stringify!($name).as_bytes()).ok()?,)+
                     _library: library,
