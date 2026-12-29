@@ -671,6 +671,14 @@ pub fn write(t: &Track, changes: &Fields) -> Result<()> {
     mb.save()
 }
 
+/// Is this XML the one of the disc at `path`?
+pub fn belongs(xml: &Path, path: &str) -> bool {
+    let Ok(text) = crate::vfs::read_to_string(&xml.to_string_lossy()) else { return false };
+    let Ok(doc) = roxmltree::Document::parse(&text) else { return false };
+    let id = store_id(path);
+    doc.root_element().children().find(|n| n.has_tag_name("store")).is_some_and(|n| id.is_some_and(|id| n.attribute("id").is_some_and(|a| a.eq_ignore_ascii_case(&id))))
+}
+
 /// The id a disc's XML carries. None when the image can't be read.
 pub fn store_id(path: &str) -> Option<String> {
     is_iso(path).then(|| Disc::identity(path).ok()).flatten().map(|id| id.store_id.clone())

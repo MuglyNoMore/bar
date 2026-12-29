@@ -2,9 +2,10 @@
 //! line up with the files, then write the tags (and save the front cover when the folder has no
 //! picture).
 
-use super::actions::{batch, taggable};
+use super::actions::{batch_noted, taggable};
 use super::Ui;
 use crate::discogs as dg;
+use crate::fileops::{self, Step};
 use crate::musicbrainz::{self as mb, Candidate, FileInfo, Mapping, Release};
 use crate::tags;
 use crate::track::{fmt_time, Track};
@@ -14,7 +15,7 @@ use gtk::{gio, glib};
 use gtk4 as gtk;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, TryRecvError};
 use std::time::Duration;
@@ -23,6 +24,11 @@ use std::time::Duration;
 const SOURCE_SETTING: &str = "lookup.source";
 /// Settings key for the XML file last chosen.
 const XML_SETTING: &str = "lookup.xml";
+/// Settings keys for naming files from an XML file: whether to, and the patterns for files and for
+/// disc images.
+const RENAME_SETTING: &str = "lookup.rename";
+const NAME_SETTING: &str = "lookup.rename.file";
+const DISC_NAME_SETTING: &str = "lookup.rename.disc";
 
 /// How many of the best-fitting search results are read in full to compare track lengths.
 const CHECK: usize = 6;
@@ -170,6 +176,11 @@ struct Lookup {
     list: gtk::ListBox,
     status: gtk::Label,
     preview: gtk::TextView,
+    /// Name the files from an XML file's tags too, and how. The pattern is for disc images when
+    /// nothing else is selected.
+    rename: gtk::CheckButton,
+    pattern: gtk::Entry,
+    discs: bool,
     cover: gtk::CheckButton,
     cover_text: String,
     write: gtk::Button,
@@ -271,7 +282,9 @@ pub fn open(ui: &Rc<Ui>) {
     grid.attach(&id_e, 1, 5, 1, 1);
     grid.attach(&id_b, 2, 5, 1, 1);
     // Only the chosen source's rows show: its sign-in, or for an XML file the file to read.
+    let rename_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let show_source = {
+        let rename_row = rename_row.clone();
         let (cl, ce, tl, te, id) = (contact_l.clone(), contact_e.clone(), token_l.clone(), token_e.clone(), id_e.clone());
         let (xl, xe, xb) = (xml_l.clone(), xml_e.clone(), choose_b.clone());
         let (nl, ne) = (catno_l.clone(), catno_e.clone());
@@ -296,6 +309,7 @@ pub fn open(ui: &Rc<Ui>) {
             xl.set_visible(x);
             xe.set_visible(x);
             xb.set_visible(x);
+            rename_row.set_visible(x);
             search_rows.iter().for_each(|w| w.set_visible(!x));
             id.set_placeholder_text(Some(if dg { "https://www.discogs.com/release/…" } else { "https://musicbrainz.org/release/…" }));
         }
@@ -327,6 +341,26 @@ pub fn open(ui: &Rc<Ui>) {
     let prev_scroll = gtk::ScrolledWindow::builder().child(&preview).min_content_height(240).vexpand(true).build();
     prev_scroll.add_css_class("frame");
     root.append(&prev_scroll);
+
+    // Naming the files, from an XML file only. A disc image is one file, named after its album.
+    let nameable = tracks.iter().any(fileops::nameable);
+    let discs = nameable && tracks.iter().filter(|t| fileops::nameable(t)).all(fileops::on_image);
+    let rename = gtk::CheckButton::with_label(match (nameable, discs) {
+        (false, _) => "Rename the files too (cue sheets and disc folders can't be)",
+        (_, true) => "Rename the disc image too, from the XML's tags:",
+        _ => "Rename the files too, from the XML's tags:",
+    });
+    rename.set_tooltip_text(Some("The new names are shown in the preview. The file type stays, and a disc's tag XML is renamed with it."));
+    rename.set_sensitive(nameable);
+    rename.set_active(nameable && ui.db.borrow().setting(RENAME_SETTING).as_deref() == Some("1"));
+    let (key, usual) = if discs { (DISC_NAME_SETTING, fileops::DEFAULT_DISC) } else { (NAME_SETTING, fileops::DEFAULT_RENAME) };
+    let pattern = gtk::Entry::builder().text(ui.db.borrow().setting(key).filter(|p| !p.trim().is_empty()).as_deref().unwrap_or(usual)).hexpand(true).build();
+    pattern.set_tooltip_text(Some("%title%, %tracknumber%, %artist%, %album artist%, %album%, %date%... A part in [ ] is left out when its tag is missing."));
+    pattern.set_sensitive(rename.is_active());
+    pattern.set_visible(nameable);
+    rename_row.append(&rename);
+    rename_row.append(&pattern);
+    root.append(&rename_row);
 
     let cover_text = match bare_dirs.len() {
         0 => "Save the front cover (every folder already has a picture)".to_string(),
@@ -371,6 +405,9 @@ pub fn open(ui: &Rc<Ui>) {
         list,
         status,
         preview,
+        rename,
+        pattern,
+        discs,
         cover,
         cover_text,
         write,
@@ -458,6 +495,18 @@ pub fn open(ui: &Rc<Ui>) {
     {
         let lk2 = lk.clone();
         lk.in_order.connect_toggled(move |_| lk2.rearranged());
+    }
+    {
+        let lk2 = lk.clone();
+        lk.rename.connect_toggled(move |c| {
+            lk2.ui.db.borrow().set_setting(RENAME_SETTING, if c.is_active() { "1" } else { "0" });
+            lk2.pattern.set_sensitive(c.is_active());
+            lk2.rearranged();
+        });
+    }
+    {
+        let lk2 = lk.clone();
+        lk.pattern.connect_changed(move |_| lk2.rearranged());
     }
     for d in [&lk.first_file, &lk.first_track] {
         let lk2 = lk.clone();
@@ -821,6 +870,20 @@ impl Lookup {
         }
     }
 
+    /// The names the matched tracks' files get; empty unless that is wanted.
+    fn renames(&self, r: &Release, m: &Mapping) -> Vec<Step> {
+        if r.xml.is_empty() || !self.rename.is_active() {
+            return Vec::new();
+        }
+        // The disc is named by all of the XML's songs, whichever tracks are selected.
+        let songs: Vec<_> = r.media.iter().enumerate().flat_map(|(mi, med)| (0..med.tracks.len()).map(move |ti| mb::tags(r, mi, ti))).collect();
+        let disc = fileops::shared(&songs);
+        let fields = |t: &Track, mi, ti| if fileops::on_image(t) { disc.clone() } else { mb::tags(r, mi, ti) };
+        let items: Vec<_> = self.tracks.iter().zip(&m.pairs).filter_map(|(t, p)| p.map(|(mi, ti)| (t.clone(), fields(t, mi, ti)))).collect();
+        let typed = self.pattern.text();
+        fileops::plan_names(&items, if self.discs { fileops::DEFAULT_RENAME } else { &typed }, if self.discs { &typed } else { fileops::DEFAULT_DISC })
+    }
+
     fn show(&self, id: &str) {
         let rel = self.releases.borrow();
         let Some((r, auto)) = rel.get(id) else { return };
@@ -874,9 +937,23 @@ impl Lookup {
         } else if unmatched > 0 {
             text.push_str("Tick \"Match in order, even if not exact\" to name the others too.\n");
         }
+        let steps = self.renames(r, &m);
+        let named = steps.iter().filter(|s| s.dst.is_ok()).count();
+        if !steps.is_empty() {
+            text.push_str("\nNew file names\n");
+        }
+        for s in &steps {
+            let old = Path::new(&s.src).file_name().unwrap_or_default().to_string_lossy();
+            match &s.dst {
+                Ok(d) => text.push_str(&format!("{old}  →  {}\n", d.file_name().unwrap_or_default().to_string_lossy())),
+                Err(e) => text.push_str(&format!("{old}  →  (keeps its name: {e})\n")),
+            }
+        }
         self.preview.buffer().set_text(&text);
         self.write.set_sensitive(matched > 0);
-        self.write.set_label(&format!("Write tags to {matched} track{}", if matched == 1 { "" } else { "s" }));
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        let and = if named > 0 { format!(" and rename {named} file{}", s(named)) } else { String::new() };
+        self.write.set_label(&format!("Write tags to {matched} track{}{and}", s(matched)));
         self.cover.set_sensitive(r.has_front && !self.bare_dirs.is_empty());
         let none = "Save the front cover (there is none for this release)";
         self.cover.set_label(Some(if r.has_front { &self.cover_text } else { none }));
@@ -895,6 +972,10 @@ impl Lookup {
             }
         }
         let want_cover = self.cover.is_sensitive() && self.cover.is_active();
+        let steps = self.renames(&r, &m);
+        if !steps.is_empty() {
+            self.ui.db.borrow().set_setting(if self.discs { DISC_NAME_SETTING } else { NAME_SETTING }, self.pattern.text().trim());
+        }
         self.win.close();
         if want_cover {
             let (ui, dirs, rid) = (self.ui.clone(), self.bare_dirs.clone(), r.id.clone());
@@ -924,11 +1005,36 @@ impl Lookup {
                 },
             );
         }
-        batch(&self.ui, if !r.xml.is_empty() { "Writing tags from XML" } else if r.discogs { "Writing Discogs tags" } else { "Writing MusicBrainz tags" }, todo, move |i, t| {
-            let cur = tags::read_t(t)?;
-            let changes = new_tags[i].iter().filter(|(k, v)| cur.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
-            tags::write_t(t, &cur, &changes)
-        });
+        // Renamed first, so that the tags go to the file (or the XML) under its new name.
+        let ui = self.ui.clone();
+        let title = if !r.xml.is_empty() { "Writing tags from XML" } else if r.discogs { "Writing Discogs tags" } else { "Writing MusicBrainz tags" };
+        let write = move |mut todo: Vec<Track>, renamed: Vec<(String, Result<PathBuf, String>)>| {
+            let mut notes: HashMap<usize, String> = HashMap::new();
+            for (src, result) in renamed {
+                let Some(first) = todo.iter().position(|t| t.path == src) else { continue };
+                let note = match result {
+                    Ok(dst) => {
+                        let dst = dst.to_string_lossy().into_owned();
+                        let _ = ui.db.borrow().move_path(&src, &dst);
+                        ui.update_tracks(|t| (t.path == src).then(|| Track { path: dst.clone(), ..t.clone() }));
+                        todo.iter_mut().filter(|t| t.path == src).for_each(|t| t.path = dst.clone());
+                        format!("renamed from {}", Path::new(&src).file_name().unwrap_or_default().to_string_lossy())
+                    }
+                    Err(e) => format!("not renamed: {e}"),
+                };
+                notes.insert(first, note);
+            }
+            batch_noted(&ui, title, todo, move |i, t| {
+                let cur = tags::read_t(t)?;
+                let changes = new_tags[i].iter().filter(|(k, v)| cur.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+                tags::write_t(t, &cur, &changes)?;
+                Ok(notes.get(&i).cloned())
+            });
+        };
+        if steps.is_empty() {
+            return write(todo, Vec::new());
+        }
+        background(move || steps.iter().map(|s| (s.src.clone(), fileops::rename_tagged(s))).collect::<Vec<_>>(), move |done| write(todo, done));
     }
 }
 

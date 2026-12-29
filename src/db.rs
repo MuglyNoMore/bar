@@ -5,6 +5,7 @@ use crate::track::Track;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 
+const EMPTY_ON_CLOSE: &str = "ui.empty_on_close";
 /// "1" while a window is open.
 const WINDOW_OPEN: &str = "ui.window_open";
 
@@ -294,6 +295,19 @@ impl Db {
         Ok(())
     }
 
+    /// Are all playlists emptied when the window closes, ticked or not? Chosen in Settings; until then
+    /// yes on Windows (unless there is a file named keep-playlist beside the program) and no elsewhere.
+    pub fn empties_on_close(&self) -> bool {
+        match self.setting(EMPTY_ON_CLOSE).as_deref() {
+            Some(v) => v == "1",
+            None => cfg!(windows) && !std::env::current_exe().is_ok_and(|p| p.with_file_name("keep-playlist").exists()),
+        }
+    }
+
+    pub fn set_empties_on_close(&self, on: bool) {
+        self.set_setting(EMPTY_ON_CLOSE, if on { "1" } else { "0" });
+    }
+
     /// Is this playlist cleared when the window closes? Ticked in its tab's menu.
     pub fn clears_on_close(&self, playlist: i64) -> bool {
         self.conn.query_row("SELECT clear_on_close FROM playlists WHERE id=?1", [playlist], |r| r.get(0)).unwrap_or(false)
@@ -304,17 +318,18 @@ impl Db {
         Ok(())
     }
 
-    /// Take every track out of the playlists that are cleared on close, and forget how far down they were
+    /// Take every track out of the playlists that are cleared on close (all, if Settings says so), and forget how far down they were
     /// scrolled, and what was playing if it was in one: track ids are used again, so another track
     /// would answer to it.
     fn clear_ticked(&self) -> Result<()> {
         // Undone if it fails: left open, it would keep everything after it from being saved.
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute_batch(
-            "DELETE FROM tracks WHERE playlist_id IN (SELECT id FROM playlists WHERE clear_on_close);
-             DELETE FROM settings WHERE key IN (SELECT 'ui.scroll.' || id FROM playlists WHERE clear_on_close)
-                 OR (key='ui.resume' AND EXISTS (SELECT 1 FROM playlists WHERE clear_on_close AND value LIKE id || ':%'));",
-        )?;
+        let which = if self.empties_on_close() { "1" } else { "clear_on_close" };
+        tx.execute_batch(&format!(
+            "DELETE FROM tracks WHERE playlist_id IN (SELECT id FROM playlists WHERE {which});
+             DELETE FROM settings WHERE key IN (SELECT 'ui.scroll.' || id FROM playlists WHERE {which})
+                 OR (key='ui.resume' AND EXISTS (SELECT 1 FROM playlists WHERE {which} AND value LIKE id || ':%'));",
+        ))?;
         tx.commit()?;
         let _ = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         Ok(())
@@ -433,6 +448,8 @@ mod tests {
         let mut db = Db::open_at(&file).unwrap();
         let [kept, ticked] = ["x", "y"].map(|n| db.create_playlist(n).unwrap());
         assert!(!db.clears_on_close(kept) && !db.clears_on_close(ticked));
+        assert_eq!(db.empties_on_close(), cfg!(windows));
+        db.set_empties_on_close(false);
         db.set_clears_on_close(ticked, true).unwrap();
         // It is kept with the playlist.
         drop(db);
@@ -464,6 +481,10 @@ mod tests {
         add(&mut db, ticked);
         db.window_closes();
         assert_eq!((left(&db), db.setting("ui.resume").is_some()), ([(2, true), (1, true)], true));
+        // All of them, with no tick at all.
+        db.set_empties_on_close(true);
+        db.window_closes();
+        assert_eq!((left(&db), db.setting("ui.resume"), db.playlists().unwrap().len()), ([(0, false), (0, false)], None, 2));
         drop(db);
         for end in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{end}", file.display()));
