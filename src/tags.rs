@@ -1,8 +1,8 @@
 //! Reading and writing tags, with foobar2000's field names (`artist`, `album artist`,
 //! `tracknumber`, `totaltracks`, ...) as the common vocabulary. FLAC is edited by barfoo itself
 //! (`flac::metadata_edit`), and WavPack's APEv2 tag, MP3, MP4/M4A and Ogg/Opus with lofty (`edit`).
-//! FFmpeg handles other tag reads and rewrites files with the audio copied to move an MP4's
-//! index and strip MP4 tags. Ogg FLAC uses the native FLAC metadata editor.
+//! Ogg FLAC uses the native FLAC editor. MP4 index moves and tag stripping have a
+//! remux fallback for layouts the native atom editor cannot safely change.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::flac::format::BLOCK_PICTURE;
@@ -15,6 +15,7 @@ use std::path::Path;
 mod edit;
 mod remux;
 mod ogg;
+mod mp4;
 use remux::{remux, Edit};
 pub(crate) use edit::replace;
 

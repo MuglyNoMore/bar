@@ -370,7 +370,7 @@ mod tests {
             enc.finish().unwrap();
             let before = sound(path);
             if name.ends_with(".m4a") {
-                super::super::optimize(path, false).unwrap();
+                assert!(super::super::mp4::change(path, false).unwrap());
                 let bytes = std::fs::read(path).unwrap();
                 let at = |id: &[u8]| bytes.windows(4).position(|w| w == id).unwrap();
                 assert!(at(b"moov") < at(b"mdat"));

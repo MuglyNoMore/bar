@@ -16,8 +16,8 @@ Android and Windows use FFmpeg’s libopus wrapper with floating-point output. B
 
 | Operation | Formats and conditions | Source |
 |---|---|---|
-| Optimise or minimise file layout | M4A/MP4 moves the index to the front with `+faststart`. Barfoo restores MP4 metadata afterwards. | [optimize](src/tags.rs#L557) |
-| Remove all tags and pictures | M4A/MP4 including chapters | [remove_all](src/tags.rs) |
+| Optimise or minimise file layout | The [native MP4 editor](src/tags/mp4.rs) relocates progressive files. Fragmented files, offset overflow and unsupported layouts use the remuxer. | [optimize](src/tags.rs#L557) |
+| Remove all tags and pictures | MP4 with track references (including chapters) or unsupported layouts. Simple files use the native editor. | [remove_all](src/tags.rs) |
 
 [Ogg editing](src/tags/edit.rs) uses Lofty for Vorbis, Opus and Speex. [FLAC in Ogg](src/tags/ogg.rs) uses Barfoo’s FLAC metadata editor and ogg_pager. All four support stripping fields and pictures without FFmpeg. Ordinary MP3 and MP4 tag writes use Lofty. [MP3 tag removal](src/mp3fix.rs#L414) copies the audio region, including its Xing/LAME header. Tag reads can still need the libraries.
 

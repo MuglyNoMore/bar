@@ -551,7 +551,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 
 - Only the fields asked for change; what barfoo doesn't show stays, and so does the audio, byte for byte. FLAC is edited by
   `tags::edit_flac`; MP3, Ogg and MP4 with lofty ([src/tags/edit.rs](src/tags/edit.rs)); WavPack's APEv2 with lofty. [libavformat](src/tags/remux.rs) copies
-  packets for MP4 faststart and stripping MP4 tags. Ogg FLAC uses the native FLAC metadata editor. MP3 stripping copies the audio region.
+  packets when the native MP4 editor cannot relocate the index or strip tags. Ogg FLAC uses the native FLAC metadata editor. MP3 stripping copies the audio region.
 - Files are replaced by a finished copy (`tags::replace`), or FLAC changed in place when the padding allows. Links stay links.
 - Discs and formats without tags of their own use an XML beside the file ([src/metabase.rs](src/metabase.rs)).
 

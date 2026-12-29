@@ -10,6 +10,7 @@ pub(super) enum Edit {
 }
 
 pub(super) fn remux(path: &str, edit: Edit) -> Result<()> {
+    if super::mp4::change(path, matches!(edit, Edit::RemoveAll))? { return Ok(()); }
     let format = match ext(path).as_str() {
         "m4a" => "ipod",
         _ => "mp4",
