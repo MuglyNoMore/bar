@@ -120,8 +120,8 @@ fn read_fields(path: &str, count_pictures: bool) -> Result<(Fields, usize)> {
         (w.text(true), w.pictures().count())
     } else if let Some(p) = crate::pcm::Reader::probe(path) {
         (p.tags, 0)
-    } else if crate::dsdfile::Reader::probe(path).is_some() {
-        (Vec::new(), 0)
+    } else if let Some(d) = dsd_info(path, count_pictures) {
+        (d.text, d.pictures.len())
     } else {
         fallback_wv = ext(path) == "wv";
         let (ictx, idx) = crate::decode::open_input(path)?;
@@ -425,6 +425,47 @@ impl WavPackInfo {
     }
 }
 
+pub(crate) struct DsdInfo {
+    pub reader: crate::dsdfile::Reader,
+    pub text: Vec<(String, String)>,
+    pictures: Vec<lofty::picture::Picture>,
+}
+
+/// Use the same ID3 frame names as the MP3 editor. The playlist probe expects
+/// the container names for track, disc and album artist.
+pub(crate) fn dsd_info(path: &str, pictures: bool) -> Option<DsdInfo> {
+    use lofty::id3::v2::Frame;
+    let (reader, bytes) = crate::dsdfile::Reader::probe(path)?;
+    let tag = edit::parse_id3(bytes, pictures).ok()?;
+    let mut info = DsdInfo { reader, text: Vec::new(), pictures: Vec::new() };
+    if let Some(genres) = tag.genres() {
+        info.text.push(("genre".into(), genres.collect::<Vec<_>>().join("; ")));
+    }
+    for frame in tag {
+        let key = edit::field_of(&frame);
+        let value = match frame {
+            Frame::Picture(p) => {
+                info.pictures.push(p.picture.into_owned());
+                continue;
+            }
+            Frame::Text(t) if key != "genre" => t.value.into_owned(),
+            Frame::UserText(t) => t.content.into_owned(),
+            Frame::Timestamp(t) => t.timestamp.to_string(),
+            Frame::Comment(c) => c.content.into_owned(),
+            Frame::UnsynchronizedText(t) => t.content.into_owned(),
+            _ => continue,
+        };
+        let name = match key.as_str() {
+            "tracknumber" => "track".into(),
+            "discnumber" => "disc".into(),
+            "album artist" => "album_artist".into(),
+            _ => key,
+        };
+        info.text.push((name, value.trim_end_matches('\0').replace('\0', "; ")));
+    }
+    Some(info)
+}
+
 /// Use the same file for the audio header and trailing APEv2 tag. Playlist scans skip artwork.
 pub(crate) fn wavpack_info(path: &str, pictures: bool) -> Option<WavPackInfo> {
     use lofty::{config::ParseOptions, file::AudioFile};
@@ -573,11 +614,14 @@ pub fn has_picture(path: &str) -> bool {
     if let Some(w) = wavpack_info(path, true) {
         return w.pictures().next().is_some();
     }
+    if let Some(d) = dsd_info(path, true) {
+        return !d.pictures.is_empty();
+    }
     ff_input(path).is_some_and(|ictx| ictx.streams().any(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)))
 }
 
 fn ff_input(path: &str) -> Option<ffmpeg_next::format::context::Input> {
-    if crate::pcm::Reader::probe(path).is_some() || crate::dsdfile::Reader::probe(path).is_some() { return None; }
+    if crate::pcm::Reader::probe(path).is_some() { return None; }
     ffmpeg_next::format::input(&path).ok()
 }
 
@@ -636,6 +680,10 @@ pub fn embedded_cover(path: &str) -> Result<Option<(Vec<u8>, &'static str)>> {
     } else if let Some(w) = wavpack_info(path, true) {
         let Some((_, bytes)) = w.pictures().min_by_key(|(front, _)| !front) else { return Ok(None) };
         (bytes.to_vec(), String::new())
+    } else if let Some(d) = dsd_info(path, true) {
+        let Some(pic) = d.pictures.into_iter().min_by_key(|p| p.pic_type() != lofty::picture::PictureType::CoverFront) else { return Ok(None) };
+        let mime = pic.mime_type().map_or("", |m| m.as_str()).to_string();
+        (pic.into_data(), mime)
     } else {
         let Some(ictx) = ff_input(path) else { return Ok(None) };
         let pictures: Vec<_> = ictx.streams().filter(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)).collect();

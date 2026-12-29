@@ -74,7 +74,7 @@ Write what is the case, without dates or history. Figures are for one thread.
 | WAV and AIFF | PCM playback, seeking, basic tags ([src/pcm.rs](src/pcm.rs)) | Compressed or unsupported variants, richer tags, decoding float PCM for rate changes |
 | FLAC | Decoder, encoder, tags ([src/flac](src/flac/mod.rs), [src/flacsrc.rs](src/flacsrc.rs)) | Takes Ogg, Matroska and MP4 apart |
 | WavPack | Integer PCM, lossless and hybrid, and DSD, both ways. Native [probe](src/wavpack/mod.rs) and [APEv2 tags and covers](src/tags.rs) with Lofty | Float decoding and fallback probes |
-| DSF and DFF | Playback, lossless conversion, seeking and untagged probes ([src/dsdfile.rs](src/dsdfile.rs)) | Embedded tags and unsupported variants |
+| DSF and DFF | Playback, lossless conversion, seeking and probes ([src/dsdfile.rs](src/dsdfile.rs)). ID3v2 text and pictures via Lofty | Unsupported layouts and tag fallback |
 | DST | Decoder, for SACD and DFF ([src/dst.rs](src/dst.rs)) | Only with `BARFOO_FFMPEG_DST`, and beyond 6 channels |
 | MLP, TrueHD | Decoder ([src/mlp](src/mlp/mod.rs), [src/mlpsrc.rs](src/mlpsrc.rs)) | Cuts streams into access units |
 | Dolby Atmos in TrueHD | Objects, metadata, renderer ([src/mlp/objects.rs](src/mlp/objects.rs), [src/atmos](src/atmos/mod.rs)) | None |

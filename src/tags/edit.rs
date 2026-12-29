@@ -60,7 +60,7 @@ const PLAIN_FRAMES: &[&str] = &[
 ];
 
 /// The field a frame is shown as; empty for one that isn't text.
-fn field_of(frame: &Frame) -> String {
+pub(super) fn field_of(frame: &Frame) -> String {
     let spoken = |kind: &str, description: &str, language: [u8; 3]| {
         let dash = if description.is_empty() { "" } else { "-" };
         field_name(&format!("{kind}-{description}{dash}{}", String::from_utf8_lossy(&language)))
@@ -98,13 +98,18 @@ fn set_frame(tag: &mut Id3v2Tag, field: &str, value: &str) {
 /// An MP3's ID3v2 tag, from the file's bytes.
 fn id3v2(d: &[u8]) -> Result<Id3v2Tag> {
     // Without the audio, whose damage is no concern here.
-    let mut head = d[..crate::mp3fix::audio_region(d).0].to_vec();
+    parse_id3(d[..crate::mp3fix::audio_region(d).0].to_vec(), true)
+}
+
+/// Lofty's MPEG reader also accepts an isolated ID3 tag with trailing padding.
+pub(super) fn parse_id3(mut head: Vec<u8>, pictures: bool) -> Result<Id3v2Tag> {
     if head.is_empty() {
         return Ok(Id3v2Tag::new());
     }
     head.resize(head.len() + 1024, 0);
-    let read = lofty::mpeg::MpegFile::read_from(&mut std::io::Cursor::new(head), ParseOptions::new().read_properties(false)).context("read ID3v2 tags")?;
-    Ok(read.id3v2().cloned().unwrap_or_default())
+    let opts = ParseOptions::new().read_properties(false).read_cover_art(pictures);
+    let mut read = lofty::mpeg::MpegFile::read_from(&mut std::io::Cursor::new(head), opts).context("read ID3v2 tags")?;
+    Ok(read.remove_id3v2().unwrap_or_default())
 }
 
 /// The fields that hold several values in an MP3, joined by "; ": FFmpeg gives only the first.

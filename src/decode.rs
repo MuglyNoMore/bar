@@ -1853,7 +1853,7 @@ pub fn probe_file(path: &str) -> Result<Vec<Track>> {
     let mut tags: HashMap<String, String> = HashMap::new();
     let flac = if crate::flacsrc::is_flac(path) { crate::flacsrc::info(path)? } else { None };
     let pcm = crate::pcm::Reader::probe(path);
-    let dsd = crate::dsdfile::Reader::probe(path);
+    let dsd = crate::tags::dsd_info(path, false);
     let wv = crate::tags::wavpack_info(path, false);
     let input = if flac.is_none() && pcm.is_none() && dsd.is_none() && wv.is_none() { Some(open_input(path)) } else { None };
     // Last resort for damaged files with unnamed channels that FFmpeg refuses.
@@ -1867,7 +1867,9 @@ pub fn probe_file(path: &str) -> Result<Vec<Track>> {
         let kbps = if duration > 0.0 { size as f64 * 8.0 / duration / 1000.0 } else { 0.0 };
         (duration, kbps as u32)
     };
-    let (codec, rate, channels, bits, duration, bitrate) = if let Some(f) = dsd {
+    let (codec, rate, channels, bits, duration, bitrate) = if let Some(d) = dsd {
+        tags.extend(d.text);
+        let f = d.reader;
         let (duration, kbps) = timing(f.container_duration());
         (f.codec().to_string(), f.rate, f.chmap.len() as u16, if f.packed() { 0 } else { 8 }, duration, kbps)
     } else if let Some(p) = pcm {

@@ -365,6 +365,112 @@ mod tests {
         assert!(all == data);
     }
 
+    // One-pixel PNGs so both readers see real images, with the back cover first.
+    const BACK: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x00\x00\x00\x00:~\x9bU\x00\x00\x00\nIDATx\x9cc`\x00\x00\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82";
+    const FRONT: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x00\x00\x00\x00:~\x9bU\x00\x00\x00\nIDATx\x9cc\xf8\x0f\x00\x01\x01\x01\x00\xb18\xf6\x14\x00\x00\x00\x00IEND\xaeB`\x82";
+
+    fn id3(version: u8) -> Vec<u8> {
+        fn size(n: usize) -> [u8; 4] {
+            [21, 14, 7, 0].map(|shift| ((n >> shift) & 127) as u8)
+        }
+        let mut body = Vec::new();
+        let mut frame = |id: &[u8; 4], data: &[u8]| {
+            body.extend(id);
+            body.extend(if version == 4 { size(data.len()) } else { (data.len() as u32).to_be_bytes() });
+            body.extend([0, 0]);
+            body.extend(data);
+        };
+        frame(b"TIT2", b"\0Caf\xe9");
+        frame(b"TPE1", b"\0Artist");
+        frame(b"TPE2", b"\0Various");
+        frame(b"TRCK", b"\x003/12");
+        frame(b"TPOS", b"\x002/4");
+        frame(b"TCON", b"\0Jazz");
+        frame(if version == 3 { b"TYER" } else { b"TDRC" }, b"\x002024");
+        frame(b"COMM", b"\0eng\0Notes");
+        frame(b"TXXX", b"\0LABEL\0Example");
+        frame(b"TXXX", b"\0REPLAYGAIN_TRACK_GAIN\0-2.5 dB");
+        frame(b"APIC", &[&b"\0image/png\0\x04back\0"[..], BACK].concat());
+        frame(b"APIC", &[&b"\0image/png\0\x03front\0"[..], FRONT].concat());
+        // Exceed the old limit for a DFF property chunk.
+        body.resize(70001, 0);
+        [&b"ID3"[..], &[version, 0, 0], &size(body.len()), &body].concat()
+    }
+
+    fn check_id3(file: &Temp, ffmpeg_reads_tag: bool) {
+        crate::decode::init();
+        let path = file.0.to_str().unwrap();
+        let native = crate::tags::dsd_info(path, false).expect("native ID3 probe");
+        let track = crate::decode::probe_file(path).unwrap().remove(0);
+        assert_eq!(track.title, "Café");
+        assert_eq!(track.artist, "Artist");
+        assert_eq!(track.album_artist, "Various");
+        assert_eq!(track.track_no, "3/12");
+        assert_eq!(track.disc, "2");
+        assert_eq!(track.year, "2024");
+        assert_eq!(track.comment, "Notes");
+        assert_eq!(track.genre, "Jazz");
+        assert_eq!(track.track_gain, "-2.5 dB");
+        let (fields, pictures) = crate::tags::read_with_pictures(path).unwrap();
+        assert_eq!(fields["tracknumber"], "3");
+        assert_eq!(fields["totaltracks"], "12");
+        assert_eq!(fields["totaldiscs"], "4");
+        let properties = crate::tags::read_t(&track).unwrap();
+        assert_eq!(properties["label"], "Example");
+        assert_eq!(properties["totaltracks"], "12");
+        assert_eq!(fields, crate::tags::read(path).unwrap());
+        assert_eq!(pictures, 2);
+        assert!(crate::tags::has_picture(path));
+        let (cover, ext) = crate::tags::embedded_cover(path).unwrap().unwrap();
+        assert_eq!(ext, "png");
+        assert_eq!(cover, FRONT);
+        assert_eq!(track.rate, native.reader.rate);
+        // Where FFmpeg recognises the tag, compare the shared dictionary fields.
+        let (ctx, _) = crate::decode::open_input(path).unwrap();
+        if ffmpeg_reads_tag {
+            assert_eq!(ctx.metadata().get("title"), Some(track.title.as_str()));
+            let attached = ff::format::stream::Disposition::ATTACHED_PIC;
+            assert_eq!(ctx.streams().filter(|s| s.disposition().contains(attached)).count(), pictures);
+        }
+        for (k, v) in ctx.metadata().iter() {
+            let key = k.to_lowercase();
+            if let Some((_, text)) = native.text.iter().find(|(name, _)| name == &key) {
+                assert_eq!(text, v, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn dff_id3_in_properties_or_after_audio() {
+        let data = noise(47040);
+        let raw = dff(&[b"SLFT", b"SRGT"], b"DSD ", &plain(&data));
+        for nested in [true, false] {
+            let mut bytes = raw.clone();
+            let tag = id3(if nested { 3 } else { 4 });
+            let mut chunk = [&b"ID3 "[..], &(tag.len() as u64).to_be_bytes(), &tag].concat();
+            chunk.resize(chunk.len().next_multiple_of(2), 0);
+            if nested {
+                let at = bytes.windows(4).position(|w| w == b"PROP").unwrap() + 4;
+                let len = u64::from_be_bytes(bytes[at..at+8].try_into().unwrap());
+                bytes[at..at+8].copy_from_slice(&(len + chunk.len() as u64).to_be_bytes());
+                let end = at + 8 + len as usize;
+                bytes.splice(end..end, chunk);
+            } else {
+                bytes.extend(chunk);
+            }
+            let size = (bytes.len() - 12) as u64;
+            bytes[4..12].copy_from_slice(&size.to_be_bytes());
+            let file = Temp::new("id3.dff", &bytes);
+            check_id3(&file, nested);
+            assert!(file.read(0.0, 0.0).1 == data);
+            let pos = bytes.windows(4).position(|w| w == b"ID3 ").unwrap() + 12;
+            bytes[pos + 6] = 0x7f;
+            let bad = Temp::new("bad-id3.dff", &bytes);
+            assert!(crate::tags::dsd_info(bad.0.to_str().unwrap(), false).is_none());
+            assert!(bad.read(0.0, 0.0).1 == data);
+        }
+    }
+
     #[test]
     fn dsf_without_its_padding() {
         let (data, len) = (noise(10_001 * 2), 10_001usize);
@@ -399,12 +505,16 @@ mod tests {
         }
         let end = f.len() as u64;
         f[20..28].copy_from_slice(&end.to_le_bytes());
-        f.extend(b"ID3\x04\0\0\0\0\0\0");
-        f[12..20].copy_from_slice(&(end + 10).to_le_bytes());
+        f.extend(id3(4));
+        let size = f.len() as u64;
+        f[12..20].copy_from_slice(&size.to_le_bytes());
         let tagged = Temp::new("tagged.dsf", &f);
-        let path = tagged.0.to_str().unwrap();
-        assert!(crate::dsdfile::Reader::probe(path).is_none());
-        assert!(crate::dsdfile::Reader::open(path).is_some());
+        check_id3(&tagged, true);
+        assert!(tagged.read(0.0, 0.0).1 == data);
+        f[20..28].copy_from_slice(&(end - 1).to_le_bytes());
+        let bad = Temp::new("bad-id3.dsf", &f);
+        assert!(crate::tags::dsd_info(bad.0.to_str().unwrap(), false).is_none());
+        assert!(bad.read(0.0, 0.0).1 == data);
         assert_eq!((d.rate, &d.chmap[..]), (RATE, &[0, 1][..]));
         assert!(all == data, "{} {}", all.len(), data.len());
     }
@@ -468,7 +578,7 @@ mod tests {
                 bytes[4..12].copy_from_slice(&length.to_be_bytes());
             }
             let file = Temp::new(&format!("{kind}.dff"), &bytes);
-            let mut reader = crate::dsdfile::Reader::probe(file.0.to_str().unwrap()).unwrap();
+            let (mut reader, _) = crate::dsdfile::Reader::probe(file.0.to_str().unwrap()).unwrap();
             for i in [9, 2, 11, 0] {
                 reader.seek(i as f64 / 75.0).unwrap();
                 assert_eq!(reader.read().unwrap().unwrap(), frames[i]);

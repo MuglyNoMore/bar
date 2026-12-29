@@ -634,7 +634,16 @@ fn track_fields(t: &Track) -> Fields {
 
 /// Where a track's tags start before the XML has anything for it.
 fn base_fields(t: &Track) -> Fields {
-    if is_iso(&t.path) { disc_fields(t) } else { track_fields(t) }
+    if is_iso(&t.path) { return disc_fields(t); }
+    let mut fields = track_fields(t);
+    // The playlist omits totals and custom ID3 fields. Keep those in Properties,
+    // conversions and the first XML edit, without replacing cue-sheet tags.
+    if t.subtrack == 0 && crate::dsdfile::candidate(&t.path) {
+        if let Ok(tags) = crate::tags::read(&t.path) {
+            fields.extend(tags);
+        }
+    }
+    fields
 }
 
 /// A track's fields: the disc's or file's own values, with the XML's on top (a file track's

@@ -20,7 +20,15 @@ pub struct Reader {
     length: u64,
     next: u64,
     dst: Option<Frames>,
-    tagged: bool,
+    tags: Tags,
+}
+
+// Playback never needs to open a tag. Unknown chunks may contain metadata
+// from other schemes, so let the fallback demuxer handle those probes.
+enum Tags {
+    None,
+    Id3(u64, u64),
+    Unsupported,
 }
 
 struct Frames {
@@ -117,13 +125,17 @@ impl Reader {
             length,
             next: 0,
             dst: None,
-            tagged: long(20) != 0 || 92 + padded != size,
+            tags: match long(20) {
+                0 if 92 + padded == size => Tags::None,
+                at if at == 92 + padded && at < size => Tags::Id3(at, size - at),
+                _ => Tags::Unsupported,
+            },
         })
     }
 
     fn dff(mut file: BufReader<File>, size: u64) -> Option<Self> {
         let (mut freq, mut channels, mut compressed, mut audio, mut index) = (None, None, None, None, None);
-        let mut tagged = false;
+        let mut tags = Tags::None;
         let mut speakers = None;
         let mut pos = 16;
         let mut budget = 4096usize;
@@ -131,34 +143,42 @@ impl Reader {
             budget = budget.checked_sub(1)?;
             let (id, start, len) = chunk(&mut file, size).ok()?;
             match &id {
-                b"PROP" if len >= 4 && len <= 65536 => {
-                    let mut prop = vec![0; len as usize];
-                    file.read_exact(&mut prop).ok()?;
-                    let mut rest = prop.strip_prefix(b"SND ")?;
-                    while !rest.is_empty() {
-                        let id = rest.get(..4)?;
-                        let n = usize::try_from(u64::from_be_bytes(rest.get(4..12)?.try_into().ok()?)).ok()?;
-                        rest = &rest[12..];
-                        let data = rest.get(..n)?;
-                        match id {
-                            b"FS  " if freq.is_none() => freq = rate(u32::from_be_bytes(data.try_into().ok()?)),
-                            b"CHNL" if channels.is_none() => {
-                                let count = u16::from_be_bytes(data.get(..2)?.try_into().ok()?) as usize;
-                                if !(1..=6).contains(&count) || n != 2 + count * 4 {
+                b"PROP" if len >= 4 => {
+                    let mut word = [0; 4];
+                    file.read_exact(&mut word).ok()?;
+                    if &word != b"SND " { return None; }
+                    // A nested ID3 chunk can hold megabytes of art. Only read
+                    // the fields needed to play audio and skip the rest.
+                    let end = start + len;
+                    let mut at = start + 4;
+                    while at < end {
+                        budget = budget.checked_sub(1)?;
+                        let (key, data, n) = chunk(&mut file, end).ok()?;
+                        let mut short = [0; 2];
+                        match &key {
+                            b"FS  " if freq.is_none() && n == 4 => {
+                                file.read_exact(&mut word).ok()?;
+                                freq = rate(u32::from_be_bytes(word));
+                            }
+                            b"CHNL" if channels.is_none() && n >= 2 => {
+                                file.read_exact(&mut short).ok()?;
+                                let count = u16::from_be_bytes(short) as usize;
+                                if !(1..=6).contains(&count) || n != 2 + count as u64 * 4 {
                                     return None;
                                 }
                                 channels = Some(count);
                             }
-                            b"CMPR" if compressed.is_none() => {
-                                compressed = Some(match data.get(..4)? {
+                            b"CMPR" if compressed.is_none() && n >= 4 => {
+                                file.read_exact(&mut word).ok()?;
+                                compressed = Some(match &word {
                                     b"DSD " => false,
                                     b"DST " => true,
                                     _ => return None,
                                 })
                             }
-                            b"FS  " | b"CHNL" | b"CMPR" => return None,
-                            b"LSCO" => {
-                                speakers = match u16::from_be_bytes(data.try_into().ok()?) {
+                            b"LSCO" if n == 2 => {
+                                file.read_exact(&mut short).ok()?;
+                                speakers = match u16::from_be_bytes(short) {
                                     0 => Some(2),
                                     3 => Some(5),
                                     4 => Some(6),
@@ -166,17 +186,23 @@ impl Reader {
                                     _ => return None,
                                 }
                             }
+                            b"FS  " | b"CHNL" | b"CMPR" | b"LSCO" => return None,
                             b"ABSS" => {}
-                            _ => tagged = true,
+                            b"ID3 " if matches!(tags, Tags::None) => tags = Tags::Id3(data, n),
+                            _ => tags = Tags::Unsupported,
                         }
-                        rest = rest.get(n + (n & 1)..)?;
+                        at = data + n + (n & 1);
+                        if at > end { return None; }
+                        let skip = at - file.stream_position().ok()?;
+                        file.seek_relative(skip as i64).ok()?;
                     }
                 }
                 b"DSD " | b"DST " if audio.is_none() => audio = Some((start, len, id == *b"DST ")),
                 b"DSD " | b"DST " | b"PROP" => return None,
                 b"DSTI" => index = Some((start, len)),
                 b"FVER" | b"JUNK" => {}
-                _ => tagged = true,
+                b"ID3 " if matches!(tags, Tags::None) => tags = Tags::Id3(start, len),
+                _ => tags = Tags::Unsupported,
             }
             pos = start + len + (len & 1);
             if pos < size {
@@ -217,11 +243,39 @@ impl Reader {
             }
             (start, len / channels as u64, None)
         };
-        Some(Self { file, rate, chmap, layout: Layout::PLAIN, start, length, next: 0, dst, tagged })
+        Some(Self { file, rate, chmap, layout: Layout::PLAIN, start, length, next: 0, dst, tags })
     }
 
-    pub fn probe(path: &str) -> Option<Self> {
-        Self::open(path).filter(|r| !r.tagged)
+    /// Read only the indicated tag, bounded by the DSF trailer or DFF chunk.
+    /// A bad pointer or tag must not prevent the audio itself from playing.
+    pub fn probe(path: &str) -> Option<(Self, Vec<u8>)> {
+        let mut reader = Self::open(path)?;
+        let (at, len) = match reader.tags {
+            Tags::None => return Some((reader, Vec::new())),
+            Tags::Id3(at, len) => (at, len),
+            Tags::Unsupported => return None,
+        };
+        if !(10..=64 * 1024 * 1024).contains(&len) {
+            return None;
+        }
+        let mut head = [0; 10];
+        reader.file.seek(SeekFrom::Start(at)).ok()?;
+        reader.file.read_exact(&mut head).ok()?;
+        if &head[..3] != b"ID3" || !(2..=4).contains(&head[3]) || head[6..].iter().any(|b| *b >= 128) {
+            return None;
+        }
+        let body = head[6..].iter().fold(0u64, |size, &b| (size << 7) | b as u64);
+        let footer = if head[3] == 4 && head[5] & 0x10 != 0 { 10 } else { 0 };
+        if 10 + body + footer != len {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len as usize + 1024).ok()?;
+        bytes.extend(head);
+        bytes.resize(len as usize, 0);
+        reader.file.read_exact(&mut bytes[10..]).ok()?;
+        reader.file.seek(SeekFrom::Start(reader.start)).ok()?;
+        Some((reader, bytes))
     }
     pub fn packed(&self) -> bool {
         self.dst.is_some()
