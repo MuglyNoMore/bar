@@ -212,6 +212,44 @@ impl Block {
         let fields = Self::parse(&h, &data[..h.size])?;
         Ok(Some(Self { h, start, data, fields, dsd: None }))
     }
+    /// Source format, before playback expands 8-bit PCM or unpacks DSD.
+    fn format(&self) -> Result<Option<PcmFormat>> {
+        let h = &self.h;
+        let mut rate = RATES
+            .get(((h.flags >> 23) & 15) as usize)
+            .copied()
+            .unwrap_or_else(|| le(self.field(39)));
+        let is_dsd = h.flags & DSD != 0;
+        let mut most = 1_536_000;
+        if is_dsd {
+            let times = dsd::multiplier(self.field(dsd::AUDIO)).context("invalid DSD rate")?;
+            rate = rate.saturating_mul(times);
+            // DSD1024, of either family.
+            most = 6_144_000;
+        }
+        ensure!(
+            rate != 0 && rate <= most,
+            "invalid WavPack sample rate"
+        );
+        let (channels, mask) = match self.field(13) {
+            [] if h.flags & LAST != 0 => (h.channels(), if h.channels() == 1 { 4 } else { 3 }),
+            [ch, rest @ ..] if rest.len() <= 4 => (*ch as usize, le(rest)),
+            [ch, _, high, rest @ ..] if rest.len() <= 4 => {
+                (1 + *ch as usize + ((*high as usize & 15) << 8), le(rest))
+            }
+            _ => return Ok(None),
+        };
+        if !(1..=32).contains(&channels) {
+            return Ok(None);
+        }
+        // Channels beyond those the mask names have no speaker: -1, as FFmpeg's WAV reader
+        // gives them.
+        let named = (0..32).filter(|i| mask >> i & 1 != 0);
+        let chmap = named.chain(std::iter::repeat(-1)).take(channels).collect();
+        // DSD is counted in bytes per channel, including for the playlist's bit depth.
+        let bits = if is_dsd { 8 } else { ((h.flags & 3) + 1) as u8 * 8 };
+        Ok(Some(PcmFormat { rate, channels: channels as u16, bits, chmap, spdif: None }))
+    }
     fn end(&self) -> u64 {
         self.start + 32 + self.h.size as u64
     }
@@ -605,6 +643,28 @@ pub struct Decoder {
     correction: Option<Correction>,
 }
 
+/// Read just the first audio block, without a decoder or a hybrid correction file.
+/// A cut file or an unknown length needs the demuxer's duration estimate.
+pub fn probe(file: &mut File) -> Option<(PcmFormat, f64)> {
+    let mut at = 0;
+    while at < 1 << 20 {
+        let block = Block::read(file, at).ok()??;
+        at = block.end();
+        if block.h.frames == 0 {
+            continue;
+        }
+        let h = &block.h;
+        let total = h.total()?;
+        if h.index != 0 || h.flags & FIRST == 0 || total < h.frames as u64 {
+            return None;
+        }
+        let fmt = block.format().ok()??;
+        let duration = total as f64 / fmt.rate as f64;
+        return Some((fmt, duration));
+    }
+    None
+}
+
 impl Decoder {
     /// None for what this decoder doesn't do (floating point, versions before 4).
     pub fn open(path: &str) -> Result<Option<Self>> {
@@ -654,38 +714,9 @@ impl Decoder {
             }
         };
         let h = &block.h;
-        d.fmt.rate = RATES
-            .get(((h.flags >> 23) & 15) as usize)
-            .copied()
-            .unwrap_or_else(|| le(block.field(39)));
+        let Some(fmt) = block.format()? else { return Ok(None) };
+        d.fmt = fmt;
         d.is_dsd = h.flags & DSD != 0;
-        let mut most = 1_536_000;
-        if d.is_dsd {
-            let times = dsd::multiplier(block.field(dsd::AUDIO)).context("invalid DSD rate")?;
-            d.fmt.rate = d.fmt.rate.saturating_mul(times);
-            // DSD1024, of either family.
-            most = 6_144_000;
-        }
-        ensure!(
-            d.fmt.rate != 0 && d.fmt.rate <= most,
-            "invalid WavPack sample rate"
-        );
-        let (channels, mask) = match block.field(13) {
-            [] if h.flags & LAST != 0 => (h.channels(), if h.channels() == 1 { 4 } else { 3 }),
-            [ch, rest @ ..] if rest.len() <= 4 => (*ch as usize, le(rest)),
-            [ch, _, high, rest @ ..] if rest.len() <= 4 => {
-                (1 + *ch as usize + ((*high as usize & 15) << 8), le(rest))
-            }
-            _ => return Ok(None),
-        };
-        if !(1..=32).contains(&channels) {
-            return Ok(None);
-        }
-        // Channels beyond those the mask names have no speaker: -1, as FFmpeg's WAV reader
-        // gives them.
-        let named = (0..32).filter(|i| mask >> i & 1 != 0);
-        d.fmt.chmap = named.chain(std::iter::repeat(-1)).take(channels).collect();
-        d.fmt.channels = channels as u16;
         d.hybrid = h.flags & HYBRID != 0 && !d.is_dsd;
         if d.hybrid {
             // One that doesn't belong to this file is as good as none.

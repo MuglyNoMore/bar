@@ -1,7 +1,7 @@
 //! Reading and writing tags, with foobar2000's field names (`artist`, `album artist`,
 //! `tracknumber`, `totaltracks`, ...) as the common vocabulary. FLAC is edited by barfoo itself
 //! (`flac::metadata_edit`), and WavPack's APEv2 tag, MP3, MP4/M4A and Ogg/Opus with lofty (`edit`).
-//! FFmpeg reads the tags of all but FLAC; it rewrites a file, with the audio copied, to move an MP4's
+//! FFmpeg handles other tag reads and rewrites files with the audio copied to move an MP4's
 //! index, to remove all tags, and for FLAC in Ogg.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
@@ -99,7 +99,7 @@ pub fn ext(path: &str) -> String {
 /// All tags of a file, by field name. "3/12" track and disc numbers are split into
 /// number and total.
 pub fn read(path: &str) -> Result<Fields> {
-    read_with_pictures(path).map(|(f, _)| f)
+    read_fields(path, false).map(|(f, _)| f)
 }
 
 /// A FLAC file's details and tags, read by barfoo itself; None for any other file.
@@ -109,13 +109,21 @@ fn flac_info(path: &str) -> Result<Option<crate::flacsrc::Info>> {
 
 /// A file's tags and how many pictures are embedded in it, from one opening of the file.
 pub fn read_with_pictures(path: &str) -> Result<(Fields, usize)> {
+    read_fields(path, true)
+}
+
+fn read_fields(path: &str, count_pictures: bool) -> Result<(Fields, usize)> {
+    let mut fallback_wv = false;
     let (pairs, pictures) = if let Some(i) = flac_info(path)? {
         (i.tags, i.pictures.len())
+    } else if let Some(w) = wavpack_info(path, count_pictures) {
+        (w.text(true), w.pictures().count())
     } else if let Some(p) = crate::pcm::Reader::probe(path) {
         (p.tags, 0)
     } else if crate::dsdfile::Reader::probe(path).is_some() {
         (Vec::new(), 0)
     } else {
+        fallback_wv = ext(path) == "wv";
         let (ictx, idx) = crate::decode::open_input(path)?;
         let pictures = ictx.streams().filter(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)).count();
         let st = ictx.stream(idx).unwrap();
@@ -148,7 +156,7 @@ pub fn read_with_pictures(path: &str) -> Result<(Fields, usize)> {
             }
         }
     }
-    if ext(path) == "wv" {
+    if fallback_wv {
         // FFmpeg shows only the first of several APEv2 values; lofty gives them all.
         if let Ok(ape) = read_wavpack_ape(path) {
             for field in MULTI {
@@ -382,11 +390,64 @@ fn with_partners(current: &Fields, changes: &Fields) -> Fields {
     merged
 }
 
+pub(crate) struct WavPackInfo {
+    pub fmt: crate::decode::PcmFormat,
+    pub duration: f64,
+    ape: lofty::ape::ApeTag,
+}
+
+impl WavPackInfo {
+    /// The playlist shows the first value. Properties and editing keep the full list.
+    pub fn text(&self, all: bool) -> Vec<(String, String)> {
+        (&self.ape).into_iter().filter_map(|item| {
+            let text = item.value().text()?;
+            let key = item.key().to_lowercase();
+            let value = if all && MULTI.contains(&field_name(&key).as_str()) {
+                text.replace('\0', ";")
+            } else {
+                text.split('\0').next()?.to_owned()
+            };
+            Some((key, value))
+        }).collect()
+    }
+
+    // A binary cover item starts with a NUL-terminated file name.
+    fn pictures(&self) -> impl Iterator<Item = (bool, &[u8])> {
+        (&self.ape).into_iter().filter_map(|item| {
+            let key = item.key();
+            if !lofty::picture::APE_PICTURE_TYPES.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+                return None;
+            }
+            let bytes = item.value().binary()?;
+            let start = bytes.iter().position(|&v| v == 0)? + 1;
+            (start < bytes.len()).then_some((key.eq_ignore_ascii_case("Cover Art (Front)"), &bytes[start..]))
+        })
+    }
+}
+
+/// Use the same file for the audio header and trailing APEv2 tag. Playlist scans skip artwork.
+pub(crate) fn wavpack_info(path: &str, pictures: bool) -> Option<WavPackInfo> {
+    use lofty::{config::ParseOptions, file::AudioFile};
+    use std::io::{BufReader, Seek};
+    if !path.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case("wv")) {
+        return None;
+    }
+    let mut file = crate::vfs::File::open(path).ok()?;
+    let (fmt, duration) = crate::wavpack::probe(&mut file)?;
+    file.rewind().ok()?;
+    let opts = ParseOptions::new().read_properties(false).read_cover_art(pictures);
+    let mut wv = lofty::wavpack::WavPackFile::read_from(&mut BufReader::new(file), opts).ok()?;
+    if wv.id3v1().is_some() {
+        return None;
+    }
+    Some(WavPackInfo { fmt, duration, ape: wv.remove_ape().unwrap_or_default() })
+}
+
 fn read_wavpack_ape(path: &str) -> Result<lofty::ape::ApeTag> {
     use lofty::config::ParseOptions;
     use lofty::file::AudioFile;
-    let wv = lofty::wavpack::WavPackFile::read_from(&mut crate::vfs::File::open(path)?, ParseOptions::new()).context("read WavPack tags")?;
-    Ok(wv.ape().cloned().unwrap_or_default())
+    let mut wv = lofty::wavpack::WavPackFile::read_from(&mut crate::vfs::File::open(path)?, ParseOptions::new()).context("read WavPack tags")?;
+    Ok(wv.remove_ape().unwrap_or_default())
 }
 
 /// A WavPack file's text tags under their own names in lower case.
@@ -509,6 +570,9 @@ pub fn has_picture(path: &str) -> bool {
     if let Ok(Some(i)) = flac_info(path) {
         return !i.pictures.is_empty();
     }
+    if let Some(w) = wavpack_info(path, true) {
+        return w.pictures().next().is_some();
+    }
     ff_input(path).is_some_and(|ictx| ictx.streams().any(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)))
 }
 
@@ -569,6 +633,9 @@ pub fn embedded_cover(path: &str) -> Result<Option<(Vec<u8>, &'static str)>> {
         let front = i.pictures.iter().position(|p| p.picture_type == 3).unwrap_or(0);
         let Some(pic) = i.pictures.into_iter().nth(front) else { return Ok(None) };
         (pic.data, pic.mime_type)
+    } else if let Some(w) = wavpack_info(path, true) {
+        let Some((_, bytes)) = w.pictures().min_by_key(|(front, _)| !front) else { return Ok(None) };
+        (bytes.to_vec(), String::new())
     } else {
         let Some(ictx) = ff_input(path) else { return Ok(None) };
         let pictures: Vec<_> = ictx.streams().filter(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)).collect();

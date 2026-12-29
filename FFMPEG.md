@@ -15,11 +15,11 @@ The player, daemon, Android engine and command-line utilities use four shared li
 
 | Operation | Formats and conditions | Source |
 |---|---|---|
-| Optimise or minimise file layout | M4A/MP4 moves the index to the front with `+faststart`. Barfoo restores MP4 metadata afterwards. | [optimize](src/tags.rs#L455) |
-| Remove all tags and pictures | MP3, M4A/MP4, Ogg/OGA/Opus. MP4 chapters are also dropped. | [remove_all](src/tags.rs#L490) |
-| Write changed fields | Ogg/OGA/Opus fallback, including FLAC in Ogg | [write](src/tags.rs#L264) |
-| Rewrite tags, including layout optimisation | Same Ogg fallback | [rewrite](src/tags.rs#L470) |
-| Remove embedded pictures only | Same Ogg fallback | [clear_pictures](src/tags.rs#L521) |
+| Optimise or minimise file layout | M4A/MP4 moves the index to the front with `+faststart`. Barfoo restores MP4 metadata afterwards. | [optimize](src/tags.rs#L516) |
+| Remove all tags and pictures | MP3, M4A/MP4, Ogg/OGA/Opus. MP4 chapters are also dropped. | [remove_all](src/tags.rs#L551) |
+| Write changed fields | Ogg/OGA/Opus fallback, including FLAC in Ogg | [write](src/tags.rs#L272) |
+| Rewrite tags, including layout optimisation | Same Ogg fallback | [rewrite](src/tags.rs#L531) |
+| Remove embedded pictures only | Same Ogg fallback | [clear_pictures](src/tags.rs#L585) |
 
 The [Ogg editor](src/tags/edit.rs#L180) handles Vorbis, Opus and Speex comments through Lofty. The fallback applies when the editor returns false. Removing **all** tags uses libavformat for those extensions. Ordinary MP3 and MP4 tag writes use Lofty. [MP3 tag removal](src/mp3fix.rs#L414) copies the audio region, including its Xing/LAME header. Tag reads can still need the libraries.
 
@@ -28,15 +28,15 @@ The [Ogg editor](src/tags/edit.rs#L180) handles Vorbis, Opus and Speex comments 
 | Feature | What FFmpeg supplies | Main implementation |
 |---|---|---|
 | Startup | Library initialisation, error reporting and log level. | [main](src/main.rs#L113), [decode](src/decode.rs#L17) |
-| Library scans, playlist additions, refresh and file properties | Best audio stream, codec, sample rate, channels, valid bits, duration, bitrate, container and stream tags. Standalone FLAC, common PCM WAV and AIFF files and untagged DSF and DFF files have native probes. WavPack probing normally tries FFmpeg first, with a native fallback. | [probe_file](src/decode.rs#L1689) |
-| Tags and album artwork | Read metadata, count attached pictures, detect and extract a front cover or first picture. Standalone FLAC reads its own metadata and pictures. | [read_with_pictures](src/tags.rs#L111), [has_picture](src/tags.rs#L508), [embedded_cover](src/tags.rs#L567) |
+| Library scans, playlist additions, refresh and file properties | Best audio stream, codec, sample rate, channels, valid bits, duration, bitrate, container and stream tags. Standalone FLAC, common PCM WAV and AIFF files and untagged DSF and DFF files have native probes. Barfoo probes WavPack directly, including floating-point files. It falls back to FFmpeg for unknown lengths, cut streams, legacy ID3v1 tags and unsupported headers. | [probe_file](src/decode.rs#L1689) |
+| Tags and album artwork | Read metadata, count attached pictures, detect and extract a front cover or first picture. Standalone FLAC reads its own metadata and pictures. WavPack uses Lofty for APEv2 text and covers. | [read_with_pictures](src/tags.rs#L111), [has_picture](src/tags.rs#L569), [embedded_cover](src/tags.rs#L631) |
 | File and container input | Open files, identify streams, split audio into packets, read timestamps and seek. On Android, Barfoo supplies SMB/NFS read and seek callbacks. | [open_input](src/decode.rs#L361), [VFS](src/vfs.rs#L440) |
 | General audio decoding | The selected FFmpeg audio decoder handles formats outside Barfoo's native paths. Examples include ALAC, APE, TTA, TAK, floating-point WavPack, MP3, MPEG audio, AAC, Vorbis, Opus, Musepack, WMA, AC-3 and E-AC-3. The installed FFmpeg build determines the full set. | [open_plain](src/decode.rs#L554) |
 | WAV and AIFF | Barfoo reads integer and floating-point PCM, speaker masks, RIFF INFO and basic AIFF text. FFmpeg handles compressed or unsupported variants, richer metadata and artwork, and floating-point audio that needs resampling. | [PCM reader](src/pcm.rs) |
-| FLAC and WavPack | Native standalone FLAC and supported WavPack decoding. FFmpeg extracts FLAC packets from Ogg, Matroska and MP4, and handles some bare FLAC identification. | [FLAC source](src/flacsrc.rs), [WavPack dispatch](src/decode.rs#L554) |
+| FLAC and WavPack | Native standalone FLAC and supported WavPack decoding. FFmpeg extracts FLAC packets from Ogg, Matroska and MP4, and handles some bare FLAC identification. | [FLAC source](src/flacsrc.rs), [WavPack dispatch](src/decode.rs#L554), [WavPack probe](src/wavpack/mod.rs#L648), [APEv2](src/tags.rs#L429) |
 | MLP, TrueHD and Atmos | FFmpeg supplies packets and timing from files and Blu-ray. Barfoo decodes MLP/TrueHD and handles Atmos itself. DVD-Audio MLP has its own disc reader. | [MLP source](src/mlpsrc.rs) |
 | DTS family | FFmpeg identifies profiles, extracts packets and decodes core, lossy and unsupported variants. Barfoo decodes supported DTS-HD MA streams. Unwrapping DTS hidden in stereo PCM also uses FFmpeg's DTS decoder. | [DTS source](src/dtssrc.rs), [wrapped DTS](src/decode.rs#L445) |
-| Blu-ray | Barfoo calls libbluray directly for playlists, chapters and disc access. FFmpeg demultiplexes the supplied transport stream, selects audio by PID, probes streams and handles seeking with Barfoo's index. | [Blu-ray input](src/bluray.rs#L764), [probe](src/decode.rs#L1802) |
+| Blu-ray | Barfoo calls libbluray directly for playlists, chapters and disc access. FFmpeg demultiplexes the supplied transport stream, selects audio by PID, probes streams and handles seeking with Barfoo's index. | [Blu-ray input](src/bluray.rs#L764), [probe](src/decode.rs#L1810) |
 | DVD-Video and DVD-Audio | DVD-Video uses FFmpeg parsers for compressed frames and decoders for AC-3, MPEG audio, DTS and PCM. DVD-Audio LPCM uses big-endian PCM decoders after Barfoo unpacks it. | [DVD-Video](src/dvdv.rs), [disc dispatch](src/decode.rs#L633) |
 | DSF/DFF, SACD and DST | Barfoo reads DSF, DFF and SACD directly and normally decompresses DST. FFmpeg handles tagged DSF/DFF metadata and unsupported container variants. Setting `BARFOO_FFMPEG_DST` selects FFmpeg's DST decoder for comparison on the PCM path. Native DSD streaming can bypass PCM conversion. | [DSF and DFF reader](src/dsdfile.rs), [DSD source](src/dsdsrc.rs), [SACD](src/decode.rs#L610), [DFF](src/decode.rs#L729) |
 | DSD to PCM | FFmpeg's DSD decoders convert each channel to float at one eighth of the DSD bit rate. This also applies after native DST or WavPack DSD decompression. Further rate conversion uses the resampler. | [DSD conversion](src/dsdpcm.rs) |
@@ -50,7 +50,7 @@ ReplayGain scanning, device profiling, conversion, command-line probing, PCM ext
 
 ## Tests and benchmarks
 
-- [MLP/TrueHD](src/mlp/tests.rs) and [DTS](src/dts/tests.rs) compare native output with FFmpeg. [Decoder tests](src/decode.rs#L2573) also use FFmpeg to create containers.
+- [MLP/TrueHD](src/mlp/tests.rs) and [DTS](src/dts/tests.rs) compare native output with FFmpeg. [Decoder tests](src/decode.rs#L2581) also use FFmpeg to create containers.
 - [Built-in benchmarks](src/bench.rs#L408) and tests use FFmpeg's experimental [MLP/TrueHD encoders](src/mlp/made.rs#L796) to make test streams.
 - [Artwork](src/art.rs#L115), [tag editing](src/tags/edit.rs#L339) and [passthrough](src/spdif.rs#L310) tests launch the executable to make fixtures. Some skip when it is unavailable.
 - [Benchmark tools](tools/bench/README.md) build a comparison FFmpeg, call the executable to prepare clips and use the libraries for [reference timings and comparisons](tools/bench/suite.rs).
@@ -59,5 +59,5 @@ ReplayGain scanning, device profiling, conversion, command-line probing, PCM ext
 
 - [Cargo](Cargo.toml) enables format (which includes codec) and software resampling. Device registration, filter graphs and video scaling are disabled.
 - [Android](android/native/build-deps.sh) builds the four libraries without programs. The [engine build](android/native/build-engine.sh) stages them beside Barfoo. [Windows](windows/setup-deps.ps1) requests the same components and [packages](windows/package.ps1) DLLs by following imports.
-- Native readers for embedded DSF/DFF tags and WavPack metadata could further reduce FFmpeg use. Other formats would still need the four shared libraries. Replacing libswresample also requires handling encoder sample formats and systems without SoX.
+- Reading embedded DSF/DFF tags directly could further reduce FFmpeg use. Other formats would still need the four shared libraries. Replacing libswresample also requires handling encoder sample formats and systems without SoX.
 - Both packaged builds enable FFmpeg's Blu-ray protocol. [Barfoo supplies its own playlist stream](src/bluray.rs#L785), so the protocol is a candidate for removal. Barfoo still needs its direct libbluray dependency.

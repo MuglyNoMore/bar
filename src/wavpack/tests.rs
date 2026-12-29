@@ -245,6 +245,80 @@ fn seeking_into_damage() {
 }
 
 #[test]
+fn native_probe_keeps_source_depth_and_dsd_byte_rate() {
+    crate::decode::init();
+    let file = Fixture::new("wv-probe");
+    let path = file.0.to_str().unwrap();
+    for bits in [8, 16, 24, 32] {
+        file.encode(&vec![0; 3200], &[0, 1], bits, 1);
+        let info = crate::tags::wavpack_info(path, false).unwrap();
+        assert_eq!((info.fmt.rate, info.fmt.channels, info.fmt.bits), (48000, 2, bits));
+        let track = crate::decode::probe_file(path).unwrap().remove(0);
+        assert_eq!(track.duration, 0.033333);
+        assert!(!track.is_dsd_wavpack());
+    }
+    encode_dsd(&file, &dsd(70_560, 6), &[0, 1, 2, 3, 4, 5], 705_600, false);
+    let info = crate::tags::wavpack_info(path, false).unwrap();
+    assert_eq!((info.fmt.rate, info.fmt.channels, info.fmt.bits), (705_600, 6, 8));
+    assert!(crate::decode::probe_file(path).unwrap()[0].is_dsd_wavpack());
+}
+
+#[test]
+fn ape_values_and_front_cover_survive_tag_edits() {
+    use lofty::{ape::{ApeItem, ApeTag}, tag::{ItemValue, TagExt}};
+    use crate::tags;
+    let file = Fixture::new("wv-ape");
+    let path = file.0.to_str().unwrap();
+    file.encode(&vec![0; 4096], &[0, 1], 16, 1);
+    let mut ape = ApeTag::default();
+    for (key, value) in [("Artist", "First\0Second"), ("Track", "3/10"), ("Disc", "2/3"), ("Album Artist", "Band"), ("Year", "2007")] {
+        ape.insert(ApeItem::new(key.into(), ItemValue::Text(value.into())).unwrap());
+    }
+    for (key, value) in [("Cover Art (Back)", &b"back.bmp\0BMback"[..]), ("Cover Art (Front)", b"front.jpg\0\x89PNGfront")] {
+        ape.insert(ApeItem::new(key.into(), ItemValue::Binary(value.to_vec())).unwrap());
+    }
+    ape.save_to_path(path, lofty::config::WriteOptions::default()).unwrap();
+    let track = crate::decode::probe_file(path).unwrap().remove(0);
+    assert_eq!((track.artist.as_str(), track.album_artist.as_str(), track.year.as_str()), ("First", "Band", "2007"));
+    assert_eq!((track.disc.as_str(), track.track_no.as_str()), ("2", "3/10"));
+    let (fields, pictures) = tags::read_with_pictures(path).unwrap();
+    assert_eq!(pictures, 2);
+    assert_eq!(fields["artist"], "First; Second");
+    assert_eq!(fields["totaldiscs"], "3");
+    assert_eq!(fields["totaltracks"], "10");
+    assert!(tags::has_picture(path));
+    tags::write(path, &fields, &[("artist".into(), "A; B".into())].into_iter().collect()).unwrap();
+    assert_eq!(tags::read(path).unwrap()["artist"], "A; B");
+    assert_eq!(tags::embedded_cover(path).unwrap().unwrap(), (b"\x89PNGfront".to_vec(), "png"));
+    tags::clear_pictures(path).unwrap();
+    assert!(!tags::has_picture(path));
+    assert!(tags::embedded_cover(path).unwrap().is_none());
+}
+
+#[test]
+fn legacy_tags_and_unknown_lengths_defer_to_demuxer() {
+    use std::io::Write;
+    let file = Fixture::new("wv-legacy");
+    let path = file.0.to_str().unwrap();
+    file.encode(&vec![0; 4096], &[0, 1], 16, 1);
+    let mut raw = crate::vfs::read(path).unwrap();
+    let mut tag = [0; 128];
+    tag[..8].copy_from_slice(b"TAGTitle");
+    fs::OpenOptions::new().append(true).open(path).unwrap().write_all(&tag).unwrap();
+    assert!(crate::tags::wavpack_info(path, false).is_none());
+    crate::decode::init();
+    assert_eq!(crate::decode::probe_file(path).unwrap()[0].title, "Title");
+    // An unknown frame count is legal. Keep the block checksum valid.
+    raw[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    let end = super::le(&raw[4..8]) as usize + 8;
+    let sum = super::sum_words(u32::MAX, &raw[..end - 6]);
+    raw[end - 4..end].copy_from_slice(&sum.to_le_bytes());
+    fs::write(path, raw).unwrap();
+    assert!(file.open().frames().is_none());
+    assert!(crate::tags::wavpack_info(path, false).is_none());
+}
+
+#[test]
 fn channels_without_speakers() {
     let samples: Vec<_> = (0..90_000i32).map(|x| x.wrapping_mul(1 << 20)).collect();
     let file = Fixture::new("wv-unnamed");
