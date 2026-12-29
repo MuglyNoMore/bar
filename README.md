@@ -203,9 +203,9 @@ cargo build --release --no-default-features
 
 barfoo has its own codecs, in Rust with assembly for x86-64 and ARM: FLAC and WavPack (PCM
 and DSD) both ways, and decoders for DST, MLP, TrueHD with Atmos, and DTS-HD Master
-Audio. Barfoo reads DSF, DFF and uncompressed WAV and AIFF directly. FFmpeg's libraries
-convert DSD to PCM, handle other formats including floating-point WavPack, and encode MP3
-and AAC. Barfoo links [four FFmpeg libraries](FFMPEG.md). The
+Audio. Barfoo reads DSF, DFF and uncompressed WAV and AIFF directly. Its DSD filter
+produces one PCM sample per byte. FFmpeg's libraries resample audio, handle other formats
+including floating-point WavPack, and encode MP3 and AAC. Barfoo links [four FFmpeg libraries](FFMPEG.md). The
 `ffmpeg` program is only used to prepare some test and benchmark files. Online lookups use `curl`.
 
 ### Windows
@@ -279,7 +279,9 @@ the crate [oamd](https://github.com/truehdd/oamd) by the same author, under the 
 
 The DTS-HD Master Audio decoder ([`src/dts`](src/dts/mod.rs)) is a port of the one in the Rust
 crates [karbon-audio](https://crates.io/crates/karbon-audio) and karbon-audio-lgpl by LaRevueGeeK,
-which follows FFmpeg's by foo86. Unlike the rest of barfoo it is under the GNU LGPL 2.1 or later
+which follows FFmpeg's by foo86. The [DSD filter](src/dsdpcm/filter.rs) uses coefficients from
+FFmpeg's dsd2pcm, based on Sebastian Gesemann's work. Both the DTS decoder and the DSD
+filter are under the GNU LGPL 2.1 or later
 ([`COPYING.DTS`](COPYING.DTS)).
 
 Thanks also to [FFmpeg](https://ffmpeg.org), which does the rest of the decoding,

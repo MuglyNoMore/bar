@@ -145,11 +145,21 @@ impl Resampler {
     /// Convert one decoded frame, or drain the filter tail when `f` is null.
     pub unsafe fn run(&mut self, f: *const ff::ffi::AVFrame) -> Vec<i32> {
         let n = if f.is_null() { 0 } else { (*f).nb_samples };
+        let input = if f.is_null() { std::ptr::null() } else { (*f).extended_data.cast_const().cast() };
+        self.run_planes(input, n)
+    }
+
+    /// The input format must be mono float, as set up for each DSD channel.
+    pub(crate) unsafe fn run_mono(&mut self, samples: &[f32]) -> Vec<i32> {
+        let plane = samples.as_ptr().cast();
+        self.run_planes(&plane, samples.len().try_into().expect("oversized DSD packet"))
+    }
+
+    unsafe fn run_planes(&mut self, input: *const *const u8, n: i32) -> Vec<i32> {
         let cap = ff::ffi::swr_get_out_samples(self.swr, n).max(0);
         let mut out = vec![0i32; cap as usize * self.ch];
         let mut op = out.as_mut_ptr() as *mut u8;
-        let input = if f.is_null() { std::ptr::null_mut() } else { (*f).extended_data };
-        let got = ff::ffi::swr_convert(self.swr, &mut op as *mut *mut u8 as _, cap, input as _, n).max(0);
+        let got = ff::ffi::swr_convert(self.swr, &mut op as *mut *mut u8 as _, cap, input, n).max(0);
         out.truncate(got as usize * self.ch);
         let gain = self.gain;
         if self.whole && gain == 1.0 {
@@ -187,7 +197,7 @@ enum Source {
     /// DST in a file (DFF), unpacked by barfoo's decoder as for an SACD. `times`: those of the
     /// frames read ahead.
     DstFile { ictx: ff::format::context::Input, stream: usize, tb: f64, start: f64, dst: OwnDst, times: VecDeque<Option<i64>> },
-    /// `own_dst`: unpack DST with barfoo's decoder and hand FFmpeg plain DSD. This is the
+    /// `own_dst`: unpack DST with barfoo's decoder and filter the resulting DSD. This is the
     /// default; setting BARFOO_FFMPEG_DST lets FFmpeg decode DST itself, for comparison.
     Sacd { reader: FrameReader, held: Option<Frame>, track: sacd::SacdTrack, first_lsn: u32, own_dst: Option<OwnDst> },
     /// A DVD-Audio track in LPCM.
@@ -201,7 +211,7 @@ enum Source {
     Flac(Flac),
     Pcm(Box<crate::pcm::Reader>),
     WavPack(Box<crate::wavpack::Decoder>),
-    /// DSD in WavPack: barfoo's decoder gives FFmpeg plain DSD, as for an SACD.
+    /// DSD in WavPack: barfoo's decoder gives the filter plain DSD, as for an SACD.
     WavPackDsd(Box<crate::wavpack::Decoder>),
     /// A DTS stream stored as 16-bit PCM (DTS-CD rips): `inner` yields the PCM, whose bytes
     /// are cut into DTS frames of `spacing` bytes.

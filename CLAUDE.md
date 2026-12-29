@@ -14,7 +14,7 @@ Write what is the case, without dates or history. Figures are for one thread.
   window ([src/ui/settings.rs](src/ui/settings.rs)), where new options go. `BARFOO_LIBRARY`, `BARFOO_DEVICE`,
   `BARFOO_RENDERER`, `BARFOO_ATMOS`, `BARFOO_THREADED` and `BARFOO_OUTPUT` override them. Everything else is fixed in code.
 - Files are read through `vfs::File`, `vfs::read`, `vfs::exists`, never `std::fs`, so that shares work.
-- Keep the file headers of ported code and the `COPYING.*` files; all packages include them. `src/dts` is LGPL 2.1 or
+- Keep the file headers of ported code and the `COPYING.*` files; all packages include them. `src/dts` and `src/dsdpcm/filter.rs` are LGPL 2.1 or
   later, the rest isn't.
 
 ## Speed rules
@@ -73,15 +73,16 @@ Write what is the case, without dates or history. Figures are for one thread.
 |---|---|---|
 | WAV and AIFF | PCM playback, seeking, basic tags ([src/pcm.rs](src/pcm.rs)) | Compressed or unsupported variants, richer tags, float resampling |
 | FLAC | Decoder, encoder, tags ([src/flac](src/flac/mod.rs), [src/flacsrc.rs](src/flacsrc.rs)) | Takes Ogg, Matroska and MP4 apart |
-| WavPack | Integer PCM, lossless and hybrid, and DSD, both ways. Native [probe](src/wavpack/mod.rs) and [APEv2 tags and covers](src/tags.rs) with Lofty | Float decoding, DSD to PCM, fallback probes |
-| DSF and DFF | Playback, lossless conversion, seeking and untagged probes ([src/dsdfile.rs](src/dsdfile.rs)) | DSD to PCM, embedded tags and unsupported variants |
+| WavPack | Integer PCM, lossless and hybrid, and DSD, both ways. Native [probe](src/wavpack/mod.rs) and [APEv2 tags and covers](src/tags.rs) with Lofty | Float decoding and fallback probes |
+| DSF and DFF | Playback, lossless conversion, seeking and untagged probes ([src/dsdfile.rs](src/dsdfile.rs)) | Embedded tags and unsupported variants |
 | DST | Decoder, for SACD and DFF ([src/dst.rs](src/dst.rs)) | Only with `BARFOO_FFMPEG_DST`, and beyond 6 channels |
 | MLP, TrueHD | Decoder ([src/mlp](src/mlp/mod.rs), [src/mlpsrc.rs](src/mlpsrc.rs)) | Cuts streams into access units |
 | Dolby Atmos in TrueHD | Objects, metadata, renderer ([src/mlp/objects.rs](src/mlp/objects.rs), [src/atmos](src/atmos/mod.rs)) | None |
 | DTS-HD Master Audio | Decoder ([src/dts](src/dts/mod.rs), [src/dtssrc.rs](src/dtssrc.rs)) | Takes packets out; decodes all other DTS |
-| SACD, DVD-Audio, cue sheets | [src/sacd.rs](src/sacd.rs), [src/dvda.rs](src/dvda.rs), [src/cue.rs](src/cue.rs) | DSD to PCM |
+| SACD, DVD-Audio, cue sheets | [src/sacd.rs](src/sacd.rs), [src/dvda.rs](src/dvda.rs), [src/cue.rs](src/cue.rs) | Resampling |
 | DVD-Video | Titles, chapters, streams and LPCM ([src/dvdv.rs](src/dvdv.rs)); refuses CSS | Decodes AC-3, DTS and MPEG |
 | Blu-ray | Playlists and chapters, with libbluray ([src/bluray.rs](src/bluray.rs)) | Demuxes |
+| DSD to PCM | [96-tap filter](src/dsdpcm/filter.rs), one float sample per DSD byte | Resampling to the output rate |
 | DSD over DLNA | DSF made on the fly, 3.0 to 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
 | MP3 repair, ReplayGain | [src/mp3fix.rs](src/mp3fix.rs), [src/rg.rs](src/rg.rs) | Decodes |
 | MP3 and AAC encoding | Drives it, in the process ([src/lossy.rs](src/lossy.rs)) | `libmp3lame`, `aac` |
@@ -356,7 +357,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
   On is the default. The thread that decodes ahead stays.
 - DSD is resampled once, from the DSD filter's rate (an eighth of DSD's) to that of the output: 176.4 kHz, the setting `dsd_rate` (Settings > DSD; only
   `Stream::open`, so not DLNA or phones), or what the converter was asked for (`Decoder::open_dsd_at`, with 32 bits).
-- DSD to PCM ([src/dsdpcm.rs](src/dsdpcm.rs)) has a decoder and a resampler for each channel, whatever the number of threads. With more channels
+- DSD to PCM ([src/dsdpcm.rs](src/dsdpcm.rs)) has a native filter and a resampler for each channel, whatever the number of threads. With more channels
   than threads the stretch is cut into parts, so that no thread is idle.
 - Where DSD is unpacked first, the next stretch is while the one before is converted (`convert_dsd`), as neither can use all threads all the time.
 - DST frames and WavPack's DSD blocks are unpacked on several threads too; DST not where AVX2 does eight frames at once. After a seek WavPack

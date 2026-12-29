@@ -1,14 +1,22 @@
 barfoo's decoder for DTS-HD Master Audio (the files in src/dts of its source code) is ported from
 the Rust crates karbon-audio and karbon-audio-lgpl 0.3.6, whose decoder follows the one of FFmpeg
 (libavcodec/dca*.c) and takes tables from it. These files are free software under the GNU Lesser
-General Public License, version 2.1 or, at your option, any later version. The rest of barfoo has
-a licence of its own.
+General Public License, version 2.1 or, at your option, any later version.
 
   Copyright (C) 2004 Gildas Bazin, 2004 Benjamin Zores, 2006 Benjamin Larsson,
                 2007 Konstantin Shishkov, 2016 foo86 and FFmpeg's other authors
   Copyright (C) 2026 LaRevueGeeK (karbon-audio)
 
-They come without any warranty. The source code of all of barfoo, from which it can be built with
+The DSD filter in src/dsdpcm/filter.rs uses the coefficients of FFmpeg 9.1's
+libswresample/dsd2pcm.c, based on dsd2pcm by Sebastian Gesemann. The filter is also
+under the GNU Lesser General Public License, version 2.1 or any later version.
+
+  Copyright (c) 2009, 2011 Sebastian Gesemann. All rights reserved.
+  Copyright (c) 2014 Peter Ross
+
+The rest of barfoo has a licence of its own.
+
+These files come without any warranty. The source code of all of barfoo, from which it can be built with
 these files changed, is at https://github.com/Walrusbonzo/barfoo
 
 The notice of karbon-audio, which is also offered under the MIT License:

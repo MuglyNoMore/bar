@@ -1,12 +1,14 @@
-//! DSD to PCM: FFmpeg's conversion to 32-bit float at an eighth of the rate, then SoX's resampler. Each
+//! DSD to PCM: native conversion to 32-bit float at an eighth of the rate, then SoX's resampler. Each
 //! channel has its own of both, so that they can be converted on several threads.
 
 use crate::decode::Resampler;
 use crate::spread::spread;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use ffmpeg_next as ff;
 use ff::format::sample::{Sample, Type};
 use std::ops::Range;
+
+mod filter;
 
 /// How a packet of DSD is laid out: bytes of eight samples.
 #[derive(Clone, Copy)]
@@ -35,11 +37,9 @@ impl Layout {
 }
 
 struct Channel {
-    dec: ff::decoder::Audio,
-    frame: ff::frame::Audio,
+    filter: filter::Filter,
     /// None: the float samples are at the rate wanted.
     resampler: Option<Resampler>,
-    bytes: Vec<u8>,
     out: Vec<i32>,
 }
 
@@ -58,31 +58,26 @@ pub struct DsdPcm {
 impl DsdPcm {
     /// `whole`: with all 32 bits, not 24.
     pub fn new(layout: Layout, channels: usize, rate: u32, out_rate: u32, gain: f64, whole: bool) -> Result<Self> {
+        if channels == 0 || rate == 0 || out_rate == 0 {
+            return Err(anyhow!("DSD without channels or a rate"));
+        }
         let mono = ff::ChannelLayout::default(1);
-        let id = if layout.lsb { ff::codec::Id::DSD_LSBF } else { ff::codec::Id::DSD_MSBF };
-        let codec = ff::decoder::find(id).context("FFmpeg lacks a DSD decoder")?;
         let mut like = ff::frame::Audio::empty();
         like.set_format(Sample::F32(Type::Planar));
         like.set_channel_layout(mono);
         like.set_rate(rate);
         let channel = || -> Result<Channel> {
-            let mut ctx = ff::codec::context::Context::new_with_codec(codec);
-            // SAFETY: the context is allocated and not opened yet; the frame has its format set.
-            let mut resampler = unsafe {
-                let p = ctx.as_mut_ptr();
-                (*p).sample_rate = rate as i32;
-                ff::ffi::av_channel_layout_default(&mut (*p).ch_layout, 1);
-                if out_rate == rate { None } else { Some(Resampler::new(like.as_ptr(), out_rate, gain, false)?) }
-            };
-            if let Some(r) = resampler.as_mut() {
+            let resampler = if out_rate == rate {
+                None
+            } else {
+                // SAFETY: the frame describes our mono, planar float samples.
+                let mut r = unsafe { Resampler::new(like.as_ptr(), out_rate, gain, false)? };
                 r.whole = whole;
-            }
-            Ok(Channel { dec: ctx.decoder().audio()?, frame: ff::frame::Audio::empty(), resampler, bytes: Vec::new(), out: Vec::new() })
+                Some(r)
+            };
+            Ok(Channel { filter: filter::Filter::new(), resampler, out: Vec::new() })
         };
         let channels = (0..channels).map(|_| channel()).collect::<Result<Vec<_>>>()?;
-        if channels.is_empty() || rate == 0 {
-            return Err(anyhow!("DSD without channels or a rate"));
-        }
         Ok(DsdPcm { layout, rate, out_rate, channels, workers: vec![()], packets: Vec::new() })
     }
 
@@ -114,7 +109,8 @@ impl DsdPcm {
     pub fn reset(&mut self) -> Result<()> {
         self.packets.clear();
         for c in &mut self.channels {
-            c.dec.flush();
+            c.filter.reset();
+            c.out.clear();
             if let Some(r) = c.resampler.as_mut() {
                 // SAFETY: it was set up in `new`.
                 unsafe { r.reset()? };
@@ -188,29 +184,74 @@ impl Channel {
             if from == to {
                 continue;
             }
-            self.bytes.clear();
-            if layout.planar {
-                self.bytes.extend_from_slice(&packet[c * len..][from..to]);
+            let (input, stride) = if layout.planar {
+                (&packet[c * len + from..c * len + to], 1)
             } else {
-                self.bytes.extend(packet[from * n + c..].iter().step_by(n).take(to - from));
+                (&packet[from * n + c..to * n], n)
+            };
+            let samples = self.filter.run(input, stride, layout.lsb);
+            match self.resampler.as_mut() {
+                // SAFETY: this resampler was configured for one plane of f32.
+                Some(r) => self.out.extend(unsafe { r.run_mono(samples) }),
+                None => self.out.extend(samples.iter().map(|&v| (v as f64 * 2147483648.0) as i32)),
             }
-            self.convert_bytes();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_matches_reference_float_samples() {
+        use md5::{Digest, Md5};
+        // FFmpeg 9.1, DSD_MSBF to f32le at the byte rate, one channel of a stereo DFF.
+        let data: Vec<_> = (0..65537u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        let mut filter = filter::Filter::new();
+        let samples = filter.run(&data, 1, false).to_vec();
+        let mut hash = Md5::new();
+        for sample in &samples {
+            hash.update(sample.to_le_bytes());
+        }
+        assert_eq!(format!("{:x}", hash.finalize()), "2c40e104b99df8d37a0da08fa0a47f40");
+
+        // Cross the filter's history boundary in both directions, with other channels in between.
+        for len in [1, 5, 11, 12, 4096, 4704] {
+            filter.reset();
+            for (packet, expected) in data.chunks(len).zip(samples.chunks(len)) {
+                let bytes: Vec<_> = packet.iter().flat_map(|b| [b.reverse_bits(), 0, 255]).collect();
+                assert_eq!(filter.run(&bytes, 3, true), expected);
+            }
         }
     }
 
-    fn convert_bytes(&mut self) {
-        let len = self.bytes.len();
-        let sent = self.dec.send_packet(&ff::Packet::copy(&self.bytes));
-        if sent.is_err() || self.dec.receive_frame(&mut self.frame).is_err() {
-            // Only for want of memory. All channels must stay together.
-            self.frame = ff::frame::Audio::new(Sample::F32(Type::Planar), len, ff::ChannelLayout::default(1));
-            self.frame.set_rate(self.dec.rate());
-            self.frame.data_mut(0).fill(0);
-        }
-        match self.resampler.as_mut() {
-            // SAFETY: the frame is one of the format that the resampler was made for.
-            Some(r) => self.out.extend(unsafe { r.run(self.frame.as_ptr()) }),
-            None => self.out.extend(self.frame.plane::<f32>(0).iter().map(|v| (*v as f64 * 2147483648.0) as i32)),
+    #[test]
+    fn channel_layout_threads_and_rewind_agree() {
+        let channels = 6;
+        let data: Vec<_> = (0..257 * channels).map(|i| (i * 71 + i / 13) as u8).collect();
+        for out_rate in [352_800, 176_400, 48_000] {
+            let mut expected = None;
+            for layout in [Layout::PLAIN, Layout { planar: true, lsb: false }, Layout { planar: false, lsb: true }, Layout { planar: true, lsb: true }] {
+                let mut d = DsdPcm::new(layout, channels, 352_800, out_rate, 1.0, true).unwrap();
+                for threads in [1, 4] {
+                    d.spread(threads);
+                    d.reset().unwrap();
+                    for packet in data.chunks(41 * channels) {
+                        let mut bytes = if layout.planar {
+                            (0..channels).flat_map(|c| packet.iter().skip(c).step_by(channels).copied()).collect()
+                        } else {
+                            packet.to_vec()
+                        };
+                        if layout.lsb { bytes.iter_mut().for_each(|b| *b = b.reverse_bits()); }
+                        d.packets.push(bytes);
+                    }
+                    let mut pcm = d.convert();
+                    pcm.extend(d.rest());
+                    assert!(!pcm.is_empty());
+                    assert_eq!(&pcm, expected.get_or_insert_with(|| pcm.clone()));
+                }
+            }
         }
     }
 }
