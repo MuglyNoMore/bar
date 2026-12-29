@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the C libraries Player mode needs (libbluray, libsoxr, LAME, FFmpeg, libsmb2, libnfs) for
+# Builds the C libraries Player mode needs (libbluray, libsoxr, LAME, Opus, FFmpeg, libsmb2, libnfs) for
 # one Android ABI.
 #
 #   android/native/build-deps.sh arm64-v8a     (phones and tablets)
@@ -22,13 +22,14 @@ BLURAY=libbluray-1.5.0
 UDFREAD=libudfread-1.2.0
 SOXR=soxr-0.1.3-Source
 LAME=lame-4.1
+OPUS=opus-1.6.1
 # What FFmpeg is and is built with: a change rebuilds it, and so does a new LAME. For a new version
 # of one of the others, delete its library in $OUT/lib first.
 # Keep container demuxers and parsers for audio in video files. Network shares
 # arrive through Barfoo's own AVIO callbacks.
 AUDIO=$(tr -d '\r' < "$(dirname "$0")/../../tools/ffmpeg-audio.txt" | paste -sd, -)
 test -n "$AUDIO" || exit 1
-FFMPEG_WITH="$FFMPEG $LAME aac mp4 ogg static-swr file $AUDIO"
+FFMPEG_WITH="$FFMPEG $LAME aac mp4 ogg $OPUS file $AUDIO"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in
@@ -109,6 +110,17 @@ echo "$LAME" > "$OUT/lib/.lame-version"
 rm -f "$OUT/lib/.ffmpeg-with"
 fi
 
+# FFmpeg's native Opus decoder requires libswresample. Link libopus instead.
+if [ "$(cat "$OUT/lib/.opus-version" 2>/dev/null)" != "$OPUS" ] || [ ! -f "$OUT/lib/libopus.a" ]; then
+cmake -S "$DEPS/src/$OPUS" -B "$BUILD/$OPUS" -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-$API -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX="$OUT"
+cmake --build "$BUILD/$OPUS" -j"$JOBS"
+cmake --install "$BUILD/$OPUS"
+echo "$OPUS" > "$OUT/lib/.opus-version"
+rm -f "$OUT/lib/.ffmpeg-with"
+fi
+
 # FFmpeg: shared libraries, decoders and demuxers, and the little barfoo writes with: the
 # spdif muxer, and MP3 (LAME) and AAC encoding with their mp3 and ipod (M4A) muxers.
 # Use paths relative to the build folder: FFmpeg keeps its
@@ -129,18 +141,12 @@ PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" PKG_CONFIG_PATH= \
     --enable-libmp3lame --enable-encoder=libmp3lame --enable-encoder=aac \
     --enable-muxer=mp3 --enable-muxer=ipod --enable-muxer=mp4 --enable-muxer=ogg --enable-protocol=file \
     --disable-hwaccels --disable-indevs --disable-outdevs --disable-filters \
-    --disable-avdevice --disable-avfilter --disable-swscale \
+    --disable-avdevice --disable-avfilter --disable-swscale --disable-swresample --enable-libopus \
     --disable-libbluray --pkg-config=pkg-config --pkg-config-flags=--static --disable-libsoxr --extra-libs=-lm \
     --extra-cflags=-I../../../$ABI/include --extra-ldflags=-L../../../$ABI/lib \
     --disable-debug
-# Keep FFmpeg's Opus and DSD decoders, but link their resampler into libavcodec.
-# FFmpeg also passes its transitive dependencies to the libavformat linker.
-cat > barfoo.mak <<'EOF'
-avcodecLINK_EXTRA := $(subst -lswresample,libswresample/libswresample.a,$(avcodecLINK_EXTRA))
-avformatLINK_EXTRA := $(filter-out -lswresample,$(avformatLINK_EXTRA))
-EOF
-make -j"$JOBS" libswresample/libswresample.a
-make -j"$JOBS" -f Makefile -f barfoo.mak install DESTDIR="$OUT"
+make -j"$JOBS"
+make install DESTDIR="$OUT"
 echo "$FFMPEG_WITH" > "$OUT/lib/.ffmpeg-with"
 fi
 

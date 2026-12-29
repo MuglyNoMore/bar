@@ -80,7 +80,7 @@ const DITHER_SEED: u64 = 0x2545_f491_4f6c_dd1d;
 enum Engine {
     Float(crate::soxr::Stream<f32>),
     Double(crate::soxr::Stream<f64>),
-    #[cfg(test)]
+    #[cfg(all(test, not(any(windows, target_os = "android"))))]
     Av(*mut ff::ffi::SwrContext),
 }
 
@@ -132,7 +132,7 @@ pub struct Resampler {
     pub whole: bool,
 }
 // Tests also hold an exclusively owned FFmpeg reference context.
-#[cfg(test)]
+#[cfg(all(test, not(any(windows, target_os = "android"))))]
 unsafe impl Send for Resampler {}
 
 impl Resampler {
@@ -156,7 +156,7 @@ impl Resampler {
         match &mut self.engine {
             Engine::Float(s) => s.reset()?,
             Engine::Double(s) => s.reset()?,
-            #[cfg(test)]
+            #[cfg(all(test, not(any(windows, target_os = "android"))))]
             Engine::Av(ctx) => {
                 ff::ffi::swr_close(*ctx);
                 if ff::ffi::swr_init(*ctx) < 0 { bail!("cannot reset sample rate conversion"); }
@@ -168,7 +168,7 @@ impl Resampler {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(any(windows, target_os = "android"))))]
     unsafe fn build(f: *const ff::ffi::AVFrame, out_rate: u32, soxr: Option<u8>) -> Result<*mut ff::ffi::SwrContext> {
         let mut swr = std::ptr::null_mut();
         let r = ff::ffi::swr_alloc_set_opts2(
@@ -257,7 +257,7 @@ impl Resampler {
                 });
                 s.run(data.as_deref())?.into_iter().map(|x| (x * 2147483648.).round_ties_even() as i32).collect()
             }
-            #[cfg(test)]
+            #[cfg(all(test, not(any(windows, target_os = "android"))))]
             Engine::Av(ctx) => {
                 let n = n.try_into()?;
                 let cap = ff::ffi::swr_get_out_samples(*ctx, n).max(0);
@@ -291,7 +291,7 @@ impl Resampler {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(windows, target_os = "android"))))]
 impl Drop for Resampler {
     fn drop(&mut self) {
         if let Engine::Av(ctx) = &mut self.engine { unsafe { ff::ffi::swr_free(ctx) } }
@@ -700,6 +700,20 @@ impl Decoder {
         let mut pcm_bits: Option<u8> = None;
         // Where the audio should end, when the source says (for spotting data that runs out).
         let mut expected: Option<f64> = None;
+        let open_audio = |mut ctx: ff::codec::context::Context| -> Result<ff::decoder::Audio> {
+            // libopus defaults to 16-bit. Keep its float samples, and let our
+            // DSD filter handle raw output even on systems with libswresample.
+            let format = match ctx.id() {
+                ff::codec::Id::OPUS => Some(Sample::F32(Type::Packed)),
+                ff::codec::Id::DST | ff::codec::Id::WAVPACK => Some(Sample::DSD),
+                _ => None,
+            };
+            if let Some(fmt) = format {
+                // SAFETY: this context belongs to us and has not been opened yet.
+                unsafe { (*ctx.as_mut_ptr()).request_sample_fmt = fmt.into() };
+            }
+            Ok(ctx.decoder().audio()?)
+        };
         let raw_decoder = |id: ff::codec::Id, rate: u32, channels: u16| -> Result<ff::decoder::Audio> {
             let codec = ff::decoder::find(id).ok_or_else(|| anyhow!("FFmpeg lacks a {id:?} decoder"))?;
             let mut ctx = ff::codec::context::Context::new_with_codec(codec);
@@ -710,7 +724,7 @@ impl Decoder {
                     ff::ffi::av_channel_layout_default(&mut (*p).ch_layout, channels as i32);
                 }
             }
-            Ok(ctx.decoder().audio()?)
+            open_audio(ctx)
         };
         let output = output.unwrap_or_default();
         let limited = |rate: u32| max_rate.map_or(rate, |m| under(rate, m));
@@ -803,7 +817,7 @@ impl Decoder {
                 return Ok(d);
             }
             let codec = ctx.id().name().to_string();
-            let dec = ctx.decoder().audio()?;
+            let dec = open_audio(ctx)?;
             (Source::File { ictx, stream, tb, start, bd: Some(Box::new(seeker)) }, Some(dec), codec)
         } else if is_iso(path) {
             let titles = dvda::open_disc(path)?;
@@ -862,7 +876,7 @@ impl Decoder {
                 let order = (0..channels as u32).map(|i| unsafe { ff::ffi::av_channel_layout_channel_from_index(&(*ctx.as_ptr()).ch_layout, i) } as i32);
                 layout = Some((order.collect(), None));
             }
-            let dec = if dsd.is_some() { None } else { Some(ctx.decoder().audio()?) };
+            let dec = if dsd.is_some() { None } else { Some(open_audio(ctx)?) };
             if dst {
                 let dst = OwnDst::new(channels, rate);
                 (Source::DstFile { ictx, stream, tb, start, dst, times: Default::default() }, dec, codec)
@@ -900,7 +914,7 @@ impl Decoder {
         // SACD output is always decimated, so its rate is known before decoding.
         if let Source::Sacd { .. } = &d.src {
             if let Some(dec) = &d.dec {
-                d.fmt.rate = limited(dsd_pcm_rate(unsafe { (*dec.as_ptr()).sample_rate } as u32));
+                d.fmt.rate = if output.dsd_rate != 0 { output.dsd_rate } else { limited(dsd_pcm_rate(unsafe { (*dec.as_ptr()).sample_rate } as u32)) };
             }
             d.sacd_seek(0)?;
         }
@@ -908,7 +922,18 @@ impl Decoder {
         if !d.pull()? {
             return Err(anyhow!("no decodable audio in {path}"));
         }
-        if d.dsd.is_none() {
+        if d.dsd.is_none() && d.frame.format() == Sample::DSD {
+            let ch = d.frame.channels() as usize;
+            let rate = d.frame.rate();
+            d.dsd = from_dsd(Layout::PLAIN, rate, ch)?;
+            let out = d.dsd.as_ref().unwrap().out_rate;
+            let bits = if out == rate || output.whole { 32 } else { 24 };
+            let chmap = layout.map(|l| l.0).unwrap_or_else(|| {
+                // SAFETY: pull left a live frame with this many channels.
+                (0..ch as u32).map(|i| unsafe { ff::ffi::av_channel_layout_channel_from_index(&(*d.frame.as_ptr()).ch_layout, i) as i32 }).collect()
+            });
+            d.fmt = PcmFormat { rate: out, channels: ch as u16, bits, chmap, spdif: None };
+        } else if d.dsd.is_none() {
             // SAFETY: `pull` left a frame.
             unsafe { d.format_of_frame(layout, limited, output)? };
             // Resampled audio is 24-bit, whatever the disc's was.
@@ -1124,7 +1149,8 @@ impl Decoder {
             return p.read();
         }
         native!(Flac, WavPack, Mlp, Dts);
-        if let Some(mut dsd) = self.dsd.take() {
+        if self.dec.is_none() {
+            let Some(mut dsd) = self.dsd.take() else { return Ok(false) };
             let got = self.pull_dsd(&mut dsd);
             self.dsd = Some(dsd);
             return got;
@@ -1388,7 +1414,8 @@ impl Decoder {
                 None => Ok(data),
             };
         }
-        if let Some(mut dsd) = self.dsd.take() {
+        if self.dec.is_none() && self.dsd.is_some() {
+            let mut dsd = self.dsd.take().unwrap();
             let samples = self.convert_dsd(&mut dsd);
             self.dsd = Some(dsd);
             return samples;
@@ -1405,6 +1432,15 @@ impl Decoder {
                 self.pos = pts as f64 / 90000.0;
             }
             self.resync = false;
+        }
+        if let Some(dsd) = self.dsd.as_mut() {
+            // FFmpeg returns packed MSB-first bytes, one per channel per sample.
+            if self.frame.format() != Sample::DSD || self.frame.channels() as usize != dsd.channels() || self.frame.rate() != dsd.rate {
+                bail!("DSD format changed during decoding");
+            }
+            let len = self.frame.samples().checked_mul(dsd.channels()).context("DSD frame too long")?;
+            dsd.packets.push(self.frame.data(0).get(..len).context("short DSD frame")?.to_vec());
+            return dsd.convert();
         }
         if let Some(r) = self.resampler.as_mut().filter(|r| !r.buffered_pcm) {
             return unsafe { r.run(self.frame.as_ptr()) };
@@ -2504,6 +2540,7 @@ mod tests {
         assert_eq!(pcm, convert(Sample::F64(Type::Packed), normalised.as_ptr().cast()));
     }
 
+    #[cfg(not(any(windows, target_os = "android")))]
     #[test]
     fn ffmpeg_reference_reset() {
         init();
@@ -2521,6 +2558,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(any(windows, target_os = "android")))]
     #[test]
     fn direct_soxr_matches_ffmpeg_soxr() {
         init();
@@ -2816,6 +2854,7 @@ mod tests {
         std::fs::remove_file(p).unwrap();
     }
 
+    #[cfg(not(any(windows, target_os = "android")))]
     #[test]
     fn local_precision_matches_sox_for_each_preset() {
         init();

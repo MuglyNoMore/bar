@@ -81,7 +81,7 @@ pub struct Encoder<'a> {
     ctx: *mut ffi::AVCodecContext,
     /// Only used when the encoder needs a different speaker layout.
     remix: Option<Vec<Vec<f64>>>,
-    #[cfg(test)]
+    #[cfg(all(test, not(any(windows, target_os = "android"))))]
     swr: *mut ffi::SwrContext,
     frame: *mut ffi::AVFrame,
     pkt: *mut ffi::AVPacket,
@@ -147,7 +147,7 @@ impl<'a> Encoder<'a> {
         Encoder {
             ctx: null_mut(), remix: None, frame: null_mut(), pkt: null_mut(), oc, out, channels,
             size: 0, pending: Vec::new(), sent: 0,
-            #[cfg(test)]
+            #[cfg(all(test, not(any(windows, target_os = "android"))))]
             swr: null_mut(),
         }
     }
@@ -220,7 +220,7 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(any(windows, target_os = "android"))))]
     unsafe fn setup_swr(&mut self, given: &Layout, rate: u32) -> Result<()> {
         let ctx = self.ctx;
         check(
@@ -277,7 +277,7 @@ impl<'a> Encoder<'a> {
     /// Fill the writable frame allocated by open, with at most self.size frames.
     unsafe fn prepare(&mut self, samples: &[i32]) -> Result<()> {
         let planes = (*self.frame).extended_data;
-        #[cfg(test)]
+        #[cfg(all(test, not(any(windows, target_os = "android"))))]
         if !self.swr.is_null() {
             let input = samples.as_ptr().cast::<u8>();
             let n = (*self.frame).nb_samples;
@@ -379,7 +379,7 @@ impl Drop for Encoder<'_> {
         unsafe {
             ffi::av_frame_free(&mut self.frame);
             ffi::av_packet_free(&mut self.pkt);
-            #[cfg(test)]
+            #[cfg(all(test, not(any(windows, target_os = "android"))))]
             if !self.swr.is_null() { ffi::swr_free(&mut self.swr); }
             ffi::avcodec_free_context(&mut self.ctx);
             if !self.oc.is_null() {
@@ -408,6 +408,7 @@ mod tests {
         assert_eq!(samples, [1, 2, 3, 4, 5, 6]);
     }
 
+    #[cfg(not(any(windows, target_os = "android")))]
     #[test]
     fn native_planes_match_swresample_packets() {
         crate::decode::init();

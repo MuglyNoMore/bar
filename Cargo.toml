@@ -45,7 +45,7 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[dev-dependencies]
+[target.'cfg(not(any(windows, target_os = "android")))'.dev-dependencies]
 # Reference comparisons only. The shipped player has no libswresample calls.
 ffmpeg-next = { version = "9.1", default-features = false, features = ["software-resampling"] }
 

@@ -532,13 +532,13 @@ fn channel_mask(layout: &[i32]) -> u32 {
 }
 
 /// Independent reference for the SoX comparison tests.
-#[cfg(test)]
+#[cfg(all(test, not(any(windows, target_os = "android"))))]
 struct Swr {
     ctx: *mut ff::ffi::SwrContext,
     ch: usize,
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(windows, target_os = "android"))))]
 impl Swr {
     fn new(ch: usize, from: u32, to: u32, bits: u8) -> Result<Self> {
         unsafe {
@@ -584,7 +584,7 @@ impl Swr {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(windows, target_os = "android"))))]
 impl Drop for Swr {
     fn drop(&mut self) {
         unsafe { ff::ffi::swr_free(&mut self.ctx) }
@@ -1025,25 +1025,29 @@ mod tests {
         for (from, to, bits) in [(96_000, 44_100, 16), (96_000, 44_100, 20), (96_000, 44_100, 24),
                                  (96_000, 44_100, 28), (44_100, 192_000, 32)] {
             let mut direct = crate::soxr::Stream::double(ch, from, to, bits).unwrap();
+            #[cfg(not(any(windows, target_os = "android")))]
             let mut reference = Swr::new(ch, from, to, bits).unwrap();
             let mut samples = vec![0.0; 12345 * ch];
             for (i, frame) in samples.chunks_exact_mut(ch).enumerate() {
                 frame[2] = (i as i32).wrapping_mul(979_797_979) as f64 / 2147483648.;
             }
             let mut got = Vec::new();
+            #[cfg(not(any(windows, target_os = "android")))]
             let mut expected = Vec::new();
             for part in samples.chunks(431 * ch) {
                 got.extend(direct.run(Some(part)).unwrap());
+                #[cfg(not(any(windows, target_os = "android")))]
                 expected.extend(reference.run(part));
             }
             got.extend(direct.run(None).unwrap());
+            #[cfg(not(any(windows, target_os = "android")))]
             expected.extend(reference.run(&[]));
             assert_eq!(got.len(), (12345.0 * to as f64 / from as f64).round() as usize * ch);
             assert!(got.iter().any(|&x| x != 0.0));
             assert!(got.iter().enumerate().all(|(i, &v)| i % ch == 2 || v == 0.0));
             // FFmpeg may have only its own resampler.
-            let config = unsafe { std::ffi::CStr::from_ptr(ff::ffi::swresample_configuration()) };
-            if config.to_string_lossy().contains("--enable-libsoxr") {
+            #[cfg(not(any(windows, target_os = "android")))]
+            if unsafe { std::ffi::CStr::from_ptr(ff::ffi::swresample_configuration()) }.to_string_lossy().contains("--enable-libsoxr") {
                 assert!(got == expected, "{from} to {to}");
             }
         }

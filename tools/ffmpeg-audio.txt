@@ -144,7 +144,7 @@ mpc8
 msnsiren
 nellymoser
 on2avc
-opus
+libopus
 osq
 paf_audio
 pcm_alaw
