@@ -113,6 +113,8 @@ pub fn read_with_pictures(path: &str) -> Result<(Fields, usize)> {
         (i.tags, i.pictures.len())
     } else if let Some(p) = crate::pcm::Reader::probe(path) {
         (p.tags, 0)
+    } else if crate::dsdfile::Reader::probe(path).is_some() {
+        (Vec::new(), 0)
     } else {
         let (ictx, idx) = crate::decode::open_input(path)?;
         let pictures = ictx.streams().filter(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)).count();
@@ -511,7 +513,7 @@ pub fn has_picture(path: &str) -> bool {
 }
 
 fn ff_input(path: &str) -> Option<ffmpeg_next::format::context::Input> {
-    if crate::pcm::Reader::probe(path).is_some() { return None; }
+    if crate::pcm::Reader::probe(path).is_some() || crate::dsdfile::Reader::probe(path).is_some() { return None; }
     ffmpeg_next::format::input(&path).ok()
 }
 

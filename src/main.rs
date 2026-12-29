@@ -15,6 +15,7 @@ mod cue;
 mod db;
 mod decode;
 mod dlna;
+mod dsdfile;
 mod dsdpad;
 mod dsdpcm;
 mod dsdsrc;

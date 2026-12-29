@@ -183,6 +183,7 @@ enum Source {
     /// `bd`: a Blu-ray playlist, sought by libbluray's entry points (FFmpeg's own timestamp
     /// search doesn't work across its clips); `start` then follows the clip being read.
     File { ictx: ff::format::context::Input, stream: usize, tb: f64, start: f64, bd: Option<Box<crate::bluray::Seeker>> },
+    DsdFile { reader: Box<crate::dsdfile::Reader>, own_dst: Option<OwnDst> },
     /// DST in a file (DFF), unpacked by barfoo's decoder as for an SACD. `times`: those of the
     /// frames read ahead.
     DstFile { ictx: ff::format::context::Input, stream: usize, tb: f64, start: f64, dst: OwnDst, times: VecDeque<Option<i64>> },
@@ -205,6 +206,16 @@ enum Source {
     /// A DTS stream stored as 16-bit PCM (DTS-CD rips): `inner` yields the PCM, whose bytes
     /// are cut into DTS frames of `spacing` bytes.
     DtsPcm { inner: Box<Decoder>, buf: Vec<u8>, spacing: usize },
+}
+
+impl Source {
+    fn dst(&mut self) -> Option<&mut OwnDst> {
+        match self {
+            Source::Sacd { own_dst, .. } | Source::DsdFile { own_dst, .. } => own_dst.as_mut(),
+            Source::DstFile { dst, .. } => Some(dst),
+            _ => None,
+        }
+    }
 }
 
 /// barfoo's DST decoder, which does several frames at a time, and those not yet used.
@@ -582,7 +593,16 @@ impl Decoder {
         };
         let mut dsd = None;
         let sacd = if is_iso(path) { sacd::Image::open(path).ok() } else { None };
-        let (src, dec, codec) = if let Some(w) = packed_dsd {
+        let file = crate::dsdfile::Reader::open(path).filter(|f| !f.packed() || std::env::var("BARFOO_FFMPEG_DST").is_err());
+        let (src, dec, codec) = if let Some(f) = file {
+            let channels = f.chmap.len();
+            dsd = from_dsd(f.layout, f.rate, channels)?;
+            layout = Some((f.chmap.clone(), None));
+            expected = Some(f.duration());
+            let codec = f.codec().to_string();
+            let own_dst = f.packed().then(|| OwnDst::new(channels, f.rate));
+            (Source::DsdFile { reader: Box::new(f), own_dst }, None, codec)
+        } else if let Some(w) = packed_dsd {
             dsd = from_dsd(Layout::PLAIN, w.fmt.rate, w.fmt.channels as usize)?;
             layout = Some((w.fmt.chmap.clone(), None));
             expected = w.duration();
@@ -821,10 +841,10 @@ impl Decoder {
         if let Some(dsd) = self.dsd.as_mut() {
             dsd.spread(threads);
         }
-        match &mut self.src {
-            Source::Sacd { own_dst: Some(dst), .. } | Source::DstFile { dst, .. } => dst.frames.spread(threads),
-            Source::WavPackDsd(w) => w.spread(threads),
-            _ => {}
+        if let Some(dst) = self.src.dst() {
+            dst.frames.spread(threads);
+        } else if let Source::WavPackDsd(w) = &mut self.src {
+            w.spread(threads);
         }
     }
 
@@ -832,17 +852,17 @@ impl Decoder {
     /// most of the time, and goes on while what came before is converted.
     fn use_lent(&mut self, dsd: &mut DsdPcm) {
         let Some(threads) = crate::spread::lent() else { return };
-        let (Source::Sacd { own_dst: Some(dst), .. } | Source::DstFile { dst, .. }) = &mut self.src else { return };
+        let Some(dst) = self.src.dst() else { return };
         let converting = if threads > 1 { (threads / 2).clamp(2, dsd.channels().max(2)) } else { 1 };
         dsd.spread(converting);
         dst.frames.share(if threads > 1 { threads.saturating_sub(converting).max(1) } else { 1 });
     }
 
     /// How many bytes of DSD to read and convert at once.
-    fn dsd_at_once(&self, dsd: &DsdPcm) -> usize {
-        match &self.src {
+    fn dsd_at_once(&mut self, dsd: &DsdPcm) -> usize {
+        match self.src.dst() {
             // All that is unpacked at once, so that unpacking and converting always go on together.
-            Source::Sacd { own_dst: Some(dst), .. } | Source::DstFile { dst, .. } if dsd.is_spread() && crate::spread::lent().is_some() => {
+            Some(dst) if dsd.is_spread() && crate::spread::lent().is_some() => {
                 dsd.at_once().max(dst.frames.at_once() * dst.frames.frame_bytes())
             }
             _ => dsd.at_once(),
@@ -1018,7 +1038,7 @@ impl Decoder {
                     Err(e) => return Err(e.into()),
                 },
                 // Handled above.
-                Source::Pcm(_) | Source::Flac(_) | Source::WavPack(_) | Source::Mlp(_) | Source::Dts(_) | Source::WavPackDsd(_) | Source::DstFile { .. } => return Ok(false),
+                Source::Pcm(_) | Source::Flac(_) | Source::WavPack(_) | Source::Mlp(_) | Source::Dts(_) | Source::WavPackDsd(_) | Source::DsdFile { .. } | Source::DstFile { .. } => return Ok(false),
                 Source::DtsPcm { inner, buf, spacing } => {
                     // Top up to one whole frame, aligned on a sync word.
                     let mut ended = false;
@@ -1099,7 +1119,8 @@ impl Decoder {
             if let Some(e) = self.failed.take() {
                 return Err(e);
             }
-            dsd.packets = self.read_dsd(self.dsd_at_once(dsd), dsd.bytes_per_second(), self.pos)?;
+            let at_once = self.dsd_at_once(dsd);
+            dsd.packets = self.read_dsd(at_once, dsd.bytes_per_second(), self.pos)?;
         }
         Ok(!dsd.packets.is_empty())
     }
@@ -1107,7 +1128,7 @@ impl Decoder {
     /// Converts what `pull_dsd` read. Where that is shared out over threads, the next stretch is unpacked
     /// meanwhile: neither can use all of them all the time.
     fn convert_dsd(&mut self, dsd: &mut DsdPcm) -> Vec<i32> {
-        let unpacks = matches!(self.src, Source::WavPackDsd(_) | Source::DstFile { .. } | Source::Sacd { own_dst: Some(_), .. });
+        let unpacks = matches!(self.src, Source::WavPackDsd(_)) || self.src.dst().is_some();
         if !unpacks || !dsd.is_spread() {
             return dsd.convert();
         }
@@ -1178,6 +1199,11 @@ impl Decoder {
         };
         match &mut self.src {
             Source::File { ictx, stream, .. } => packet(ictx, *stream),
+            Source::DsdFile { reader, own_dst } => {
+                let Some(dst) = own_dst else { return Ok(reader.read()?.map(|data| (data, None))) };
+                let unpacked = dst.next(|| reader.read())?;
+                Ok(unpacked.map(|u| (or_silence(u, dst, &mut self.diag, at), None)))
+            }
             Source::DstFile { ictx, stream, dst, times, .. } => {
                 let read = || {
                     Ok(packet(ictx, *stream)?.map(|(data, time)| {
@@ -1437,13 +1463,19 @@ impl Decoder {
                 self.pos = secs;
                 self.resync = true;
             }
-            Source::WavPackDsd(w) => {
+            Source::WavPackDsd(_) | Source::DsdFile { .. } => {
                 // From a little before, for the conversion's filters, and on a whole 1/75 s, so
                 // that the PCM's samples fall where they do without a jump.
                 let unit = sacd::FRAMES_PER_SEC as f64;
                 let from = ((secs * unit).floor() - SACD_PREROLL as f64).max(0.0) / unit;
-                w.seek(from)?;
-                self.pos = from;
+                self.pos = match &mut self.src {
+                    Source::DsdFile { reader, own_dst } => {
+                        if let Some(dst) = own_dst { dst.ahead.clear(); }
+                        reader.seek(from)?
+                    }
+                    Source::WavPackDsd(w) => { w.seek(from)?; from }
+                    _ => unreachable!(),
+                };
                 self.trim_to = Some(secs);
                 self.resync = false;
             }
@@ -1544,7 +1576,7 @@ impl Stream {
         let (path, subtrack) = (track.path.as_str(), track.subtrack);
         // Compressed WAVs still get their usual passthrough opportunity.
         let pcm = crate::pcm::Reader::playback(path, None);
-        let passthrough = if pcm.is_some() || crate::flacsrc::is_flac(path) || path.to_ascii_lowercase().ends_with(".wv") {
+        let passthrough = if pcm.is_some() || crate::dsdfile::candidate(path) || crate::flacsrc::is_flac(path) || path.to_ascii_lowercase().ends_with(".wv") {
             // Never a bitstream a receiver takes: no need to open it to see.
             Ok(crate::spdif::Tried::No(None))
         } else if subtrack == 0 && !is_iso(path) {
@@ -1660,12 +1692,17 @@ pub fn probe_file(path: &str) -> Result<Vec<Track>> {
     let flac = if crate::flacsrc::is_flac(path) { crate::flacsrc::info(path)? } else { None };
     // FFmpeg refuses WavPack whose channels have no speakers, which barfoo plays.
     let pcm = crate::pcm::Reader::probe(path);
-    let input = if flac.is_none() && pcm.is_none() { Some(open_input(path)) } else { None };
+    let dsd = crate::dsdfile::Reader::probe(path);
+    let input = if flac.is_none() && pcm.is_none() && dsd.is_none() { Some(open_input(path)) } else { None };
     let own = match &input {
         Some(Err(_)) if path.to_ascii_lowercase().ends_with(".wv") => crate::wavpack::Decoder::open(path)?,
         _ => None,
     };
-    let (codec, rate, channels, bits, duration, bitrate) = if let Some(p) = pcm {
+    let (codec, rate, channels, bits, duration, bitrate) = if let Some(f) = dsd {
+        let duration = (f.container_duration() * 1e6).round() / 1e6;
+        let kbps = size as f64 * 8.0 / duration / 1000.0;
+        (f.codec().to_string(), f.rate, f.chmap.len() as u16, if f.packed() { 0 } else { 8 }, duration, kbps as u32)
+    } else if let Some(p) = pcm {
         // Keep playlist durations at the same microsecond precision as the other containers.
         let duration = (p.duration() * 1e6).round() / 1e6;
         let kbps = size as f64 * 8.0 / duration / 1000.0;
