@@ -25,11 +25,12 @@ LAME=lame-4.1
 OPUS=opus-1.6.1
 # What FFmpeg is and is built with: a change rebuilds it, and so does a new LAME. For a new version
 # of one of the others, delete its library in $OUT/lib first.
-# Keep container demuxers and parsers for audio in video files. Network shares
-# arrive through Barfoo's own AVIO callbacks.
+# Skip standalone non-audio inputs. Keep parsers and containers carrying audio,
+# including video files. Network shares arrive through Barfoo's AVIO callbacks.
 AUDIO=$(tr -d '\r' < "$(dirname "$0")/../../tools/ffmpeg-audio.txt" | paste -sd, -)
-test -n "$AUDIO" || exit 1
-FFMPEG_WITH="$FFMPEG $LAME aac mp4 native-iec61937 $OPUS file $AUDIO"
+SKIP_DEMUXERS=$(tr -d '\r' < "$(dirname "$0")/../../tools/ffmpeg-skip-demuxers.txt" | paste -sd, -)
+test -n "$AUDIO" && test -n "$SKIP_DEMUXERS" || exit 1
+FFMPEG_WITH="$FFMPEG $LAME aac mp4 native-iec61937 $OPUS file $AUDIO $SKIP_DEMUXERS"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in
@@ -138,7 +139,7 @@ PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" PKG_CONFIG_PATH= \
     --ranlib=llvm-ranlib --strip=llvm-strip \
     --enable-shared --disable-static --enable-pic $ASM \
     --disable-programs --disable-doc --disable-network --disable-protocols \
-    --disable-decoders --enable-decoder="$AUDIO" \
+    --disable-decoders --enable-decoder="$AUDIO" --disable-demuxer="$SKIP_DEMUXERS" \
     --disable-encoders --disable-muxers \
     --enable-libmp3lame --enable-encoder=libmp3lame --enable-encoder=aac \
     --enable-muxer=mp3 --enable-muxer=ipod --enable-muxer=mp4 --enable-protocol=file \
