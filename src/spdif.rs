@@ -6,6 +6,37 @@ use anyhow::{anyhow, Result};
 use ffmpeg_next as ff;
 
 const DTS_PROFILE_HD_HRA: i32 = 50;
+/// Packets refused in a row that end the passthrough. TrueHD has up to 128 units from one major
+/// sync to the next, and a seek may land just after one.
+const REFUSED: u32 = 32;
+const REFUSED_TRUEHD: u32 = 256;
+
+/// TrueHD units before the place asked for, from the last major sync on: the receiver can only
+/// begin there, and would otherwise lose up to a tenth of a second of the track.
+#[derive(Default)]
+struct Lead(Vec<Vec<u8>>);
+
+impl Lead {
+    /// A unit before the place asked for.
+    fn hold(&mut self, unit: &[u8]) {
+        if burst::has_sync(unit) {
+            self.0.clear();
+        } else if self.0.is_empty() || self.0.len() >= REFUSED_TRUEHD as usize {
+            self.0.clear();
+            return;
+        }
+        self.0.push(unit.to_vec());
+    }
+
+    /// The first unit from that place on: what goes before it, and the bursts that makes.
+    fn send(&mut self, first: &[u8], mux: &mut Mux) -> Vec<u8> {
+        let units = std::mem::take(&mut self.0);
+        if burst::has_sync(first) {
+            return Vec::new();
+        }
+        units.iter().filter_map(|u| mux.write(u).ok()).flatten().collect()
+    }
+}
 
 pub struct Spdif {
     ictx: ff::format::context::Input,
@@ -22,6 +53,7 @@ pub struct Spdif {
     bd: Option<(Box<crate::bluray::Seeker>, f64, f64)>,
     /// Packets before this time (on the playlist) are passed over after a seek.
     skip_to: f64,
+    lead: Lead,
     /// For the decode-problem log: the track's name there, where its audio should end (file
     /// time, when the file says), and whether an early end was already reported.
     pub label: String,
@@ -126,6 +158,7 @@ impl Spdif {
             pos: 0.0,
             bd: None,
             skip_to: 0.0,
+            lead: Lead::default(),
             label: String::new(),
             expected: None,
             ended: false,
@@ -159,6 +192,9 @@ impl Spdif {
                     // On the playlist's timeline: before the chapter (or the seek target), or
                     // past its end.
                     if self.pos + 0.001 < self.skip_to {
+                        if self.codec == "truehd" {
+                            self.lead.hold(pkt.data().unwrap_or_default());
+                        }
                         continue;
                     }
                     if self.pos >= from + len {
@@ -166,9 +202,15 @@ impl Spdif {
                     }
                 }
             }
-            match self.mux.write(pkt.data().unwrap_or_default()) {
-                Ok(bytes) => {
+            let data = pkt.data().unwrap_or_default();
+            let mut before = self.lead.send(data, &mut self.mux);
+            match self.mux.write(data) {
+                Ok(mut bytes) => {
                     self.refused = 0;
+                    if !before.is_empty() {
+                        before.append(&mut bytes);
+                        bytes = before;
+                    }
                     if !bytes.is_empty() {
                         return Ok(Some(bytes));
                     }
@@ -177,7 +219,7 @@ impl Spdif {
                 // won't take the stream, which would otherwise play as nothing at all.
                 Err(e) => {
                     self.refused += 1;
-                    if self.refused >= 32 {
+                    if self.refused >= if self.codec == "truehd" { REFUSED_TRUEHD } else { REFUSED } {
                         let at = crate::track::fmt_time(self.track_pos());
                         crate::errlog::report(&self.label, &format!("passthrough stopped at {at}: {e}"));
                         return Err(anyhow!("passthrough: {e}"));
@@ -226,6 +268,8 @@ impl Spdif {
         }
         // A fresh muxer drops any half-assembled burst.
         self.mux = Mux::new(&self.codec, self.dtshd_rate);
+        self.lead = Lead::default();
+        self.refused = 0;
         self.pos = self.bd.as_ref().map(|b| b.1).unwrap_or(0.0) + secs;
         Ok(())
     }
@@ -265,6 +309,31 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(fits.unwrap() > 0);
         assert!(too_fast.is_err());
+    }
+
+    /// Wherever a chapter begins between two major syncs, the bursts are those from the sync before.
+    #[test]
+    fn truehd_begins_at_the_sync_before() {
+        // Only the headers count: a unit's time, and a sync in every 128th.
+        let units: Vec<Vec<u8>> = (0..600u16).map(|i| {
+            let mut unit = vec![i as u8; 400];
+            unit[2..4].copy_from_slice(&(i * 40).to_be_bytes());
+            unit[4..9].copy_from_slice(if i % 128 == 0 { &[0xf8, 0x72, 0x6f, 0xba, 0] } else { &[0; 5] });
+            unit
+        }).collect();
+        let bursts = |units: &[Vec<u8>], mux: &mut Mux| -> Vec<u8> { units.iter().flat_map(|u| mux.write(u).unwrap()).collect() };
+        for start in 0..=256 {
+            let (mut lead, mut mux) = (Lead::default(), Mux::new("truehd", None));
+            units[..start].iter().for_each(|u| lead.hold(u));
+            let mut sent = lead.send(&units[start], &mut mux);
+            sent.extend(bursts(&units[start..], &mut mux));
+            let expected = bursts(&units[start / 128 * 128..], &mut Mux::new("truehd", None));
+            assert!(!expected.is_empty() && sent == expected, "from unit {start}");
+        }
+        // Nothing to go back to: the units held must not begin without a sync.
+        let mut lead = Lead::default();
+        units[5..90].iter().for_each(|u| lead.hold(u));
+        assert!(lead.0.is_empty());
     }
 
     #[test]

@@ -122,6 +122,11 @@ pub(super) struct Mat {
     delta: i16,
 }
 
+/// Whether a TrueHD unit has a major sync, where alone a decoder can begin.
+pub(super) fn has_sync(packet: &[u8]) -> bool {
+    packet.get(4..7) == Some(&[0xf8, 0x72, 0x6f])
+}
+
 // The first substream may start with a restart header giving an explicit
 // output timestamp. Skip variable-length major sync and substream headers.
 fn restart(sync: &[u8]) -> Option<u16> {
@@ -142,7 +147,7 @@ impl Mat {
         ensure!((10..=8190).contains(&packet.len()), "invalid TrueHD unit size");
         let input = u16::from_be_bytes([packet[2], packet[3]]);
         let sync = &packet[4..];
-        let restart = if sync.starts_with(&[0xf8, 0x72, 0x6f]) {
+        let restart = if has_sync(packet) {
             let rate = match sync[3] { 0xba => sync[4], 0xbb => sync[5], _ => bail!("unknown TrueHD sync") };
             self.samples = 40 << (rate >> 4 & 3);
             restart(sync)

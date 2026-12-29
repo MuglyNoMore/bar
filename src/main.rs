@@ -312,17 +312,25 @@ fn main() {
             }
             println!("{:?} frames={frames} first_pos={:?}", dec.fmt, first);
         }
-        // spdif <out.raw> <file>: write the IEC 61937 bitstream barfoo would send
+        // spdif <out.raw> <file> [Blu-ray subtrack] [seconds]: write the IEC 61937 bitstream barfoo would send
         Some("spdif") if args.len() > 2 => {
             use std::io::Write;
             let all = ["ac3", "eac3", "dts", "dtshd", "truehd"].map(String::from);
-            match spdif::Spdif::try_open(&args[2], &all) {
+            let max = args.get(4).and_then(|s| s.parse::<f64>().ok()).unwrap_or(f64::MAX);
+            let opened = match args.get(3).and_then(|s| s.parse().ok()) {
+                Some(subtrack) => spdif::Spdif::try_open_bluray(&args[2], subtrack, &all),
+                None => spdif::Spdif::try_open(&args[2], &all),
+            };
+            match opened {
                 Ok(spdif::Tried::Yes(mut s)) => {
                     let mut out = std::io::BufWriter::new(std::fs::File::create(&args[1]).expect("create"));
                     let mut total = 0usize;
                     while let Some(b) = s.next_bytes().expect("read") {
                         total += b.len();
                         out.write_all(&b).unwrap();
+                        if total as f64 / (2.0 * s.fmt.channels as f64 * s.fmt.rate as f64) >= max {
+                            break;
+                        }
                     }
                     let secs = total as f64 / (2.0 * s.fmt.channels as f64 * s.fmt.rate as f64);
                     println!("{} carrier {} Hz {} ch, {total} bytes = {secs:.2} s", s.codec, s.fmt.rate, s.fmt.channels);
