@@ -193,7 +193,7 @@ mod tests {
     const SAMPLE: &str = r#"<?xml version="1.0" encoding="utf-8"?><!--DVD-Audio metabase file--><root><store id="5D60D7063668F56458BA8D3B18DE45BD" type="DVDA" version="1.2"><track id="1.1.1"><meta name="TITLE" value="ELS Surround Intro"/><meta name="TRACKNUMBER" value="1"/><meta name="dvda_title" value="1"/><meta name="dvda_titleset" value="1"/><meta name="dvda_track" value="1"/></track><track id="1.3.2"><meta name="ARTIST" value="Doobie Brothers"/><meta name="TITLE" value="China Grove DVD Audio "/><meta name="TRACKNUMBER" value="5"/><meta name="dvda_title" value="3"/><meta name="dvda_titleset" value="1"/><meta name="dvda_track" value="2"/></track><track id="1.3.3"><meta name="ARTIST" value="Foo Fighters"/><meta name="TITLE" value="Over &amp; Out DVD Audio"/><meta name="TRACKNUMBER" value="6"/><meta name="dvda_title" value="3"/><meta name="dvda_titleset" value="1"/><meta name="dvda_track" value="3"/></track></store></root>"#;
 
     fn sample() -> Release {
-        let p = std::env::temp_dir().join(format!("barfoo-xml-test-{}.xml", std::process::id()));
+        let p = std::env::temp_dir().join(format!("barfoo-xml-test-{}-{:?}.xml", std::process::id(), std::thread::current().id()));
         std::fs::write(&p, SAMPLE).unwrap();
         let r = read(&p.to_string_lossy());
         let _ = std::fs::remove_file(&p);
