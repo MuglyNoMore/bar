@@ -61,7 +61,7 @@ Push-Location $repo
 try { cargo @cargo } finally { Pop-Location }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if (-not $test) {
-    $out = "$repo\target\release"
+    $out = if ($env:CARGO_TARGET_DIR) { "$env:CARGO_TARGET_DIR\release" } else { "$repo\target\release" }
     Copy-Item "$deps\bin\*.dll" $out
     if (-not $DaemonOnly) {
         # GLib starts this for the message bus that keeps barfoo to one running copy.

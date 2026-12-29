@@ -229,7 +229,10 @@ windows\build.ps1        # target\release\barfoo.exe, with everything it needs b
 windows\package.ps1      # packs it all into dist\barfoo-windows-x64.7z (-Apk adds the Android app)
 ```
 
-Add `-DaemonOnly` to the first two for the build without a window. Online lookups need `curl` beside
+`windows\build-native.ps1` builds for your own processor instead, into `target\native\release`. That program
+may not start on another PC, so don't share it.
+
+Add `-DaemonOnly` to the setup and build scripts for the build without a window. Online lookups need `curl` beside
 `barfoo.exe` or on the `PATH`.
 
 Two outputs play on the PC itself:

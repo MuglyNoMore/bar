@@ -20,7 +20,8 @@ Write what is the case, without dates or history. Figures are for one thread.
 ## Speed rules
 
 - It must run on x86-64 with AVX-512 (Zen 4, the development machine), x86-64 with only AVX2 (Zen 2), and 64-bit ARM, large
-  cores and small in-order ones. Never `target-cpu=native`: CPU-specific code is chosen at run time.
+  cores and small in-order ones. Never `target-cpu=native` in what is given away or timed: CPU-specific code is chosen at run time.
+  Only `windows\build-native.ps1` uses it, for the PC it runs on.
 - Every fast path has a portable one beside it with the same results, and tests that compare them. Change them together.
   `BARFOO_DST`, `BARFOO_WAVPACK` (PCM only), `BARFOO_MLP`, `BARFOO_DTS` and `BARFOO_RENDER` set to `plain` force
   the portable code.
@@ -584,6 +585,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 - [src/output_windows.rs](src/output_windows.rs) stands in for [src/output.rs](src/output.rs): change their interface together. `Out::Hdmi` is WASAPI
   exclusive mode, `Out::PipeWire` shared mode.
 - `windows\setup-deps.ps1` once, then `windows\build.ps1` (`test` runs the tests, `-DaemonOnly` leaves GTK out), `windows\package.ps1`.
+  `windows\build-native.ps1` takes the same arguments and builds for this processor alone, into `target\native`.
 - A symbolic icon GTK doesn't bundle needs an SVG in `windows/icons`.
 
 ## Android app ([android](android))
