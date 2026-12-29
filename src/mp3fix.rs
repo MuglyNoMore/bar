@@ -410,14 +410,47 @@ pub fn rebuild(d: &[u8]) -> Result<(Vec<u8>, Report)> {
     Ok((out, Report { frames: audio.len(), junk, header, changed }))
 }
 
+/// Where the first frame begins. Padding or junk before it is passed over, and tags within that, but only
+/// to where three frames follow one another, and not when it is more than half the file.
+fn first_frame(d: &[u8], start: usize, end: usize) -> Option<usize> {
+    let whole = |at: usize| Header::parse(d.get(at..end)?).filter(|h| at + h.len() <= end);
+    if whole(start).is_some() {
+        return Some(start);
+    }
+    let mut at = start;
+    while at <= start + (end - start) / 2 {
+        if d[at..end].starts_with(b"ID3") {
+            let tag = audio_region(&d[at..end]).0;
+            if tag > 0 && at + tag < end {
+                at += tag;
+                // What a tag was before needs no more proof than at the start of the file.
+                if whole(at).is_some() {
+                    return Some(at);
+                }
+                continue;
+            }
+        }
+        if let Some(h) = whole(at) {
+            let (mut next, mut run) = (at, 0);
+            while run < 3 && whole(next).is_some_and(|n| n.same_stream(&h)) {
+                next += whole(next)?.len();
+                run += 1;
+            }
+            if run == 3 {
+                return Some(at);
+            }
+        }
+        at += 1;
+    }
+    None
+}
+
 /// Strip the tags without rebuilding the Xing/LAME frame and losing gapless information.
 pub fn remove_tags(path: &str) -> Result<()> {
     let d = crate::vfs::read(path)?;
     let (start, end) = audio_region(&d);
+    let start = first_frame(&d, start, end).context("no complete MP3 frame after the tags")?;
     let audio = &d[start..end];
-    if !Header::parse(audio).is_some_and(|h| h.len() <= audio.len()) {
-        bail!("no complete MP3 frame after the tags");
-    }
     if start != 0 || end != d.len() {
         crate::tags::replace(path, |_, to| std::fs::write(to, audio).context("write MP3 audio"))?;
     }
@@ -446,6 +479,28 @@ mod tests {
         let mut f = vec![fill; h.len()];
         f[..4].copy_from_slice(&hb);
         f
+    }
+
+    #[test]
+    fn tags_go_where_junk_comes_before_the_audio() {
+        let audio: Vec<u8> = (0..6).flat_map(|_| frame(9, 0x55)).collect();
+        let id3 = b"ID3\x03\x00\x00\x00\x00\x00\x05hello".to_vec();
+        // A header alone in the junk isn't the audio.
+        let junk = [vec![0; 300], vec![0xff, 0xfb, 0x90, 0x00], vec![7; 500]].concat();
+        let p = std::env::temp_dir().join(format!("barfoo-junk-{}.mp3", std::process::id()));
+        let path = p.to_string_lossy();
+        for front in [vec![], id3.clone(), junk.clone(), [&id3[..], &junk].concat(), [&junk[..], &id3].concat()] {
+            let tail = [b"TAG".to_vec(), vec![0; 125]].concat();
+            std::fs::write(&p, [&front[..], &audio, &tail].concat()).unwrap();
+            remove_tags(&path).unwrap();
+            assert!(std::fs::read(&p).unwrap() == audio);
+        }
+        // Mostly something else: left alone.
+        let other = [vec![1; audio.len() * 2], audio].concat();
+        std::fs::write(&p, &other).unwrap();
+        assert!(remove_tags(&path).is_err());
+        assert!(std::fs::read(&p).unwrap() == other);
+        std::fs::remove_file(p).unwrap();
     }
 
     #[test]

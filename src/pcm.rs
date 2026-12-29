@@ -4,6 +4,9 @@ use crate::decode::PcmFormat;
 use crate::vfs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
+/// How far into a 16-bit WAV that begins with silence a bitstream is looked for: six seconds of a CD.
+const SILENCE_SEARCHED: usize = 1 << 20;
+
 #[derive(Clone, Copy)]
 enum Sample {
     U8,
@@ -296,14 +299,31 @@ impl Reader {
         if !probe || check_bursts {
             file.seek(SeekFrom::Start(start)).ok()?;
         }
-        // IEC 61937 bursts can masquerade as ordinary WAV PCM. Leave them to the
+        // IEC 61937 bursts and DTS (CD rips) can masquerade as ordinary WAV PCM. Leave them to the
         // bitstream demuxer. Keep the first block for playback instead of reading it twice.
         let mut bytes = Vec::new();
         if check_bursts {
             bytes.resize((len / stride).min(65536 / stride) as usize * stride as usize, 0);
             file.read_exact(&mut bytes).ok()?;
-            if bytes.windows(4).any(|v| v == [0x72, 0xf8, 0x1f, 0x4e]) {
+            // They may follow silence: look on until there is enough else to hold a DTS frame (16 KB at most).
+            let first = bytes.len();
+            let mut silent = 0;
+            loop {
+                silent += bytes[silent..].iter().take_while(|b| **b == 0).count();
+                let more = (len - bytes.len() as u64).min(65536) as usize;
+                if bytes.len() - silent >= 32768 || bytes.len() >= SILENCE_SEARCHED || more == 0 {
+                    break;
+                }
+                let at = bytes.len();
+                bytes.resize(at + more, 0);
+                file.read_exact(&mut bytes[at..]).ok()?;
+            }
+            if bytes.windows(4).any(|v| v == [0x72, 0xf8, 0x1f, 0x4e]) || crate::decode::dts_sync(&bytes).is_some() {
                 return None;
+            }
+            if bytes.len() > first {
+                bytes.truncate(first);
+                file.seek(SeekFrom::Start(start + first as u64)).ok()?;
             }
         }
         Some(Self {

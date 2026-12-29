@@ -396,7 +396,7 @@ pub fn length_of(ictx: &ff::format::context::Input) -> Option<f64> {
 }
 
 /// Offset of a DTS core sync word (14-bit or 16-bit, as little-endian PCM bytes).
-fn dts_sync(b: &[u8]) -> Option<usize> {
+pub(crate) fn dts_sync(b: &[u8]) -> Option<usize> {
     b.windows(6).position(|w| {
         (w[0] == 0xff && w[1] == 0x1f && w[2] == 0x00 && w[3] == 0xe8 && w[4] & 0xf0 == 0xf0 && w[5] == 0x07)
             || (w[0] == 0xfe && w[1] == 0x7f && w[2] == 0x01 && w[3] == 0x80)
@@ -2824,6 +2824,31 @@ mod tests {
         assert!(crate::pcm::Reader::probe(&p.to_string_lossy()).is_none());
         assert!(crate::pcm::Reader::playback(&p.to_string_lossy()).is_some());
         std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn wav_with_dts_is_left_to_the_demuxer() {
+        // DTS at once and after silence, across blocks; music after silence is played whole.
+        for (silence, sync) in [(0, true), (40_000, true), (32_767, true), (200_000, true), (0, false), (40_000, false), (200_000, false)] {
+            let mut samples = vec![0i16; silence];
+            for i in 0..60_000i32 {
+                samples.push((i * 7919 % 20_000 - 10_000) as i16);
+            }
+            if sync {
+                for frame in samples[silence..].chunks_mut(1024) {
+                    frame[..2].copy_from_slice(&[0x7ffe, 0x8001u16 as i16]);
+                }
+            }
+            let p = wav(&format!("dts-{silence}-{sync}"), 44_100, 2, &samples);
+            let path = p.to_string_lossy();
+            assert_eq!(crate::pcm::Reader::probe(&path).is_none(), sync, "{silence}");
+            assert_eq!(crate::pcm::Reader::playback(&path).is_none(), sync, "{silence}");
+            if !sync {
+                let mut d = Decoder::open(&path, 0).unwrap();
+                assert!(rest(&mut d).iter().map(|v| (v >> 16) as i16).eq(samples), "{silence}");
+            }
+            std::fs::remove_file(p).unwrap();
+        }
     }
 
     #[test]
