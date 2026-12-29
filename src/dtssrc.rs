@@ -430,8 +430,7 @@ impl Dts {
             let resampler = if f.rate == self.fmt.rate {
                 None
             } else {
-                let like = crate::flacsrc::frame(&[], channels, f.rate);
-                Some(unsafe { Resampler::new(like.as_ptr(), self.fmt.rate, 1.0, false, 28)? })
+                Some(Resampler::pcm(channels, f.rate, self.fmt.rate, false, 28)?)
             };
             let weights = (*chmap != self.fmt.chmap).then(|| crate::convert::matrix(chmap, &self.fmt.chmap));
             self.converter = Some(Converter { from: f.clone(), weights, resampler });
@@ -457,7 +456,7 @@ impl Dts {
     fn finish_conversion(&mut self) -> Result<()> {
         let Some(mut r) = self.converter.take().and_then(|c| c.resampler) else { return Ok(()) };
         let start = self.data.len();
-        self.data.extend(unsafe { r.run(std::ptr::null())? });
+        self.data.extend(r.drain()?);
         self.whole_bits(start);
         Ok(())
     }

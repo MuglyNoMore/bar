@@ -137,10 +137,8 @@ unsafe impl Send for Resampler {}
 
 impl Resampler {
     /// SoX linear phase at the requested precision.
-    pub unsafe fn new(f: *const ff::ffi::AVFrame, out_rate: u32, gain: f64, dither: bool, precision: u8) -> Result<Self> {
-        let ch = (*f).ch_layout.nb_channels as usize;
-        let rate = (*f).sample_rate as u32;
-        let fmt = Sample::from(std::mem::transmute::<i32, ff::ffi::AVSampleFormat>((*f).format));
+    fn new(fmt: Sample, channels: u16, rate: u32, out_rate: u32, gain: f64, dither: bool, precision: u8) -> Result<Self> {
+        let ch = usize::from(channels);
         let engine = match fmt {
             Sample::F64(_) | Sample::I64(_) => Engine::Double(crate::soxr::Stream::double(ch, rate, out_rate, precision)?),
             Sample::F32(_) | Sample::I32(_) | Sample::I16(_) | Sample::U8(_) =>
@@ -150,14 +148,22 @@ impl Resampler {
         Ok(Self { engine, buffered_pcm: false, format: fmt, ch, gain, dither: dither.then_some(DITHER_SEED), whole: false })
     }
 
-    /// Start afresh (after a seek): an empty filter, and the dither from its first state. The
-    /// rates and formats stay, so no frame is needed to set them up again.
-    pub unsafe fn reset(&mut self) -> Result<()> {
+    pub(crate) fn pcm(channels: u16, rate: u32, out_rate: u32, dither: bool, precision: u8) -> Result<Self> {
+        Self::new(Sample::I32(Type::Packed), channels, rate, out_rate, 1.0, dither, precision)
+    }
+
+    pub(crate) fn mono(rate: u32, out_rate: u32, gain: f64, precision: u8) -> Result<Self> {
+        Self::new(Sample::F32(Type::Packed), 1, rate, out_rate, gain, false, precision)
+    }
+
+    /// Start afresh after a seek, including the dither sequence.
+    pub(crate) fn reset(&mut self) -> Result<()> {
         match &mut self.engine {
             Engine::Float(s) => s.reset()?,
             Engine::Double(s) => s.reset()?,
             #[cfg(all(test, not(any(windows, target_os = "android"))))]
-            Engine::Av(ctx) => {
+            // SAFETY: this resampler owns the reference context until drop.
+            Engine::Av(ctx) => unsafe {
                 ff::ffi::swr_close(*ctx);
                 if ff::ffi::swr_init(*ctx) < 0 { bail!("cannot reset sample rate conversion"); }
             }
@@ -169,19 +175,11 @@ impl Resampler {
     }
 
     #[cfg(all(test, not(any(windows, target_os = "android"))))]
-    unsafe fn build(f: *const ff::ffi::AVFrame, out_rate: u32, soxr: Option<u8>) -> Result<*mut ff::ffi::SwrContext> {
+    unsafe fn build(channels: u16, rate: u32, out_rate: u32, soxr: Option<u8>) -> Result<*mut ff::ffi::SwrContext> {
         let mut swr = std::ptr::null_mut();
-        let r = ff::ffi::swr_alloc_set_opts2(
-            &mut swr,
-            &(*f).ch_layout,
-            ff::ffi::AVSampleFormat::AV_SAMPLE_FMT_S32,
-            out_rate as i32,
-            &(*f).ch_layout,
-            std::mem::transmute::<i32, ff::ffi::AVSampleFormat>((*f).format),
-            (*f).sample_rate,
-            0,
-            std::ptr::null_mut(),
-        );
+        let layout = ff::ChannelLayout::default(channels.into());
+        let format = ff::ffi::AVSampleFormat::AV_SAMPLE_FMT_S32;
+        let r = ff::ffi::swr_alloc_set_opts2(&mut swr, &layout.0, format, out_rate as i32, &layout.0, format, rate as i32, 0, std::ptr::null_mut());
         if let Some(bits) = soxr.filter(|_| r >= 0) {
             let (engine, precision) = (std::ffi::CString::new("resampler").unwrap(), std::ffi::CString::new("precision").unwrap());
             ff::ffi::av_opt_set_int(swr as *mut std::ffi::c_void, engine.as_ptr(), 1, 0);
@@ -194,11 +192,15 @@ impl Resampler {
         Ok(swr)
     }
 
-    /// Convert one decoded frame, or drain the filter tail when `f` is null.
-    pub unsafe fn run(&mut self, f: *const ff::ffi::AVFrame) -> Result<Vec<i32>> {
-        if f.is_null() { return self.run_planes(std::ptr::null(), 0); }
-        ensure!((*f).ch_layout.nb_channels as usize == self.ch && (*f).format == ff::ffi::AVSampleFormat::from(self.format) as i32,
-            "resampler input format changed");
+    pub(crate) fn drain(&mut self) -> Result<Vec<i32>> {
+        // SAFETY: a null plane array with no input flushes the filter.
+        unsafe { self.run_planes(std::ptr::null(), 0) }
+    }
+
+    /// Input must be a live frame returned by the FFmpeg decoder.
+    unsafe fn run_frame(&mut self, frame: &ff::frame::Audio) -> Result<Vec<i32>> {
+        let f = frame.as_ptr();
+        ensure!((*f).ch_layout.nb_channels as usize == self.ch && frame.format() == self.format, "resampler input format changed");
         ensure!((*f).nb_samples >= 0, "invalid frame size");
         self.run_planes((*f).extended_data.cast_const().cast(), (*f).nb_samples as usize)
     }
@@ -480,16 +482,26 @@ impl Diag {
     }
 }
 
+/// Only FFmpeg codecs need a receive frame. Native sources own their samples.
+struct AvDecoder {
+    audio: ff::decoder::Audio,
+    frame: ff::frame::Audio,
+}
+
+impl AvDecoder {
+    fn new(audio: ff::decoder::Audio) -> Self {
+        Self { audio, frame: ff::frame::Audio::empty() }
+    }
+}
+
 pub struct Decoder {
     src: Source,
     diag: Diag,
-    /// Absent when the source has its own decoder, and for DSD.
-    dec: Option<ff::decoder::Audio>,
+    dec: Option<AvDecoder>,
     /// What makes PCM of DSD.
     dsd: Option<Box<DsdPcm>>,
     /// Why DSD could not be read any further, for when what came before it has been delivered.
     failed: Option<anyhow::Error>,
-    frame: ff::frame::Audio,
     resampler: Option<Resampler>,
     /// Audio decoded but not yet delivered.
     pending: VecDeque<Vec<i32>>,
@@ -676,10 +688,9 @@ impl Decoder {
         let mut w = Decoder {
             src: Source::DtsPcm { inner: Box::new(d), buf: bytes, spacing },
             diag: Diag::new(path, subtrack),
-            dec: Some(dec),
+            dec: Some(AvDecoder::new(dec)),
             dsd: None,
             failed: None,
-            frame: ff::frame::Audio::empty(),
             resampler: None,
             pending: VecDeque::new(),
             eof_sent: false,
@@ -699,12 +710,13 @@ impl Decoder {
             return Err(anyhow!("DTS stream in {path} could not be decoded"));
         }
         unsafe {
-            let f = w.frame.as_ptr();
+            let frame = &w.dec.as_ref().unwrap().frame;
+            let f = frame.as_ptr();
             let ch = (*f).ch_layout.nb_channels as u32;
             let chmap = (0..ch)
                 .map(|i| ff::ffi::av_channel_layout_channel_from_index(&(*f).ch_layout, i) as i32)
                 .collect();
-            let bits = if matches!(w.frame.format(), Sample::I16(_)) { 16 } else { 32 };
+            let bits = if matches!(frame.format(), Sample::I16(_)) { 16 } else { 32 };
             w.fmt = PcmFormat { rate: (*f).sample_rate as u32, channels: ch as u16, bits, chmap, spdif: None };
         }
         let first = w.produce()?;
@@ -924,10 +936,9 @@ impl Decoder {
         let mut d = Decoder {
             src,
             diag: Diag { expected, ..Diag::new(path, subtrack) },
-            dec,
+            dec: dec.map(AvDecoder::new),
             dsd,
             failed: None,
-            frame: ff::frame::Audio::empty(),
             resampler: None,
             pending: VecDeque::new(),
             eof_sent: false,
@@ -951,7 +962,7 @@ impl Decoder {
         // SACD output is always decimated, so its rate is known before decoding.
         if let Source::Sacd { .. } = &d.src {
             if let Some(dec) = &d.dec {
-                d.fmt.rate = if output.dsd_rate != 0 { output.dsd_rate } else { limited(dsd_pcm_rate(unsafe { (*dec.as_ptr()).sample_rate } as u32)) };
+                d.fmt.rate = if output.dsd_rate != 0 { output.dsd_rate } else { limited(dsd_pcm_rate(unsafe { (*dec.audio.as_ptr()).sample_rate } as u32)) };
             }
             d.sacd_seek(0)?;
         }
@@ -959,18 +970,18 @@ impl Decoder {
         if !d.pull()? {
             return Err(anyhow!("no decodable audio in {path}"));
         }
-        if d.dsd.is_none() && d.frame.format() == Sample::DSD {
-            let ch = d.frame.channels() as usize;
-            let rate = d.frame.rate();
+        if let Some(AvDecoder { frame, .. }) = d.dec.as_ref().filter(|av| av.frame.format() == Sample::DSD) {
+            let ch = frame.channels() as usize;
+            let rate = frame.rate();
             d.dsd = from_dsd(Layout::PLAIN, rate, ch)?;
             let out = d.dsd.as_ref().unwrap().out_rate;
             let bits = if out == rate || output.whole { 32 } else { 24 };
             let chmap = layout.map(|l| l.0).unwrap_or_else(|| {
                 // SAFETY: pull left a live frame with this many channels.
-                (0..ch as u32).map(|i| unsafe { ff::ffi::av_channel_layout_channel_from_index(&(*d.frame.as_ptr()).ch_layout, i) as i32 }).collect()
+                (0..ch as u32).map(|i| unsafe { ff::ffi::av_channel_layout_channel_from_index(&(*frame.as_ptr()).ch_layout, i) as i32 }).collect()
             });
             d.fmt = PcmFormat { rate: out, channels: ch as u16, bits, chmap, spdif: None };
-        } else if d.dsd.is_none() {
+        } else if d.dec.is_some() {
             // SAFETY: `pull` left a frame.
             unsafe { d.format_of_frame(layout, limited, output)? };
         }
@@ -998,18 +1009,19 @@ impl Decoder {
     /// Takes the output's format from the first frame decoded by FFmpeg.
     unsafe fn format_of_frame(&mut self, layout: Option<(Vec<i32>, Option<u8>)>, limited: impl Fn(u32) -> u32, output: Output) -> Result<()> {
         let d = self;
-        let f = d.frame.as_ptr();
-        let raw_bits = d.dec.as_ref().map_or(0, |c| (*c.as_ptr()).bits_per_raw_sample);
-        let float = matches!(d.frame.format(), Sample::F32(_) | Sample::F64(_));
+        let AvDecoder { audio, frame } = d.dec.as_ref().unwrap();
+        let f = frame.as_ptr();
+        let raw_bits = (*audio.as_ptr()).bits_per_raw_sample;
+        let float = matches!(frame.format(), Sample::F32(_) | Sample::F64(_));
         let mut rate = (*f).sample_rate as u32;
-        let mut bits = match d.frame.format() {
+        let mut bits = match frame.format() {
             Sample::I16(_) | Sample::U8(_) => 16,
             Sample::I32(_) if raw_bits > 0 => round_bits(raw_bits),
             _ => 32,
         };
         // Keep floating-point samples intact until after filtering. Explicit PCM
         // targets supersede the historical high-rate float reduction, except for DST.
-        let dst = d.dec.as_ref().is_some_and(|c| c.id() == ff::codec::Id::DST);
+        let dst = audio.id() == ff::codec::Id::DST;
         let dsd_float = float && rate >= 352800 && (dst || output.pcm.rate == 0);
         let target = if dsd_float {
             if dst && output.dsd_rate != 0 { output.dsd_rate } else { limited(dsd_pcm_rate(rate)) }
@@ -1022,7 +1034,7 @@ impl Decoder {
             rate = target;
             bits = 24;
             let gain = if dsd_float { 10f64.powf(crate::config::DSD_GAIN_DB / 20.0) } else { 1.0 };
-            d.resampler = Some(Resampler::new(f, rate, gain, !dsd_float, output.pcm.precision)?);
+            d.resampler = Some(Resampler::new(frame.format(), frame.channels(), frame.rate(), rate, gain, !dsd_float, output.pcm.precision)?);
         }
         let ch = (*f).ch_layout.nb_channels as u32;
         let chmap = match layout {
@@ -1095,7 +1107,6 @@ impl Decoder {
             dec: None,
             dsd: None,
             failed: None,
-            frame: ff::frame::Audio::empty(),
             resampler: None,
             pending: VecDeque::new(),
             eof_sent: false,
@@ -1145,13 +1156,13 @@ impl Decoder {
         }
         if d.fmt.rate != source.rate {
             d.fmt.bits = 24;
-            // The resampler takes FFmpeg's frames: an empty one tells it the source's format.
-            let mut like = crate::flacsrc::frame(&[], source.channels, source.rate);
-            if let Some(bits) = floating {
-                like.set_format(if bits == 64 { Sample::F64(Type::Packed) } else { Sample::F32(Type::Packed) });
-            }
+            let format = match floating {
+                Some(64) => Sample::F64(Type::Packed),
+                Some(_) => Sample::F32(Type::Packed),
+                None => Sample::I32(Type::Packed),
+            };
             let gain = if high { 10f64.powf(crate::config::DSD_GAIN_DB / 20.0) } else { 1.0 };
-            d.resampler = Some(unsafe { Resampler::new(like.as_ptr(), d.fmt.rate, gain, !high, pcm.precision)? });
+            d.resampler = Some(Resampler::new(format, source.channels, source.rate, d.fmt.rate, gain, !high, pcm.precision)?);
         }
         let first = d.produce()?;
         d.pending.push_back(first);
@@ -1195,7 +1206,7 @@ impl Decoder {
         Ok(())
     }
 
-    /// Decode until `self.frame` holds a frame. Returns false at end of stream.
+    /// Read a native block or receive an FFmpeg frame. Returns false at end of stream.
     fn pull(&mut self) -> Result<bool> {
         // barfoo's own decoders: read the next block, noting any damage passed over on the way.
         macro_rules! native {
@@ -1221,19 +1232,18 @@ impl Decoder {
             return p.read();
         }
         native!(Flac, WavPack, Mlp, Dts);
-        if self.dec.is_none() {
+        let Some(AvDecoder { audio: dec, frame }) = self.dec.as_mut() else {
             let Some(mut dsd) = self.dsd.take() else { return Ok(false) };
             let got = self.pull_dsd(&mut dsd);
             self.dsd = Some(dsd);
             return got;
-        }
-        let Some(dec) = self.dec.as_mut() else { return Ok(false) };
+        };
         let mut pkt = ff::Packet::empty();
         // Times the decoder failed to give a frame since the last good one (a good frame
         // returns from here).
         let mut failures = 0u32;
         loop {
-            match dec.receive_frame(&mut self.frame) {
+            match dec.receive_frame(frame) {
                 Ok(()) => {
                     self.diag.settling = false;
                     return Ok(true);
@@ -1456,7 +1466,7 @@ impl Decoder {
         }
     }
 
-    /// Turn the frame in `self.frame` into interleaved output samples.
+    /// Turn the current block into interleaved output samples.
     fn produce(&mut self) -> Result<Vec<i32>> {
         let native = match &mut self.src {
             Source::Pcm(p) => {
@@ -1498,42 +1508,42 @@ impl Decoder {
                 None => Ok(data),
             };
         }
-        if self.dec.is_none() && self.dsd.is_some() {
-            let mut dsd = self.dsd.take().unwrap();
+        let Some(AvDecoder { frame, .. }) = &self.dec else {
+            let mut dsd = self.dsd.take().context("missing DSD converter")?;
             let samples = self.convert_dsd(&mut dsd);
             self.dsd = Some(dsd);
             return samples;
-        }
+        };
         // Position from the frame's own timestamp after a seek, and on every frame until the
         // seek target is reached: a decoder finding its feet after a jump can drop or hold
         // frames, so counted samples alone drift. Not so with a resampler, whose output comes
         // later than its input.
         if self.resync || self.trim_to.is_some() && self.resampler.is_none() {
-            if let (Source::File { tb, start, .. }, Some(pts)) = (&self.src, self.frame.pts()) {
+            if let (Source::File { tb, start, .. }, Some(pts)) = (&self.src, frame.pts()) {
                 self.pos = (pts as f64 * tb - start).max(0.0);
             }
-            if let (Source::Dvdv(_), Some(pts)) = (&self.src, self.frame.pts()) {
+            if let (Source::Dvdv(_), Some(pts)) = (&self.src, frame.pts()) {
                 self.pos = pts as f64 / 90000.0;
             }
             self.resync = false;
         }
         if let Some(dsd) = self.dsd.as_mut() {
             // FFmpeg returns packed MSB-first bytes, one per channel per sample.
-            if self.frame.format() != Sample::DSD || self.frame.channels() as usize != dsd.channels() || self.frame.rate() != dsd.rate {
+            if frame.format() != Sample::DSD || frame.channels() as usize != dsd.channels() || frame.rate() != dsd.rate {
                 bail!("DSD format changed during decoding");
             }
-            let len = self.frame.samples().checked_mul(dsd.channels()).context("DSD frame too long")?;
-            dsd.packets.push(self.frame.data(0).get(..len).context("short DSD frame")?.to_vec());
+            let len = frame.samples().checked_mul(dsd.channels()).context("DSD frame too long")?;
+            dsd.packets.push(frame.data(0).get(..len).context("short DSD frame")?.to_vec());
             return dsd.convert();
         }
         if let Some(r) = self.resampler.as_mut().filter(|r| !r.buffered_pcm) {
-            return unsafe { r.run(self.frame.as_ptr()) };
+            return unsafe { r.run_frame(frame) };
         }
-        let n = self.frame.samples();
+        let n = frame.samples();
         let ch = self.fmt.channels.max(1) as usize;
         let mut out = vec![0i32; n * ch];
         unsafe {
-            let f = self.frame.as_ptr();
+            let f = frame.as_ptr();
             let fch = ((*f).ch_layout.nb_channels as usize).min(ch);
             let planes = (*f).extended_data;
             macro_rules! fill {
@@ -1557,7 +1567,7 @@ impl Decoder {
                 }};
             }
             let pl = |t: Type| t == Type::Planar;
-            match self.frame.format() {
+            match frame.format() {
                 Sample::I16(t) => fill!(i16, pl(t), |v: i16| (v as i32) << 16),
                 Sample::I32(t) => fill!(i32, pl(t), |v: i32| v),
                 Sample::U8(t) => fill!(u8, pl(t), |v: u8| ((v as i32) - 128) << 24),
@@ -1578,11 +1588,10 @@ impl Decoder {
     fn resample_pcm(&mut self, options: crate::config::Resampling) -> Result<()> {
         let target = options.output_rate(self.fmt.rate);
         if target == self.fmt.rate || self.raw_dts || self.dsd.is_some() || self.resampler.is_some()
-            || self.dec.as_ref().is_some_and(|c| c.id() == ff::codec::Id::DST) {
+            || self.dec.as_ref().is_some_and(|c| c.audio.id() == ff::codec::Id::DST) {
             return Ok(());
         }
-        let like = crate::flacsrc::frame(&[], self.fmt.channels, self.fmt.rate);
-        let mut r = unsafe { Resampler::new(like.as_ptr(), target, 1.0, true, options.precision)? };
+        let mut r = Resampler::pcm(self.fmt.channels, self.fmt.rate, target, true, options.precision)?;
         r.buffered_pcm = true;
         for packet in &mut self.pending {
             *packet = r.run_pcm(packet)?;
@@ -1638,7 +1647,7 @@ impl Decoder {
                 dsd.rest()?
             } else if let (false, Some(r)) = (self.flushed, self.resampler.as_mut()) {
                 self.flushed = true;
-                unsafe { r.run(std::ptr::null())? }
+                r.drain()?
             } else {
                 return Ok(None);
             };
@@ -1802,7 +1811,7 @@ impl Decoder {
             }
         }
         if let Some(dec) = self.dec.as_mut() {
-            dec.flush();
+            dec.audio.flush();
         }
         if let Some(dsd) = self.dsd.as_mut() {
             dsd.reset()?;
@@ -1814,7 +1823,7 @@ impl Decoder {
         self.flushed = false;
         if let Some(r) = self.resampler.as_mut() {
             // Fresh filter state; SACD pre-roll (or a few ms for files) settles it.
-            unsafe { r.reset()? };
+            r.reset()?;
         }
         Ok(())
     }
@@ -2358,7 +2367,7 @@ fn probe_dvdv(path: &str) -> Result<Vec<Track>> {
             d.diag = Diag::default();
             let f = &d.fmt;
             let bits = if a.coding == dvdv::Coding::Lpcm { f.bits } else { 0 };
-            let bit_rate = d.dec.as_ref().map_or(0, |c| unsafe { (*c.as_ptr()).bit_rate });
+            let bit_rate = d.dec.as_ref().map_or(0, |c| unsafe { (*c.audio.as_ptr()).bit_rate });
             let kbps = if bits > 0 || bit_rate <= 0 { f.rate * bits as u32 * f.channels as u32 / 1000 } else { (bit_rate / 1000) as u32 };
             let lfe = f.chmap.contains(&3) as u8;
             let format = crate::isoformat::Format { codec: a.coding.names().1.to_string(), bits, rate: f.rate, main: f.channels as u8 - lfe, lfe };
@@ -2615,15 +2624,11 @@ mod tests {
         let input: Vec<_> = (0..8192i64).map(|n| n.wrapping_mul(0x1234_5678_9012_3456)).collect();
         let normalised: Vec<_> = input.iter().map(|&x| x as f64 / 9223372036854775808.).collect();
         let convert = |format, plane: *const u8| {
-            let mut like = crate::flacsrc::frame(&[], 2, 96000);
-            like.set_format(format);
-            // Both input planes hold 4096 packed stereo frames of the declared type.
-            unsafe {
-                let mut r = Resampler::new(like.as_ptr(), 48000, 1.0, true, 28).unwrap();
-                let mut data = r.run_planes(&plane, 4096).unwrap();
-                data.extend(r.run(std::ptr::null()).unwrap());
-                data
-            }
+            let mut r = Resampler::new(format, 2, 96000, 48000, 1.0, true, 28).unwrap();
+            // SAFETY: each input holds 4096 packed stereo frames of the declared type.
+            let mut data = unsafe { r.run_planes(&plane, 4096).unwrap() };
+            data.extend(r.drain().unwrap());
+            data
         };
         let pcm = convert(Sample::I64(Type::Packed), input.as_ptr().cast());
         assert_eq!(pcm.len(), 4096);
@@ -2634,17 +2639,16 @@ mod tests {
     #[test]
     fn ffmpeg_reference_reset() {
         init();
-        let like = crate::flacsrc::frame(&[], 2, 96000);
-        let ctx = unsafe { Resampler::build(like.as_ptr(), 48000, None).unwrap() };
+        let ctx = unsafe { Resampler::build(2, 96000, 48000, None).unwrap() };
         let mut r = Resampler { buffered_pcm: false, engine: Engine::Av(ctx), format: Sample::I32(Type::Packed), ch: 2,
             gain: 1.0, dither: None, whole: false };
         let input = vec![1 << 27; 9600 * 2];
         for _ in 0..2 {
             let mut out = r.run_pcm(&input).unwrap();
-            out.extend(unsafe { r.run(std::ptr::null()).unwrap() });
+            out.extend(r.drain().unwrap());
             assert_eq!(out.len(), 4800 * 2);
             assert!(out.iter().all(|&x| x > 0));
-            unsafe { r.reset().unwrap() };
+            r.reset().unwrap();
         }
     }
 
@@ -2653,9 +2657,8 @@ mod tests {
     fn direct_soxr_matches_ffmpeg_soxr() {
         init();
         for (ch, from, to) in [(1, 352800, 176400), (2, 96000, 44100), (6, 192000, 48000), (2, 44100, 96000)] {
-            let like = crate::flacsrc::frame(&[], ch, from);
-            let mut direct = unsafe { Resampler::new(like.as_ptr(), to, 1.0, true, 28).unwrap() };
-            let Ok(ctx) = (unsafe { Resampler::build(like.as_ptr(), to, Some(28)) }) else { return };
+            let mut direct = Resampler::pcm(ch, from, to, true, 28).unwrap();
+            let Ok(ctx) = (unsafe { Resampler::build(ch, from, to, Some(28)) }) else { return };
             let mut reference = Resampler { buffered_pcm: false, engine: Engine::Av(ctx), format: Sample::I32(Type::Packed), ch: ch as usize, gain: 1.0, dither: Some(DITHER_SEED), whole: false };
             let input: Vec<_> = (0..32769 * ch as i32).map(|i| i.wrapping_mul(897_321_123)).collect();
             let convert = |r: &mut Resampler| {
@@ -2663,7 +2666,7 @@ mod tests {
                 for packet in input.chunks(713 * ch as usize) {
                     out.extend(r.run_pcm(packet).unwrap());
                 }
-                out.extend(unsafe { r.run(std::ptr::null()).unwrap() });
+                out.extend(r.drain().unwrap());
                 out
             };
             let expected = convert(&mut reference);
@@ -2673,7 +2676,7 @@ mod tests {
                 assert_eq!(got.len(), expected.len());
                 let diff = got.iter().zip(&expected).filter(|(a,b)| a != b).count();
                 assert_eq!(diff, 0, "{ch} channels, {from} to {to}");
-                unsafe { direct.reset().unwrap() };
+                direct.reset().unwrap();
             }
         }
     }
@@ -2775,7 +2778,7 @@ mod tests {
             // Exercise the FFmpeg failure path even though WAV normally uses the native reader.
             let mut d = Decoder::open_plain(&path, 0, None, None, None).unwrap();
             let codec = ff::decoder::find(ff::codec::Id::PCM_S16LE).unwrap();
-            d.dec = Some(ff::decoder::Audio(ff::decoder::Opened(ff::codec::context::Context::new_with_codec(codec).decoder())));
+            d.dec.as_mut().unwrap().audio = ff::decoder::Audio(ff::decoder::Opened(ff::codec::context::Context::new_with_codec(codec).decoder()));
             d.pending.clear();
             let r = d.next().map(|c| c.is_some()).map_err(|e| format!("{e:#}"));
             let _ = tx.send((r, d.diag.bad));
@@ -2804,6 +2807,27 @@ mod tests {
         samples.iter().for_each(|v| w.extend(v.to_le_bytes()));
         std::fs::write(&p, w).unwrap();
         p
+    }
+
+    #[test]
+    fn native_and_ffmpeg_resampling_match_after_rewind() {
+        init();
+        for channels in [1, 2, 6] {
+            let samples: Vec<_> = (0..48_000 * channels).map(|i| (i as i16).wrapping_mul(137)).collect();
+            let p = wav(&format!("resample-{channels}"), 96_000, channels, &samples);
+            let path = p.to_string_lossy();
+            let mut native = Decoder::open_limited(&path, 0, Some(48_000)).unwrap();
+            let mut reference = Decoder::open_plain(&path, 0, Some(48_000), None, None).unwrap();
+            assert!(native.dec.is_none() && reference.dec.is_some());
+            assert_eq!(native.fmt, reference.fmt);
+            let expected = rest(&mut reference);
+            assert_eq!(expected.len(), samples.len() / 2);
+            assert!(rest(&mut native) == expected);
+            native.seek(0.0).unwrap();
+            assert!(rest(&mut native) == expected);
+            drop((native, reference));
+            std::fs::remove_file(p).unwrap();
+        }
     }
 
     #[test]
@@ -2999,16 +3023,15 @@ mod tests {
     #[test]
     fn local_precision_matches_sox_for_each_preset() {
         init();
-        let like = crate::flacsrc::frame(&[], 2, 96000);
         let input: Vec<_> = (0..96000i32).map(|i| i.wrapping_mul(897_321_123)).collect();
         for precision in crate::config::PRECISIONS {
-            let mut r = unsafe { Resampler::new(like.as_ptr(), 44100, 1.0, false, precision).unwrap() };
-            let Ok(ctx) = (unsafe { Resampler::build(like.as_ptr(), 44100, Some(precision)) }) else { return };
+            let mut r = Resampler::pcm(2, 96000, 44100, false, precision).unwrap();
+            let Ok(ctx) = (unsafe { Resampler::build(2, 96000, 44100, Some(precision)) }) else { return };
             let mut reference = Resampler { buffered_pcm: false, engine: Engine::Av(ctx), format: Sample::I32(Type::Packed),
                 ch: 2, gain: 1.0, dither: None, whole: false };
             let convert = |r: &mut Resampler| {
                 let mut data = r.run_pcm(&input).unwrap();
-                data.extend(unsafe { r.run(std::ptr::null()).unwrap() });
+                data.extend(r.drain().unwrap());
                 data
             };
             assert!(convert(&mut r) == convert(&mut reference), "{precision}-bit");

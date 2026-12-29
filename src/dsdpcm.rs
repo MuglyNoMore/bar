@@ -5,7 +5,6 @@ use crate::decode::Resampler;
 use crate::spread::spread;
 use anyhow::{anyhow, Result};
 use ffmpeg_next as ff;
-use ff::format::sample::{Sample, Type};
 use std::ops::Range;
 
 mod filter;
@@ -62,17 +61,11 @@ impl DsdPcm {
         if channels == 0 || rate == 0 || out_rate == 0 {
             return Err(anyhow!("DSD without channels or a rate"));
         }
-        let mono = ff::ChannelLayout::default(1);
-        let mut like = ff::frame::Audio::empty();
-        like.set_format(Sample::F32(Type::Planar));
-        like.set_channel_layout(mono);
-        like.set_rate(rate);
         let channel = || -> Result<Channel> {
             let resampler = if out_rate == rate {
                 None
             } else {
-                // SAFETY: the frame describes our mono, planar float samples.
-                let mut r = unsafe { Resampler::new(like.as_ptr(), out_rate, gain, false, precision)? };
+                let mut r = Resampler::mono(rate, out_rate, gain, precision)?;
                 r.whole = whole;
                 Some(r)
             };
@@ -114,8 +107,7 @@ impl DsdPcm {
             c.out.clear();
             c.error = None;
             if let Some(r) = c.resampler.as_mut() {
-                // SAFETY: it was set up in `new`.
-                unsafe { r.reset()? };
+                r.reset()?;
             }
         }
         Ok(())
@@ -146,8 +138,7 @@ impl DsdPcm {
     pub fn rest(&mut self) -> Result<Vec<i32>> {
         spread(&mut self.workers, self.channels.iter_mut(), |_, c| {
             if let Some(r) = c.resampler.as_mut() {
-                // SAFETY: a null frame asks for the rest.
-                match unsafe { r.run(std::ptr::null()) } { Ok(out) => c.out.extend(out), Err(e) => c.error = Some(e) }
+                match r.drain() { Ok(out) => c.out.extend(out), Err(e) => c.error = Some(e) }
             }
         });
         self.interleaved()

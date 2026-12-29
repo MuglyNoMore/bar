@@ -321,25 +321,6 @@ pub(crate) fn named(comments: &[impl AsRef<str>]) -> Vec<(String, String)> {
     out
 }
 
-/// Samples as an FFmpeg frame, which is what its resampler takes.
-pub fn frame(data: &[i32], channels: u16, rate: u32) -> ff::frame::Audio {
-    use ff::format::sample::{Sample, Type};
-    let layout = ff::ChannelLayout::default(channels as i32);
-    let n = data.len() / channels.max(1) as usize;
-    // An empty frame has no buffer, only the format.
-    let mut f = ff::frame::Audio::empty();
-    f.set_format(Sample::I32(Type::Packed));
-    f.set_channel_layout(layout);
-    if n > 0 {
-        f = ff::frame::Audio::new(Sample::I32(Type::Packed), n, ff::ChannelLayout::default(channels as i32));
-        for (to, v) in f.data_mut(0).chunks_exact_mut(4).zip(data) {
-            to.copy_from_slice(&v.to_ne_bytes());
-        }
-    }
-    f.set_rate(rate);
-    f
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
