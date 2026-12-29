@@ -24,7 +24,7 @@ SOXR=soxr-0.1.3-Source
 LAME=lame-4.1
 # What FFmpeg is and is built with: a change rebuilds it, and so does a new LAME. For a new version
 # of one of the others, delete its library in $OUT/lib first.
-FFMPEG_WITH="$FFMPEG $LAME aac mp4 ogg"
+FFMPEG_WITH="$FFMPEG $LAME aac mp4 ogg static-swr"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in
@@ -128,8 +128,14 @@ PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" PKG_CONFIG_PATH= \
     --disable-libbluray --pkg-config=pkg-config --pkg-config-flags=--static --disable-libsoxr --extra-libs=-lm \
     --extra-cflags=-I../../../$ABI/include --extra-ldflags=-L../../../$ABI/lib \
     --disable-debug
-make -j"$JOBS"
-make install DESTDIR="$OUT"
+# Keep FFmpeg's Opus and DSD decoders, but link their resampler into libavcodec.
+# FFmpeg also passes its transitive dependencies to the libavformat linker.
+cat > barfoo.mak <<'EOF'
+avcodecLINK_EXTRA := $(subst -lswresample,libswresample/libswresample.a,$(avcodecLINK_EXTRA))
+avformatLINK_EXTRA := $(filter-out -lswresample,$(avformatLINK_EXTRA))
+EOF
+make -j"$JOBS" libswresample/libswresample.a
+make -j"$JOBS" -f Makefile -f barfoo.mak install DESTDIR="$OUT"
 echo "$FFMPEG_WITH" > "$OUT/lib/.ffmpeg-with"
 fi
 

@@ -8,7 +8,7 @@ The player, daemon, Android engine and command-line utilities link three shared 
 | libavformat | File probing, packet input, seeking, metadata, container writing and HDMI passthrough |
 | libavutil | Sample formats, channel layouts, frames, metadata dictionaries and error handling |
 
-FFmpeg 9.1’s built-in Opus decoder requires libswresample internally. Its legacy DSD-to-PCM path can also use it. The Android and Windows packages therefore still include libswresample. Only Barfoo’s reference tests call its API directly.
+FFmpeg 9.1’s built-in Opus decoder requires libswresample internally. Its legacy DSD-to-PCM path can also use it. Android links the required code into libavcodec and ships only the three shared libraries above. Windows still ships a separate libswresample DLL. Only Barfoo’s reference tests call its API directly.
 
 ## File editing
 
@@ -60,5 +60,5 @@ ReplayGain scanning, device profiling, conversion, command-line probing, PCM ext
 
 - [Cargo](Cargo.toml) enables format (which includes codec). Only the test dependency enables software resampling. Device registration, filter graphs and video scaling are disabled.
 - [Android](android/native/build-deps.sh) builds the four libraries without programs. The [engine build](android/native/build-engine.sh) stages them beside Barfoo. [Windows](windows/setup-deps.ps1) requests the same components and [packages](windows/package.ps1) DLLs by following imports.
-- Removing libswresample from a package would also require building FFmpeg without it and supplying another Opus decoder. Verify DSD, DST and WavPack fallback decoding before doing so.
+- Removing libswresample code entirely would also require building FFmpeg without it and supplying another Opus decoder. Verify DSD, DST and WavPack fallback decoding before doing so.
 - Android and Windows link libbluray directly. [Barfoo supplies its own playlist stream](src/bluray.rs#L785), so neither package needs FFmpeg’s Blu-ray protocol. Android also avoids embedding a second copy of libbluray in libavformat.
