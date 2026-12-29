@@ -1,8 +1,6 @@
 aac
-aac_fixed
 aac_latm
 ac3
-ac3_fixed
 acelp_kelvin
 adpcm_4xm
 adpcm_adx
@@ -130,14 +128,9 @@ metasound
 misc4
 mlp
 mp1
-mp1float
 mp2
-mp2float
-mp3
-mp3adu
 mp3adufloat
 mp3float
-mp3on4
 mp3on4float
 mpc7
 mpc8
