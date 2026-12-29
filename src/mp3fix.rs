@@ -75,6 +75,10 @@ impl Header {
     }
 }
 
+pub(crate) fn starts_with_frame(bytes: &[u8]) -> bool {
+    Header::parse(bytes).is_some()
+}
+
 /// CRC-16 as the LAME tag uses it (polynomial 0x8005, reflected, starting at 0).
 fn crc16(data: &[u8]) -> u16 {
     crc16_more(0, data)

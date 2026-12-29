@@ -400,7 +400,7 @@ mod tests {
     fn check_id3(file: &Temp, ffmpeg_reads_tag: bool) {
         crate::decode::init();
         let path = file.0.to_str().unwrap();
-        let native = crate::tags::dsd_info(path, false).expect("native ID3 probe");
+        let (reader, native) = crate::tags::dsd_info(path, false).expect("native ID3 probe");
         let track = crate::decode::probe_file(path).unwrap().remove(0);
         assert_eq!(track.title, "Café");
         assert_eq!(track.artist, "Artist");
@@ -424,7 +424,7 @@ mod tests {
         let (cover, ext) = crate::tags::embedded_cover(path).unwrap().unwrap();
         assert_eq!(ext, "png");
         assert_eq!(cover, FRONT);
-        assert_eq!(track.rate, native.reader.rate);
+        assert_eq!(track.rate, reader.rate);
         // Where FFmpeg recognises the tag, compare the shared dictionary fields.
         let (ctx, _) = crate::decode::open_input(path).unwrap();
         if ffmpeg_reads_tag {

@@ -112,9 +112,22 @@ pub(super) fn parse_id3(mut head: Vec<u8>, pictures: bool) -> Result<Id3v2Tag> {
     Ok(read.remove_id3v2().unwrap_or_default())
 }
 
+/// Read the leading ID3v2 and trailing tags without copying the audio into memory.
+pub(super) fn read_mp3(path: &str, pictures: bool) -> Result<lofty::mpeg::MpegFile> {
+    use std::io::{BufRead, BufReader};
+    let mut file = BufReader::new(crate::vfs::File::open(path)?);
+    let head = file.fill_buf()?;
+    // With properties disabled Lofty also accepts non-MPEG files as untagged.
+    if !head.starts_with(b"ID3") && !crate::mp3fix::starts_with_frame(head) {
+        bail!("unrecognised MP3 header");
+    }
+    let opts = ParseOptions::new().read_properties(false).read_cover_art(pictures);
+    Ok(lofty::mpeg::MpegFile::read_from(&mut file, opts)?)
+}
+
 /// The fields that hold several values in an MP3, joined by "; ": FFmpeg gives only the first.
 pub fn mp3_lists(path: &str) -> Result<Vec<(String, String)>> {
-    let tag = id3v2(&crate::vfs::read(path)?)?;
+    let tag = read_mp3(path, false)?.remove_id3v2().unwrap_or_default();
     let all = tag.into_iter().filter_map(|f| {
         let field = field_of(&f);
         let text = match f {
@@ -412,6 +425,9 @@ mod tests {
             tag.insert(Frame::UserText(ExtendedTextFrame::new(TextEncoding::UTF8, "TOTALTRACKS", "12")));
             tag.retain(|f| field_of(f) != "comment");
             tag.insert(Frame::Comment(CommentFrame::new(TextEncoding::UTF8, *b"eng", "", "spoken")));
+            let back = lofty::picture::Picture::unchecked(vec![0xff, 0xd8, 0xff, 0xd9])
+                .pic_type(lofty::picture::PictureType::CoverBack).mime_type(lofty::picture::MimeType::Jpeg).build();
+            tag.insert(Frame::Picture(lofty::id3::v2::AttachedPictureFrame::new(TextEncoding::UTF8, back)));
             tag.insert(Frame::Picture(lofty::id3::v2::AttachedPictureFrame::new(TextEncoding::UTF8, picture(lofty::picture::PictureType::CoverFront))));
             tag.insert(Frame::UniqueFileIdentifier(lofty::id3::v2::UniqueFileIdentifierFrame::new("http://musicbrainz.org", vec![1, 2, 3])));
             tag.insert(Frame::Popularimeter(lofty::id3::v2::PopularimeterFrame::new("a@b", 196, 5)));
@@ -426,6 +442,10 @@ mod tests {
                 d[s..e].to_vec()
             };
             let before = audio(&path);
+            assert!(super::super::id3_info(&path, false).unwrap().pictures.is_empty());
+            assert_eq!(super::super::id3_info(&path, true).unwrap().pictures.len(), 2);
+            assert_eq!(super::super::read_with_pictures(&path).unwrap().1, 2);
+            assert_eq!(super::super::embedded_cover(&path).unwrap().unwrap().1, "png");
             let hidden = |p: &str| id3v2(&std::fs::read(p).unwrap()).unwrap().into_iter().filter(|f| matches!(f.id_str(), "UFID" | "POPM")).count();
             assert_eq!((get(&path, "artist").as_str(), get(&path, "comment").as_str()), ("A; B", "spoken"));
             write(&path, &[("title", "Næste"), ("totaltracks", "20"), ("comment", "new"), ("lyrics-eng", "la")]);
@@ -455,6 +475,8 @@ mod tests {
             old[33..36].copy_from_slice(b"Who");
             d.extend(old);
             std::fs::write(&path, d).unwrap();
+            assert!(super::super::id3_info(&path, false).is_some());
+            assert_eq!(get(&path, "title"), "Old");
             write(&path, &[("title", "New")]);
             assert_eq!((get(&path, "title").as_str(), get(&path, "artist").as_str()), ("New", "Who"));
         }

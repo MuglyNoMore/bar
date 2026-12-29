@@ -1999,9 +1999,8 @@ pub fn probe_file(path: &str) -> Result<Vec<Track>> {
         let kbps = if duration > 0.0 { size as f64 * 8.0 / duration / 1000.0 } else { 0.0 };
         (duration, kbps as u32)
     };
-    let (codec, rate, channels, bits, duration, bitrate) = if let Some(d) = dsd {
+    let (codec, rate, channels, bits, duration, bitrate) = if let Some((f, d)) = dsd {
         tags.extend(d.text);
-        let f = d.reader;
         let (duration, kbps) = timing(f.container_duration());
         (f.codec().to_string(), f.rate, f.chmap.len() as u16, if f.packed() { 0 } else { 8 }, duration, kbps)
     } else if let Some(p) = pcm {
