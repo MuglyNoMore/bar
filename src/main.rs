@@ -124,6 +124,7 @@ fn main() {
             let codec = convert::CODECS.iter().find(|(c, _)| c.ext() == args[1]).expect("codec").0;
             let opt = |s: &str| (s != "-").then(|| s.parse::<u32>().expect("number"));
             let settings = convert::Settings {
+                precision: 28,
                 codec,
                 quality: args[2].parse().unwrap(),
                 // BARFOO_HYBRID=<kbps>, with a c after it for a correction file too.

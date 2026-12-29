@@ -105,7 +105,7 @@ pub fn convert(ui: &Rc<Ui>) {
     let win = window(ui, &format!("Convert {what}"), 760);
     win.set_resizable(true);
     // Opens at the size it was last left at.
-    win.set_default_size(mem.num("width", 760) as i32, mem.num("height", 680) as i32);
+    win.set_default_size(mem.num("width", 760) as i32, mem.num("height", 760) as i32);
     {
         let ui = ui.clone();
         win.connect_close_request(move |w| {
@@ -157,6 +157,8 @@ pub fn convert(ui: &Rc<Ui>) {
     rate_names.extend(convert::RATES.iter().map(|r| format!("{} kHz", *r as f64 / 1000.0)));
     let rate = gtk::DropDown::from_strings(&rate_names.iter().map(String::as_str).collect::<Vec<_>>());
     rate.set_selected(mem.num("rate", 0).min(rate_names.len() as u32 - 1));
+    let precision = super::settings::precision_dropdown(mem.get("precision").and_then(|v| v.parse().ok()).unwrap_or(28));
+    precision.set_tooltip_text(Some("Filter precision when changing sample rate, including DSD to PCM. Output bit depth is set separately."));
     let mut layout_names = vec!["As source"];
     layout_names.extend(convert::LAYOUTS.iter().map(|l| l.0));
     let layout = gtk::DropDown::from_strings(&layout_names);
@@ -199,7 +201,7 @@ pub fn convert(ui: &Rc<Ui>) {
     // Every output file, one per line, in a list that grows with the window.
     let preview = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).wrap_mode(gtk::WrapMode::None).build();
     preview.buffer().set_text("Reading tags…");
-    let preview_scroll = gtk::ScrolledWindow::builder().child(&preview).vexpand(true).hexpand(true).min_content_height(160).build();
+    let preview_scroll = gtk::ScrolledWindow::builder().child(&preview).vexpand(true).hexpand(true).min_content_height(90).build();
     let exists = gtk::DropDown::from_strings(&["Skip existing files", "Overwrite existing files"]);
     exists.set_selected(mem.num("overwrite", 0).min(1));
 
@@ -210,35 +212,44 @@ pub fn convert(ui: &Rc<Ui>) {
     g.attach(&correction, 1, 3, 2, 1);
     row(&g, 4, "Output bit depth", &bits);
     row(&g, 5, "Sample rate", &rate);
-    row(&g, 6, "Channels", &layout);
-    row(&g, 7, "Downmix", &downmix);
-    let downmix_label = g.child_at(0, 7);
-    row(&g, 8, "ReplayGain on input", &in_gain);
-    g.attach(&clip, 1, 9, 2, 1);
-    row(&g, 10, "ReplayGain scan of output", &scan);
-    row(&g, 11, "Threads", &threads);
-    g.attach(&gtk::Separator::new(gtk::Orientation::Horizontal), 0, 12, 3, 1);
-    row(&g, 13, "Output path", &dest_kind);
-    g.attach(&label("Folder"), 0, 14, 1, 1);
+    row(&g, 6, "SoX precision", &precision);
+    row(&g, 7, "Channels", &layout);
+    row(&g, 8, "Downmix", &downmix);
+    let downmix_label = g.child_at(0, 8);
+    row(&g, 9, "ReplayGain on input", &in_gain);
+    g.attach(&clip, 1, 10, 2, 1);
+    row(&g, 11, "ReplayGain scan of output", &scan);
+    row(&g, 12, "Threads", &threads);
+    g.attach(&gtk::Separator::new(gtk::Orientation::Horizontal), 0, 13, 3, 1);
+    row(&g, 14, "Output path", &dest_kind);
+    g.attach(&label("Folder"), 0, 15, 1, 1);
     folder.set_hexpand(true);
-    g.attach(&folder, 1, 14, 1, 1);
-    g.attach(&choose, 2, 14, 1, 1);
-    row(&g, 15, "File name", &pattern);
-    g.attach(&label("Output files"), 0, 16, 1, 1);
-    g.attach(&preview_scroll, 1, 16, 2, 1);
-    row(&g, 17, "If a file exists", &exists);
+    g.attach(&folder, 1, 15, 1, 1);
+    g.attach(&choose, 2, 15, 1, 1);
+    row(&g, 16, "File name", &pattern);
+    g.attach(&label("Output files"), 0, 17, 1, 1);
+    g.attach(&preview_scroll, 1, 17, 2, 1);
+    row(&g, 18, "If a file exists", &exists);
     let note = label("Changed audio is worked on in 64-bit float and dithered (TPDF) when the bit depth goes down. \
                       MP3 and AAC take 24-bit input; MP3 is limited to stereo at 48 kHz, AAC to 96 kHz.");
     note.set_wrap(true);
     note.add_css_class("dim-label");
-    g.attach(&note, 0, 18, 3, 1);
+    g.attach(&note, 0, 19, 3, 1);
     let (bbox, cancel, go) = buttons("Convert");
-    g.attach(&bbox, 0, 19, 3, 1);
-    win.set_child(Some(&g));
+    // Keep the actions reachable on short screens, including with WavPack's extra rows.
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let scroll = gtk::ScrolledWindow::builder().child(&g).hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build();
+    root.append(&scroll);
+    bbox.set_margin_top(8);
+    bbox.set_margin_end(14);
+    bbox.set_margin_bottom(14);
+    root.append(&bbox);
+    win.set_child(Some(&root));
 
     // Tags of every track, read in the background (they can be many, on the NAS).
     let all_fields: Rc<RefCell<Option<Vec<Fields>>>> = Rc::default();
     let settings = {
+        let precision = precision.clone();
         let (codec, quality, bits, rate, layout, downmix, dest_kind, folder, pattern, exists) =
             (codec.clone(), quality.clone(), bits.clone(), rate.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone(), pattern.clone(), exists.clone());
         let (in_gain, clip, scan) = (in_gain.clone(), clip.clone(), scan.clone());
@@ -254,6 +265,7 @@ pub fn convert(ui: &Rc<Ui>) {
                 .and_then(|i| convert::HYBRID_KBPS.get(i))
                 .map(|&kbps| convert::Hybrid { kbps, correction: correction.is_active() }),
             bits: (bits.selected() as usize).checked_sub(1).and_then(|i| convert::BITS.get(i).copied()),
+            precision: super::settings::selected_precision(&precision),
             rate: (rate.selected() as usize).checked_sub(1).and_then(|i| convert::RATES.get(i).copied()),
             layout: (layout.selected() as usize).checked_sub(1).filter(|i| *i < convert::LAYOUTS.len()),
             foobar_downmix: downmix.selected() == 1,
@@ -366,6 +378,7 @@ pub fn convert(ui: &Rc<Ui>) {
             mem.set("correction", correction.is_active() as u32);
             mem.set("bits", bits.selected());
             mem.set("rate", rate.selected());
+            mem.set("precision", s.precision);
             mem.set("layout", layout.selected());
             mem.set("downmix", downmix.selected());
             mem.set("dest", dest_kind.selected());

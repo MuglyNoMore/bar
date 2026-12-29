@@ -358,6 +358,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
   On is the default. The thread that decodes ahead stays.
 - Settings > Resampling selects an optional local PCM target (`resample_rate`), whether lower rates pass through
   (`resample_keep_lower`, on by default) and SoX precision for local PCM and DSD (`resample_precision`).
+  The converter remembers its own SoX precision in `convert.precision` and uses it for PCM and DSD.
   Check for DTS in PCM before resampling. Keep raw DTS and IEC 61937 passthrough intact.
 - DSD is resampled once, from the DSD filter's rate (an eighth of DSD's) to that of the output: 176.4 kHz, the setting `dsd_rate` (Settings > DSD; only
   `Stream::open`, so not DLNA or phones), or what the converter was asked for (`Decoder::open_dsd_at`, with 32 bits).

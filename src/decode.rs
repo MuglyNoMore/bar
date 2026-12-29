@@ -526,10 +526,18 @@ impl Decoder {
         Self::open_limited(path, subtrack, None)
     }
 
+    /// Apply converter precision even when the decoder itself changes rate (DSD or high-rate float).
+    pub fn open_for_conversion(path: &str, subtrack: u32, precision: u8) -> Result<Self> {
+        let pcm = crate::config::Resampling { precision, ..Default::default() };
+        let output = Output { pcm, ..Default::default() };
+        Self::open_from(path, subtrack, None, Some(output), true, crate::pcm::Reader::playback(path, None), None)
+    }
+
     /// Like `open`, for DSD: resampled only once, from the rate of the DSD filter (352.8 kHz for DSD64) to
     /// `rate`, and with 32 bits.
-    pub fn open_dsd_at(path: &str, subtrack: u32, rate: u32) -> Result<Self> {
-        Self::open_plain(path, subtrack, None, Some(Output { dsd_rate: rate, whole: true, ..Default::default() }), None)
+    pub fn open_dsd_at(path: &str, subtrack: u32, rate: u32, precision: u8) -> Result<Self> {
+        let pcm = crate::config::Resampling { precision, ..Default::default() };
+        Self::open_plain(path, subtrack, None, Some(Output { dsd_rate: rate, whole: true, pcm }), None)
             .inspect_err(|e| crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}")))
     }
 

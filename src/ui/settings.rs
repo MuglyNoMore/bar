@@ -13,6 +13,22 @@ use std::rc::Rc;
 use std::sync::mpsc::{channel, TryRecvError};
 use std::time::Duration;
 
+/// The same SoX presets, remembered independently for playback and conversion.
+pub(super) fn precision_dropdown(bits: u8) -> gtk::DropDown {
+    let names: Vec<_> = config::PRECISIONS.iter().map(|b| match b {
+        20 => "20-bit (High Quality)".to_string(),
+        28 => "28-bit (Very High Quality, default)".to_string(),
+        _ => format!("{b}-bit"),
+    }).collect();
+    let precision = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    precision.set_selected(config::PRECISIONS.iter().position(|b| *b == bits).unwrap_or(3) as u32);
+    precision
+}
+
+pub(super) fn selected_precision(dropdown: &gtk::DropDown) -> u8 {
+    config::PRECISIONS.get(dropdown.selected() as usize).copied().unwrap_or(28)
+}
+
 fn heading(text: &str) -> gtk::Label {
     let l = gtk::Label::new(Some(text));
     l.add_css_class("heading");
@@ -408,13 +424,7 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
     }
     root.append(&note("Clear this box to upsample lower rates. Higher rates are always reduced to the selected target."));
     root.append(&heading("Resampling precision"));
-    let names: Vec<_> = config::PRECISIONS.iter().map(|b| match b {
-        20 => "20-bit (High Quality)".to_string(),
-        28 => "28-bit (Very High Quality, default)".to_string(),
-        _ => format!("{b}-bit"),
-    }).collect();
-    let precision = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
-    precision.set_selected(config::PRECISIONS.iter().position(|b| *b == current.resampling.precision).unwrap() as u32);
+    let precision = precision_dropdown(current.resampling.precision);
     root.append(&precision);
     root.append(&note("Precision controls the SoX filter for PCM and DSD playback. It does not change the output bit depth. Choose the DSD output rate on the DSD tab."));
     root.append(&note("Changes apply to new tracks on this computer. Passthrough, DLNA, phone streaming and file conversion keep their own settings."));
@@ -485,7 +495,7 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
             let rate = (dsd_rate.selected() as usize).checked_sub(1).map_or(0, |i| RATES[i]);
             let resampling = config::Resampling {
                 rate: (target.selected() as usize).checked_sub(1).map_or(0, |i| RATES[i]),
-                precision: config::PRECISIONS[precision.selected() as usize],
+                precision: selected_precision(&precision),
                 keep_lower: keep_lower.is_active(),
             };
             let s = Settings { resampling, library: folders.folders.borrow().clone(), device: dev, atmos: layout, one_thread: !threaded.is_active(), dsd_rate: rate, ..config::settings() };

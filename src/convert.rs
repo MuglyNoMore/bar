@@ -121,6 +121,7 @@ pub struct Settings {
     /// None: as the source.
     pub bits: Option<u8>,
     pub rate: Option<u32>,
+    pub precision: u8,
     /// Index into LAYOUTS.
     pub layout: Option<usize>,
     /// Mix as foobar2000 does (its table for stereo and mono; not normalised, LFE included)
@@ -315,6 +316,7 @@ fn scan_outputs(outputs: &[Option<PathBuf>], mode: OutputScan, threads: Option<u
 
 /// What the encoder can take, adjusted from what was asked.
 struct Plan {
+    precision: u8,
     layout: Vec<i32>,
     rate: u32,
     bits: u8,
@@ -366,7 +368,7 @@ fn plan(fmt: &PcmFormat, s: &Settings) -> Plan {
             rate = r;
         }
     }
-    Plan { layout, rate, bits, notes }
+    Plan { layout, rate, bits, notes, precision: s.precision }
 }
 
 /// The source's channels in WAV order, as far as WAV can describe them.
@@ -528,17 +530,17 @@ fn channel_mask(layout: &[i32]) -> u32 {
     }
 }
 
-/// Sample-rate conversion of interleaved f64 using the SoX 28-bit preset when available.
+/// Sample-rate conversion of interleaved f64 using the chosen SoX preset when available.
 enum RateConverter {
     Sox(crate::soxr::Stream<f64>),
     Av(Swr),
 }
 
 impl RateConverter {
-    fn new(ch: usize, from: u32, to: u32) -> Result<Self> {
-        match crate::soxr::Stream::double(ch, from, to, 28) {
+    fn new(ch: usize, from: u32, to: u32, bits: u8) -> Result<Self> {
+        match crate::soxr::Stream::double(ch, from, to, bits) {
             Some(s) => Ok(Self::Sox(s)),
-            None => Swr::new(ch, from, to).map(Self::Av),
+            None => Swr::new(ch, from, to, bits).map(Self::Av),
         }
     }
 
@@ -556,7 +558,7 @@ struct Swr {
 }
 
 impl Swr {
-    fn new(ch: usize, from: u32, to: u32) -> Result<Self> {
+    fn new(ch: usize, from: u32, to: u32, bits: u8) -> Result<Self> {
         unsafe {
             let mut layout: ff::ffi::AVChannelLayout = std::mem::zeroed();
             ff::ffi::av_channel_layout_default(&mut layout, ch as i32);
@@ -569,7 +571,7 @@ impl Swr {
             }
             let (engine, precision) = (c"resampler", c"precision");
             ff::ffi::av_opt_set_int(ctx as *mut _, engine.as_ptr(), 1, 0);
-            ff::ffi::av_opt_set_double(ctx as *mut _, precision.as_ptr(), 28.0, 0);
+            ff::ffi::av_opt_set_double(ctx as *mut _, precision.as_ptr(), bits.into(), 0);
             // FFmpeg's own resampler only if this build lacks SoX's, as for playback.
             let mut ok = ff::ffi::swr_init(ctx) >= 0;
             if !ok {
@@ -680,7 +682,7 @@ struct Pump {
 impl Pump {
     fn new(fmt: &PcmFormat, p: &Plan, mix: Vec<Vec<f64>>) -> Result<Self> {
         let perm = as_permutation(&mix);
-        let swr = if p.rate != fmt.rate { Some(RateConverter::new(p.layout.len(), fmt.rate, p.rate)?) } else { None };
+        let swr = if p.rate != fmt.rate { Some(RateConverter::new(p.layout.len(), fmt.rate, p.rate, p.precision)?) } else { None };
         let float = perm.is_none() || swr.is_some() || p.bits < fmt.bits;
         let q = Quantiser { bits: p.bits, state: 0x2545_f491_4f6c_dd1d, clipped: 0 };
         Ok(Pump { mix, perm, swr, q, float, in_ch: fmt.channels as usize, out_ch: p.layout.len(), bits: p.bits, rate: p.rate, layout: p.layout.clone() })
@@ -785,7 +787,7 @@ impl StreamKind {
         };
         let rate = Self::rate(fmt.rate);
         Settings {
-            codec, quality, hybrid: None, bits: Some(16), rate, layout: Some(1), foobar_downmix: false, folder: None,
+            codec, quality, hybrid: None, precision: 28, bits: Some(16), rate, layout: Some(1), foobar_downmix: false, folder: None,
             pattern: String::new(), overwrite: false, input_gain: InputGain::Off, prevent_clipping: true,
             scan_output: OutputScan::Off, threads: None,
         }
@@ -980,11 +982,11 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
         }
     }
 
-    let mut dec = Decoder::open(&t.path, t.subtrack)?;
+    let mut dec = Decoder::open_for_conversion(&t.path, t.subtrack, s.precision)?;
     let p = plan(&dec.fmt, s);
     if dec.is_from_dsd() && p.rate != dec.fmt.rate {
         // Straight to the rate wanted, not to 176.4 kHz first.
-        dec = Decoder::open_dsd_at(&t.path, t.subtrack, p.rate)?;
+        dec = Decoder::open_dsd_at(&t.path, t.subtrack, p.rate, p.precision)?;
     }
     dec.set_range(t.start, t.end)?;
     let fmt = dec.fmt.clone();
@@ -1037,9 +1039,11 @@ mod tests {
     fn converter_soxr_fills_the_tail_and_preserves_channels() {
         crate::decode::init();
         let ch = 6;
-        for (from, to) in [(96_000, 44_100), (44_100, 192_000)] {
-            let Some(mut direct) = crate::soxr::Stream::double(ch, from, to, 28) else { return };
-            let mut reference = Swr::new(ch, from, to).unwrap();
+        for (from, to, bits) in [(96_000, 44_100, 16), (96_000, 44_100, 20), (96_000, 44_100, 24),
+                                 (96_000, 44_100, 28), (44_100, 192_000, 32)] {
+            let mut direct = RateConverter::new(ch, from, to, bits).unwrap();
+            if matches!(direct, RateConverter::Av(_)) { return; }
+            let mut reference = Swr::new(ch, from, to, bits).unwrap();
             let mut samples = vec![0.0; 12345 * ch];
             for (i, frame) in samples.chunks_exact_mut(ch).enumerate() {
                 frame[2] = (i as i32).wrapping_mul(979_797_979) as f64 / 2147483648.;
@@ -1047,10 +1051,10 @@ mod tests {
             let mut got = Vec::new();
             let mut expected = Vec::new();
             for part in samples.chunks(431 * ch) {
-                got.extend(direct.run(Some(part)).unwrap());
+                got.extend(direct.run(part).unwrap());
                 expected.extend(reference.run(part));
             }
-            got.extend(direct.run(None).unwrap());
+            got.extend(direct.run(&[]).unwrap());
             expected.extend(reference.run(&[]));
             assert_eq!(got.len(), (12345.0 * to as f64 / from as f64).round() as usize * ch);
             assert!(got.iter().any(|&x| x != 0.0));
@@ -1144,7 +1148,7 @@ mod tests {
             e.finish().unwrap();
             let t = Track { path: source.to_string_lossy().into_owned(), title: "b".into(), duration: 1.13, ..Default::default() };
             let s = Settings {
-                codec: Codec::Flac, quality: 8, hybrid: None, bits: None, rate: None, layout: None, foobar_downmix: false, folder: Some(dir.join("out")),
+                codec: Codec::Flac, quality: 8, hybrid: None, precision: 28, bits: None, rate: None, layout: None, foobar_downmix: false, folder: Some(dir.join("out")),
                 pattern: "%title%".into(), overwrite: true, input_gain: InputGain::Off, prevent_clipping: true, scan_output: OutputScan::Off, threads: None,
             };
             let (out, _) = convert(&t, &s, &Default::default(), &AtomicBool::new(false), &|_| {}).unwrap();
@@ -1169,6 +1173,32 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn converter_precision_applies_only_when_resampling() {
+        crate::decode::init();
+        let fmt = PcmFormat { rate: 96000, bits: 24, channels: 2, chmap: vec![0, 1], spdif: None };
+        let mut settings = StreamKind::Flac16.settings(&fmt);
+        settings.bits = None;
+        settings.layout = None;
+        let input: Vec<_> = (0..19200i32).map(|i| i.wrapping_mul(897_321_123) as f64 / 2147483648.).collect();
+        for precision in [16, 32] {
+            settings.precision = precision;
+            settings.rate = None;
+            let unchanged = plan(&fmt, &settings);
+            assert!(Pump::new(&fmt, &unchanged, matrix(&fmt.chmap, &unchanged.layout)).unwrap().swr.is_none());
+            settings.rate = Some(44100);
+            let output = plan(&fmt, &settings);
+            let mut converter = Pump::new(&fmt, &output, matrix(&fmt.chmap, &output.layout)).unwrap().swr.unwrap();
+            let Some(mut reference) = crate::soxr::Stream::double(2, 96000, 44100, precision) else { return };
+            let mut got = converter.run(&input).unwrap();
+            got.extend(converter.run(&[]).unwrap());
+            let mut expected = reference.run(Some(&input)).unwrap();
+            expected.extend(reference.run(None).unwrap());
+            assert_eq!(got.len(), 8820);
+            assert!(got == expected, "{precision}-bit");
+        }
     }
 
     /// MP3 (LAME) and AAC through the FFmpeg libraries: files that hold the tags and the
@@ -1203,7 +1233,7 @@ mod tests {
         let level = |data: &[i32]| (data.iter().step_by(2).map(|&v| (v as f64 / 2147483648.0).powi(2)).sum::<f64>() / (data.len() / 2) as f64).sqrt();
         for (codec, quality) in [(Codec::Mp3, 0), (Codec::Mp3, 5), (Codec::Aac, 1)] {
             let s = Settings {
-                codec, quality, hybrid: None, bits: None, rate: None, layout: None, foobar_downmix: false, folder: Some(dir.join("out")),
+                codec, quality, hybrid: None, precision: 28, bits: None, rate: None, layout: None, foobar_downmix: false, folder: Some(dir.join("out")),
                 pattern: "%title%".into(), overwrite: true, input_gain: InputGain::Off, prevent_clipping: true, scan_output: OutputScan::Off, threads: None,
             };
             let (out, notes) = convert(&t, &s, &Default::default(), &AtomicBool::new(false), &|_| {}).unwrap();
