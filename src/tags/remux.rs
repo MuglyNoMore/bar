@@ -1,86 +1,26 @@
 //! Copy compressed packets with libavformat. Only a completed file replaces the original.
-use super::{edit, ext, ffmpeg_pairs, replace, vorbis_changes, with_partners, Fields};
+use super::{edit, ext, replace};
 use anyhow::{bail, ensure, Context, Result};
 use ffmpeg_next as ff;
 use std::path::Path;
 
-pub(super) enum Edit<'a> {
+pub(super) enum Edit {
     FastStart,
     RemoveAll,
-    RemovePictures,
-    Rewrite,
-    Update(&'a Fields, &'a Fields),
 }
 
-pub(super) fn remux(path: &str, edit: Edit<'_>) -> Result<()> {
+pub(super) fn remux(path: &str, edit: Edit) -> Result<()> {
     let format = match ext(path).as_str() {
         "m4a" => "ipod",
-        "mp4" => "mp4",
-        _ => "ogg",
+        _ => "mp4",
     };
     replace(path, |from, to| {
         copy(&crate::vfs::plain(from.to_owned()), &crate::vfs::plain(to.to_owned()), format, &edit)?;
-        if format != "ogg" {
-            // Restore even the atoms the muxer doesn't know. On removal keep only gapless timing.
-            edit::restore_mp4(from, to, !matches!(edit, Edit::RemoveAll))?;
-        }
-        Ok(())
+        edit::restore_mp4(from, to, !matches!(edit, Edit::RemoveAll))
     })
 }
 
-/// Ogg comments belong to the audio stream. Remove aliases before setting the new values.
-fn updated(original: ff::DictionaryRef<'_>, current: &Fields, changes: &Fields) -> Result<ff::Dictionary<'static>> {
-    let (remove, _) = vorbis_changes(changes);
-    let pairs = ffmpeg_pairs(&with_partners(current, changes));
-    let mut tags: ff::Dictionary = original.iter().filter(|(k, _)| {
-        !remove.iter().any(|r| r.eq_ignore_ascii_case(k)) && !pairs.iter().any(|(r, _)| r.eq_ignore_ascii_case(k))
-    }).collect();
-    for (key, value) in pairs {
-        if !value.is_empty() {
-            ensure!(!key.contains('\0'), "invalid tag name");
-            tags.set(&key, &value);
-        }
-    }
-    Ok(tags)
-}
-
-/// The Ogg reader turns METADATA_BLOCK_PICTURE comments into attached streams. The
-/// writer only accepts them as comments. Restore the type, description and image bytes.
-fn ogg_pictures(input: &ff::format::context::Input, dst: &mut ff::StreamMut<'_>) -> Result<()> {
-    use lofty::picture::{Picture, PictureInformation, PictureType};
-    // libavformat exposes the ID3/FLAC picture type as a name in the stream's comment.
-    let kinds = [
-        "Other", "32x32 pixels 'file icon'", "Other file icon", "Cover (front)", "Cover (back)",
-        "Leaflet page", "Media (e.g. label side of CD)", "Lead artist/lead performer/soloist",
-        "Artist/performer", "Conductor", "Band/Orchestra", "Composer", "Lyricist/text writer",
-        "Recording Location", "During recording", "During performance", "Movie/video screen capture",
-        "A bright coloured fish", "Illustration", "Band/artist logotype", "Publisher/Studio logotype",
-    ];
-    for stream in input.streams().filter(|s| s.disposition().contains(ff::format::stream::Disposition::ATTACHED_PIC)) {
-        let tags = stream.metadata();
-        let kind = tags.get("comment").and_then(|v| kinds.iter().position(|&name| name == v)).unwrap_or(0);
-        // SAFETY: the packet's bytes belong to the open input and are copied by from_reader.
-        let packet = unsafe { &(*stream.as_ptr()).attached_pic };
-        ensure!(!packet.data.is_null() && packet.size > 0, "empty picture");
-        let mut data = unsafe { std::slice::from_raw_parts(packet.data, packet.size as usize) };
-        let mut picture = Picture::from_reader(&mut data).context("read Ogg picture")?;
-        picture.set_pic_type(PictureType::from_u8(kind as u8));
-        picture.set_description(tags.get("title").map(String::from));
-        let info = PictureInformation::from_picture(&picture).unwrap_or_default();
-        let encoded = std::ffi::CString::new(picture.as_flac_bytes(info, true))?;
-        // Keep multiple pictures under the same key. av_dict_set copies the string.
-        let r = unsafe {
-            ff::ffi::av_dict_set(&mut (*dst.as_mut_ptr()).metadata, c"METADATA_BLOCK_PICTURE".as_ptr(),
-                encoded.as_ptr(), ff::ffi::AV_DICT_MULTIKEY as i32)
-        };
-        if r < 0 {
-            bail!("copy Ogg picture: {}", ff::Error::from(r));
-        }
-    }
-    Ok(())
-}
-
-fn copy(from: &Path, to: &Path, format: &str, edit: &Edit<'_>) -> Result<()> {
+fn copy(from: &Path, to: &Path, format: &str, edit: &Edit) -> Result<()> {
     use ff::media::Type;
     ensure!(from.to_str().is_some() && to.to_str().is_some(), "invalid file name");
     let mut input = ff::format::input(from).context("read streams")?;
@@ -114,14 +54,7 @@ fn copy(from: &Path, to: &Path, format: &str, edit: &Edit<'_>) -> Result<()> {
             (*dst.as_mut_ptr()).disposition = (*src.as_ptr()).disposition;
         }
         if keep {
-            let metadata = match edit {
-                Edit::Update(current, changes) if kind == Type::Audio && audio.is_none() => updated(src.metadata(), current, changes)?,
-                _ => src.metadata().to_owned(),
-            };
-            dst.set_metadata(metadata);
-            if format == "ogg" && kind == Type::Audio && audio.is_none() && !matches!(edit, Edit::RemovePictures) {
-                ogg_pictures(&input, &mut dst)?;
-            }
+            dst.set_metadata(src.metadata().to_owned());
         }
         if kind == Type::Audio {
             audio.get_or_insert(src.index());

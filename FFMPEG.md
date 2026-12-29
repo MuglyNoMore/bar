@@ -17,12 +17,9 @@ Android and Windows use FFmpeg’s libopus wrapper with floating-point output. B
 | Operation | Formats and conditions | Source |
 |---|---|---|
 | Optimise or minimise file layout | M4A/MP4 moves the index to the front with `+faststart`. Barfoo restores MP4 metadata afterwards. | [optimize](src/tags.rs#L557) |
-| Remove all tags and pictures | MP3, M4A/MP4, Ogg/OGA/Opus. MP4 chapters are also dropped. | [remove_all](src/tags.rs#L592) |
-| Write changed fields | Ogg/OGA/Opus fallback, including FLAC in Ogg | [write](src/tags.rs#L272) |
-| Rewrite tags, including layout optimisation | Same Ogg fallback | [rewrite](src/tags.rs#L572) |
-| Remove embedded pictures only | Same Ogg fallback | [clear_pictures](src/tags.rs#L629) |
+| Remove all tags and pictures | M4A/MP4 including chapters | [remove_all](src/tags.rs) |
 
-The [Ogg editor](src/tags/edit.rs#L185) handles Vorbis, Opus and Speex comments through Lofty. The fallback applies when the editor returns false. Removing **all** tags uses libavformat for those extensions. Ordinary MP3 and MP4 tag writes use Lofty. [MP3 tag removal](src/mp3fix.rs#L414) copies the audio region, including its Xing/LAME header. Tag reads can still need the libraries.
+[Ogg editing](src/tags/edit.rs) uses Lofty for Vorbis, Opus and Speex. [FLAC in Ogg](src/tags/ogg.rs) uses Barfoo’s FLAC metadata editor and ogg_pager. All four support stripping fields and pictures without FFmpeg. Ordinary MP3 and MP4 tag writes use Lofty. [MP3 tag removal](src/mp3fix.rs#L414) copies the audio region, including its Xing/LAME header. Tag reads can still need the libraries.
 
 ## Linked libraries in the player and tools
 

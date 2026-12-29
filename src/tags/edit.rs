@@ -199,11 +199,14 @@ fn ogg_comments(path: &Path) -> Result<Option<VorbisComments>> {
     }))
 }
 
-/// Change an Ogg file's comments. False when it is of a kind that can't be changed here.
-pub fn ogg(path: &str, changes: &Fields, pictures: bool) -> Result<bool> {
+/// None clears every field and picture.
+pub fn ogg(path: &str, changes: Option<&Fields>, pictures: bool) -> Result<()> {
     use lofty::ogg::OggPictureStorage;
-    let Some(mut tag) = ogg_comments(Path::new(path)).with_context(|| format!("read the comments of {path}"))? else { return Ok(false) };
-    let (remove, add) = vorbis_changes(changes);
+    let Some(mut tag) = ogg_comments(Path::new(path)).with_context(|| format!("read the comments of {path}"))? else {
+        return super::ogg::flac(path, changes, pictures);
+    };
+    if changes.is_none() { tag.take_items().for_each(drop); }
+    let (remove, add) = changes.map(vorbis_changes).unwrap_or_default();
     // In whatever case they are written: lofty's `remove` wants the very name.
     let there: Vec<String> = tag.items().map(|(k, _)| k.to_string()).filter(|k| remove.iter().any(|r| r.eq_ignore_ascii_case(k))).collect();
     for key in &there {
@@ -219,7 +222,7 @@ pub fn ogg(path: &str, changes: &Fields, pictures: bool) -> Result<bool> {
         std::fs::copy(from, to)?;
         tag.save_to_path(to, WriteOptions::default()).context("write the comments")
     })?;
-    Ok(true)
+    Ok(())
 }
 
 /// The iTunes text atoms and their fields, as FFmpeg names them.
@@ -466,6 +469,12 @@ mod tests {
             }
             let Some(path) = made(&dir, name, &options) else { continue };
             let before = sound(&path);
+            if codec == "flac" {
+                let large = "x".repeat(90_000);
+                write(&path, &[("title", &large)]);
+                assert_eq!(get(&path, "title").len(), large.len());
+                assert!(sound(&path) == before);
+            }
             if codec != "flac" {
                 let mut tag = ogg_comments(Path::new(&path)).unwrap().unwrap();
                 tag.push("ARTIST".into(), "A".into());

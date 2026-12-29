@@ -65,6 +65,7 @@ dependencies = [
  "lofty",
  "md-5",
  "mdns-sd",
+ "ogg_pager",
  "roxmltree",
  "rusqlite",
  "serde_json",

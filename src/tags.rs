@@ -2,7 +2,7 @@
 //! `tracknumber`, `totaltracks`, ...) as the common vocabulary. FLAC is edited by barfoo itself
 //! (`flac::metadata_edit`), and WavPack's APEv2 tag, MP3, MP4/M4A and Ogg/Opus with lofty (`edit`).
 //! FFmpeg handles other tag reads and rewrites files with the audio copied to move an MP4's
-//! index, to remove all tags, and for FLAC in Ogg.
+//! index and strip MP4 tags. Ogg FLAC uses the native FLAC metadata editor.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::flac::format::BLOCK_PICTURE;
@@ -14,6 +14,7 @@ use std::path::Path;
 
 mod edit;
 mod remux;
+mod ogg;
 use remux::{remux, Edit};
 pub(crate) use edit::replace;
 
@@ -279,10 +280,7 @@ pub fn write(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
         "wv" => write_wavpack(path, current, changes),
         "mp3" => edit::mp3(path, current, changes, true),
         "m4a" | "mp4" => edit::mp4(path, current, changes, true),
-        "ogg" | "oga" | "opus" => match edit::ogg(path, changes, true)? {
-            true => Ok(()),
-            false => remux(path, Edit::Update(current, changes)),
-        },
+        "ogg" | "oga" | "opus" => edit::ogg(path, Some(changes), true),
         e => bail!("cannot write tags to .{e} files"),
     }
 }
@@ -580,10 +578,7 @@ pub fn rewrite(path: &str) -> Result<()> {
         "m4a" | "mp4" => edit::mp4(path, &Fields::new(), &Fields::new(), true),
         "wv" => save_ape(path, &read_wavpack_ape(path)?),
         "mp3" => edit::mp3(path, &read(path)?, &Fields::new(), true),
-        "ogg" | "oga" | "opus" => match edit::ogg(path, &Fields::new(), true)? {
-            true => Ok(()),
-            false => remux(path, Edit::Rewrite),
-        },
+        "ogg" | "oga" | "opus" => edit::ogg(path, Some(&Fields::new()), true),
         e => bail!("can't rewrite tags of .{e} files"),
     }
 }
@@ -601,7 +596,8 @@ pub fn remove_all(path: &str) -> Result<()> {
             Ok(())
         }
         "mp3" => crate::mp3fix::remove_tags(path),
-        "ogg" | "oga" | "opus" | "m4a" | "mp4" => remux(path, Edit::RemoveAll),
+        "ogg" | "oga" | "opus" => edit::ogg(path, None, false),
+        "m4a" | "mp4" => remux(path, Edit::RemoveAll),
         e => bail!("can't remove tags from .{e} files"),
     }
 }
@@ -644,10 +640,7 @@ pub fn clear_pictures(path: &str) -> Result<()> {
         }
         "m4a" | "mp4" => edit::mp4(path, &Fields::new(), &Fields::new(), false),
         "mp3" => edit::mp3(path, &read(path)?, &Fields::new(), false),
-        "ogg" | "oga" | "opus" => match edit::ogg(path, &Fields::new(), false)? {
-            true => Ok(()),
-            false => remux(path, Edit::RemovePictures),
-        },
+        "ogg" | "oga" | "opus" => edit::ogg(path, Some(&Fields::new()), false),
         e => bail!("can't remove pictures from .{e} files"),
     }
 }
