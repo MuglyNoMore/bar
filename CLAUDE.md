@@ -83,10 +83,10 @@ Write what is the case, without dates or history. Figures are for one thread.
 | DVD-Video | Titles, chapters, streams and LPCM ([src/dvdv.rs](src/dvdv.rs)); refuses CSS | Decodes AC-3, DTS and MPEG |
 | Blu-ray | Playlists and chapters, with libbluray ([src/bluray.rs](src/bluray.rs)) | Demuxes |
 | DSD to PCM | [96-tap filter](src/dsdpcm/filter.rs), one float sample per DSD byte | Fallback resampling |
-| Sample rate changes | Direct [libsoxr](src/soxr.rs), linear phase, 28-bit by default | Fallback and encoder sample formats |
+| Sample rate changes | Direct [libsoxr](src/soxr.rs), linear phase, 28-bit by default | Fallback and encoder layout or format changes |
 | DSD over DLNA | DSF made on the fly, 3.0 to 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
 | MP3 repair, ReplayGain | [src/mp3fix.rs](src/mp3fix.rs), [src/rg.rs](src/rg.rs) | Decodes |
-| MP3 and AAC encoding | Drives it, in the process ([src/lossy.rs](src/lossy.rs)) | `libmp3lame`, `aac` |
+| MP3 and AAC encoding | Prepares planar PCM and drives the encoders ([src/lossy.rs](src/lossy.rs)) | `libmp3lame`, `aac` |
 | HDMI passthrough, Linux and Android | [src/spdif.rs](src/spdif.rs) | Makes the IEC 61937 bursts |
 | Everything else | | Demuxes and decodes |
 

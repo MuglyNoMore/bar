@@ -79,6 +79,7 @@ impl Drop for Layout {
 /// An encoder taking interleaved samples left-justified in i32, as the converter's pump gives them.
 pub struct Encoder<'a> {
     ctx: *mut ffi::AVCodecContext,
+    /// Only needed when the encoder changes the channel layout or sample format.
     swr: *mut ffi::SwrContext,
     frame: *mut ffi::AVFrame,
     pkt: *mut ffi::AVPacket,
@@ -193,11 +194,12 @@ impl<'a> Encoder<'a> {
             check(failure, &format!("start the {} encoder", spec.encoder().to_string_lossy()))?;
         }
         let ctx = self.ctx;
-        check(
-            ffi::swr_alloc_set_opts2(&mut self.swr, &(*ctx).ch_layout, (*ctx).sample_fmt, rate as i32, &given.0, ffi::AVSampleFormat::AV_SAMPLE_FMT_S32, rate as i32, 0, null_mut()),
-            "set up the encoder's input",
-        )?;
-        check(ffi::swr_init(self.swr), "set up the encoder's input")?;
+        use ffi::AVSampleFormat::{AV_SAMPLE_FMT_FLTP, AV_SAMPLE_FMT_S32P};
+        if ffi::av_channel_layout_compare(&given.0, &(*ctx).ch_layout) != 0
+            || !matches!((*ctx).sample_fmt, AV_SAMPLE_FMT_S32P | AV_SAMPLE_FMT_FLTP)
+        {
+            self.setup_swr(&given, rate)?;
+        }
         self.size = if (*ctx).frame_size > 0 { (*ctx).frame_size as usize } else { 1152 };
         self.frame = ffi::av_frame_alloc();
         self.pkt = ffi::av_packet_alloc();
@@ -209,6 +211,16 @@ impl<'a> Encoder<'a> {
         (*self.frame).nb_samples = self.size as i32;
         ffi::av_channel_layout_copy(&mut (*self.frame).ch_layout, &(*ctx).ch_layout);
         check(ffi::av_frame_get_buffer(self.frame, 0), "FFmpeg: out of memory")?;
+        Ok(())
+    }
+
+    unsafe fn setup_swr(&mut self, given: &Layout, rate: u32) -> Result<()> {
+        let ctx = self.ctx;
+        check(
+            ffi::swr_alloc_set_opts2(&mut self.swr, &(*ctx).ch_layout, (*ctx).sample_fmt, rate as i32, &given.0, ffi::AVSampleFormat::AV_SAMPLE_FMT_S32, rate as i32, 0, null_mut()),
+            "set up the encoder's input",
+        )?;
+        check(ffi::swr_init(self.swr), "set up the encoder's input")?;
         Ok(())
     }
 
@@ -239,16 +251,30 @@ impl<'a> Encoder<'a> {
 
     /// Give the encoder one frame's samples (fewer only at the end) and pass on what it has made.
     fn encode(&mut self, samples: &[i32]) -> Result<()> {
+        if samples.len() % self.channels != 0 || samples.len() / self.channels > self.size {
+            bail!("invalid encoder input frame length");
+        }
         let n = (samples.len() / self.channels) as i32;
         unsafe {
             // The encoder may still hold the last frame's samples.
             check(ffi::av_frame_make_writable(self.frame), "FFmpeg: out of memory")?;
             (*self.frame).nb_samples = n;
             (*self.frame).pts = self.sent;
-            let input = samples.as_ptr() as *const u8;
-            let got = check(ffi::swr_convert(self.swr, (*self.frame).extended_data as _, n, &input as *const *const u8 as _, n), "prepare the encoder's input")?;
-            if got != n {
-                bail!("the encoder's input came out short");
+            let planes = (*self.frame).extended_data;
+            if self.swr.is_null() {
+                // SAFETY: open verified the planar format and identical channel order.
+                // The writable frame holds self.size samples per channel.
+                match (*self.ctx).sample_fmt {
+                    ffi::AVSampleFormat::AV_SAMPLE_FMT_S32P => planar(samples, self.channels, planes, |v| v),
+                    ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP => planar(samples, self.channels, planes, |v| v as f32 / 2147483648.0),
+                    _ => unreachable!(),
+                }
+            } else {
+                let input = samples.as_ptr() as *const u8;
+                let got = check(ffi::swr_convert(self.swr, planes as _, n, &input as *const *const u8 as _, n), "prepare the encoder's input")?;
+                if got != n {
+                    bail!("the encoder's input came out short");
+                }
             }
             self.sent += n as i64;
             check(ffi::avcodec_send_frame(self.ctx, self.frame), "encode")?;
@@ -302,12 +328,22 @@ impl<'a> Encoder<'a> {
     }
 }
 
+/// Each channel needs one writable, aligned plane with room for samples.len() / channels elements.
+unsafe fn planar<T: Copy>(samples: &[i32], channels: usize, planes: *mut *mut u8, convert: impl Fn(i32) -> T) {
+    for ch in 0..channels {
+        let dst = (*planes.add(ch)).cast::<T>();
+        for (i, frame) in samples.chunks_exact(channels).enumerate() {
+            dst.add(i).write(convert(frame[ch]));
+        }
+    }
+}
+
 impl Drop for Encoder<'_> {
     fn drop(&mut self) {
         unsafe {
             ffi::av_frame_free(&mut self.frame);
             ffi::av_packet_free(&mut self.pkt);
-            ffi::swr_free(&mut self.swr);
+            if !self.swr.is_null() { ffi::swr_free(&mut self.swr); }
             ffi::avcodec_free_context(&mut self.ctx);
             if !self.oc.is_null() {
                 if !(*self.oc).pb.is_null() {
@@ -315,6 +351,43 @@ impl Drop for Encoder<'_> {
                 }
                 ffi::avformat_free_context(self.oc);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_planes_match_swresample_packets() {
+        crate::decode::init();
+        for (spec, channels, mask) in [
+            (Spec::Mp3Cbr(128), 1, 4), (Spec::Mp3Vbr(4), 2, 3),
+            (Spec::Aac(96), 1, 4), (Spec::Aac(256), 2, 3), (Spec::Aac(512), 6, 0x3f),
+        ] {
+            let samples: Vec<_> = (0..channels * 5071).map(|i| match i {
+                0 => i32::MIN,
+                1 => i32::MAX,
+                _ => (i as i32).wrapping_mul(983_743_519) >> 2,
+            }).collect();
+            let encode = |reference| {
+                let mut bytes = Vec::new();
+                let mut enc = Encoder::to_stream(spec, channels, mask, 48000, &mut bytes).unwrap();
+                assert!(enc.swr.is_null());
+                if reference {
+                    unsafe { enc.setup_swr(&Layout::new(channels, mask), 48000).unwrap() };
+                }
+                // Blocks cross packet boundaries and leave a partial final frame.
+                for part in samples.chunks(1511 * channels) {
+                    enc.write(part).unwrap();
+                }
+                enc.finish().unwrap();
+                bytes
+            };
+            let expected = encode(true);
+            assert!(!expected.is_empty());
+            assert!(encode(false) == expected, "{spec:?}, {channels} channels");
         }
     }
 }
