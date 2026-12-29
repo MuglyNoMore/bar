@@ -26,7 +26,7 @@ if (Test-Path $port) { Remove-Item -Recurse -Force $port }
 New-Item -ItemType Directory -Force $overlay | Out-Null
 Copy-Item -Recurse "$vcpkg\ports\ffmpeg" $port
 $audio = (Get-Content "$PSScriptRoot\..\tools\ffmpeg-audio.txt") -join ','
-$options = "--disable-network --disable-protocols --enable-protocol=file --disable-decoders --enable-decoder=$audio"
+$options = "--disable-network --disable-protocols --enable-protocol=file --disable-decoders --enable-decoder=$audio --disable-muxer=spdif,ogg"
 $template = "$port\build.sh.in"
 $text = Get-Content -Raw $template
 if (-not $text.Contains('@CONFIGURE_OPTIONS@')) { throw 'Check updated FFmpeg port configure options.' }

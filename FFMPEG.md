@@ -5,7 +5,7 @@ The player, daemon, Android engine and command-line utilities link three shared 
 | Shared library | Main uses |
 |---|---|
 | libavcodec | Audio decoding, compressed frame parsing and MP3/AAC encoding |
-| libavformat | File probing, packet input, seeking, metadata, container writing and HDMI passthrough |
+| libavformat | File probing, packet input, seeking, metadata, container writing and compressed packet input |
 | libavutil | Sample formats, channel layouts, frames, metadata dictionaries and error handling |
 
 Android and Windows use FFmpeg’s libopus wrapper with floating-point output. Both disable libswresample and pass raw DSD from FFmpeg to Barfoo’s filter. Linux uses the distribution’s FFmpeg, which may load libswresample internally. Only Linux reference tests call its API directly.
@@ -39,7 +39,7 @@ Android and Windows use FFmpeg’s libopus wrapper with floating-point output. B
 | DSF/DFF, SACD and DST | Barfoo reads DSF, DFF and SACD directly and normally decompresses DST. Barfoo reads a single ID3v2 tag from a DSF trailer or a DFF ID3 chunk at the top level or inside PROP. Unknown layouts, inconsistent tag boundaries, tags over 64 MiB and parse errors fall back to FFmpeg for probing. Setting `BARFOO_FFMPEG_DST` selects FFmpeg's DST decoder for comparison on the PCM path. Native DSD streaming can bypass PCM conversion. | [DSF and DFF reader](src/dsdfile.rs), [DSD source](src/dsdsrc.rs), [SACD](src/decode.rs#L738), [DFF](src/decode.rs#L857) |
 | DSD to PCM | Barfoo's native 96-tap filter converts each DSD channel to float at one eighth of the bit rate, including after DST or WavPack decompression. If the output rate differs, Barfoo uses the shared resampler below. | [DSD conversion](src/dsdpcm.rs), [filter](src/dsdpcm/filter.rs) |
 | Resampling and sample formats | Playback, DSD, DLNA, phone output and the converter use [direct libsoxr](src/soxr.rs) with linear-phase filtering. Precision defaults to 28 bits. Settings > Resampling changes it for local PCM and DSD playback. The converter has its own SoX precision setting. Linux loads the library on demand. Windows imports its DLL. Android links it statically. Without libsoxr, requests to change rate return an error. Barfoo prepares MP3 and AAC input planes directly and uses its own speaker matrix if the encoder changes the layout. | [playback](src/decode.rs#L121), [converter](src/convert.rs), [encoder input](src/lossy.rs#L278) |
-| HDMI bitstream passthrough | The SPDIF muxer wraps AC-3, E-AC-3, DTS, DTS-HD and TrueHD in IEC 61937 bursts. | [passthrough](src/spdif.rs#L168) |
+| HDMI bitstream passthrough | FFmpeg supplies packets and codec profiles. [Barfoo’s native writer](src/spdif/burst.rs) wraps AC-3, E-AC-3, DTS, DTS-HD and TrueHD in IEC 61937 bursts. | [passthrough](src/spdif.rs) |
 | Converter | MP3 via libmp3lame and AAC via FFmpeg's encoder. FFmpeg writes MP3 with ID3/Xing information and AAC in M4A via the ipod muxer. FLAC and WavPack encoders are native. | [lossy encoding](src/lossy.rs), [converter](src/convert.rs#L829) |
 | Phone and DLNA streaming | Low-quality phone output uses LAME V4 via FFmpeg. High-quality phone output uses native FLAC. Transcoding can use the common decoder and resampler. FFmpeg also describes speaker layouts. Direct file delivery bypasses transcoding. | [phone streaming](src/convert.rs#L739), [HTTP server](src/httpd.rs) |
 | Shared infrastructure | Frames, packets, buffers, channel layouts, speaker IDs, dictionaries, options, errors and time bases. Native decoders use FFmpeg frames to describe formats and can pass PCM slices directly to the resampler. | [decode](src/decode.rs), [FLAC frames](src/flacsrc.rs), [DTS](src/dtssrc.rs) |
@@ -50,7 +50,7 @@ ReplayGain scanning, device profiling, conversion, command-line probing, PCM ext
 
 - [MLP/TrueHD](src/mlp/tests.rs) and [DTS](src/dts/tests.rs) compare native output with FFmpeg. [Decoder tests](src/decode.rs#L2877) also use FFmpeg to create containers.
 - [Built-in benchmarks](src/bench.rs#L408) and tests use FFmpeg's experimental [MLP/TrueHD encoders](src/mlp/made.rs#L796) to make test streams.
-- [Artwork](src/art.rs#L115), [tag editing](src/tags/edit.rs#L344) and [passthrough](src/spdif.rs#L310) tests launch the executable to make fixtures. Some skip when it is unavailable.
+- [Artwork](src/art.rs#L115), [tag editing](src/tags/edit.rs#L344) and [passthrough](src/spdif.rs) tests launch the executable to make fixtures. Some skip when it is unavailable.
 - [Benchmark tools](tools/bench/README.md) build a comparison FFmpeg, call the executable to prepare clips and use the libraries for [reference timings and comparisons](tools/bench/suite.rs).
 
 ## Builds and further reductions

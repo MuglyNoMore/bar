@@ -1,85 +1,11 @@
-//! Bitstream passthrough: compressed frames are wrapped as IEC 61937 bursts (by libavformat's
-//! spdif muxer) and delivered as 16-bit words for a non-audio HDMI stream. Nothing is decoded.
-
+//! Native IEC 61937 bursts for non-audio HDMI. FFmpeg supplies compressed packets.
+mod burst;
+use burst::Mux;
 use crate::decode::{open_input, Chunk, PcmFormat};
 use anyhow::{anyhow, Result};
 use ffmpeg_next as ff;
-use ff::packet::Mut as _;
-use std::ffi::{c_int, c_void, CString};
 
 const DTS_PROFILE_HD_HRA: i32 = 50;
-
-unsafe extern "C" fn sink_write(opaque: *mut c_void, buf: *const u8, len: c_int) -> c_int {
-    let sink = &mut *(opaque as *mut Vec<u8>);
-    sink.extend_from_slice(std::slice::from_raw_parts(buf, len as usize));
-    len
-}
-
-/// libavformat spdif muxer writing into memory.
-struct Mux {
-    octx: *mut ff::ffi::AVFormatContext,
-    avio: *mut ff::ffi::AVIOContext,
-    sink: *mut Vec<u8>,
-}
-
-impl Mux {
-    /// `dtshd_rate`: DTS goes out as DTS-HD bursts at this IEC 60958 rate (Hz).
-    unsafe fn new(par: *const ff::ffi::AVCodecParameters, dtshd_rate: Option<u32>) -> Result<Self> {
-        let mut octx = std::ptr::null_mut();
-        let name = CString::new("spdif").unwrap();
-        if ff::ffi::avformat_alloc_output_context2(&mut octx, std::ptr::null_mut(), name.as_ptr(), std::ptr::null()) < 0 {
-            return Err(anyhow!("FFmpeg lacks the spdif muxer"));
-        }
-        let sink = Box::into_raw(Box::new(Vec::<u8>::new()));
-        let size = 65536;
-        let buffer = ff::ffi::av_malloc(size) as *mut u8;
-        let avio = ff::ffi::avio_alloc_context(buffer, size as c_int, 1, sink as *mut c_void, None, Some(sink_write), None);
-        let mux = Mux { octx, avio, sink };
-        (*octx).pb = avio;
-        (*octx).flags |= ff::ffi::AVFMT_FLAG_CUSTOM_IO;
-        let st = ff::ffi::avformat_new_stream(octx, std::ptr::null());
-        if st.is_null() || ff::ffi::avcodec_parameters_copy((*st).codecpar, par) < 0 {
-            return Err(anyhow!("spdif stream setup failed"));
-        }
-        let mut opts = std::ptr::null_mut();
-        if let Some(rate) = dtshd_rate {
-            let (k, v) = (CString::new("dtshd_rate").unwrap(), CString::new(rate.to_string()).unwrap());
-            ff::ffi::av_dict_set(&mut opts, k.as_ptr(), v.as_ptr(), 0);
-        }
-        let r = ff::ffi::avformat_write_header(octx, &mut opts);
-        ff::ffi::av_dict_free(&mut opts);
-        if r < 0 {
-            return Err(anyhow!("spdif muxer rejected the stream"));
-        }
-        Ok(mux)
-    }
-
-    /// Wrap one compressed packet; returns whatever bursts are complete, or why the muxer
-    /// refused the packet.
-    unsafe fn write(&mut self, pkt: *mut ff::ffi::AVPacket) -> Result<Vec<u8>, ff::Error> {
-        (*pkt).stream_index = 0;
-        (*pkt).pts = ff::ffi::AV_NOPTS_VALUE;
-        (*pkt).dts = ff::ffi::AV_NOPTS_VALUE;
-        let r = ff::ffi::av_write_frame(self.octx, pkt);
-        ff::ffi::avio_flush(self.avio);
-        let bytes = std::mem::take(&mut *self.sink);
-        if r < 0 {
-            return Err(ff::Error::from(r));
-        }
-        Ok(bytes)
-    }
-}
-
-impl Drop for Mux {
-    fn drop(&mut self) {
-        unsafe {
-            ff::ffi::avformat_free_context(self.octx);
-            ff::ffi::av_freep(&mut (*self.avio).buffer as *mut *mut u8 as *mut c_void);
-            ff::ffi::avio_context_free(&mut self.avio);
-            drop(Box::from_raw(self.sink));
-        }
-    }
-}
 
 pub struct Spdif {
     ictx: ff::format::context::Input,
@@ -104,7 +30,6 @@ pub struct Spdif {
     pub fmt: PcmFormat,
     pub codec: String,
 }
-unsafe impl Send for Spdif {}
 
 /// Whether a track goes out untouched.
 pub enum Tried {
@@ -187,7 +112,7 @@ impl Spdif {
         // for the 44.1 kHz family. The muxer works out the burst period from it, and refuses a
         // rate that gives the stream no valid one.
         let dtshd_rate = dts_hd.then_some(carrier * 4);
-        let Ok(mux) = (unsafe { Mux::new(par.as_ptr(), dtshd_rate) }) else { return Err((ictx, stream)) };
+        let mux = Mux::new(key, dtshd_rate);
         let tb = f64::from(st.time_base());
         let start = crate::decode::start_of(&st);
         Ok(Spdif {
@@ -241,7 +166,7 @@ impl Spdif {
                     }
                 }
             }
-            match unsafe { self.mux.write(pkt.as_mut_ptr()) } {
+            match self.mux.write(pkt.data().unwrap_or_default()) {
                 Ok(bytes) => {
                     self.refused = 0;
                     if !bytes.is_empty() {
@@ -300,8 +225,7 @@ impl Spdif {
             self.ictx.seek(ts, ..ts + 1)?;
         }
         // A fresh muxer drops any half-assembled burst.
-        let par = self.ictx.stream(self.stream).unwrap().parameters();
-        self.mux = unsafe { Mux::new(par.as_ptr(), self.dtshd_rate)? };
+        self.mux = Mux::new(&self.codec, self.dtshd_rate);
         self.pos = self.bd.as_ref().map(|b| b.1).unwrap_or(0.0) + secs;
         Ok(())
     }
@@ -328,13 +252,12 @@ mod tests {
             eprintln!("ffmpeg can't make a DTS file here: not tested");
             return;
         }
-        let bursts = |rate: u32| -> Result<usize, ff::Error> {
-            let (mut ictx, stream) = open_input(&p.to_string_lossy()).unwrap();
-            let par = ictx.stream(stream).unwrap().parameters();
-            let mut mux = unsafe { Mux::new(par.as_ptr(), Some(rate)) }.unwrap();
+        let bursts = |rate: u32| -> Result<usize> {
+            let (mut ictx, _) = open_input(&p.to_string_lossy()).unwrap();
+            let mut mux = Mux::new("dtshd", Some(rate));
             let (mut n, mut pkt) = (0, ff::Packet::empty());
             while pkt.read(&mut ictx).is_ok() {
-                n += unsafe { mux.write(pkt.as_mut_ptr()) }?.len();
+                n += mux.write(pkt.data().unwrap_or_default())?.len();
             }
             Ok(n)
         };
@@ -342,5 +265,39 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(fits.unwrap() > 0);
         assert!(too_fast.is_err());
+    }
+
+    #[test]
+    fn hdmi_bursts_match_ffmpeg() {
+        crate::decode::init();
+        let dir = std::env::temp_dir().join(format!("barfoo-hdmi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (codec, ext, hd) in [("ac3", "ac3", false), ("eac3", "eac3", false),
+                                  ("dca", "dts", false), ("dca", "dts", true), ("truehd", "thd", false)] {
+            let file = dir.join(format!("noise.{ext}"));
+            let made = crate::config::tool("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i",
+                "anoisesrc=duration=1.6:sample_rate=48000:seed=61", "-ac", "2", "-c:a", codec, "-strict", "-2", "-y"])
+                .arg(&file).status();
+            if !made.is_ok_and(|s| s.success()) {
+                eprintln!("No {codec} fixture generator available");
+                continue;
+            }
+            let mut reference = crate::config::tool("ffmpeg");
+            reference.args(["-v", "error", "-i"]).arg(&file).args(["-c:a", "copy", "-f", "spdif"]);
+            if hd { reference.args(["-dtshd_rate", "768000"]); }
+            let expected = reference.arg("pipe:1").output().unwrap();
+            assert!(expected.status.success() && !expected.stdout.is_empty());
+            let (mut input, stream) = open_input(&file.to_string_lossy()).unwrap();
+            let name = if hd { "dtshd" } else { input.stream(stream).unwrap().parameters().id().name() };
+            let mut mux = Mux::new(name, hd.then_some(768000));
+            let mut result = Vec::new();
+            for (st, packet) in input.packets() {
+                if st.index() == stream { result.extend(mux.write(packet.data().unwrap()).unwrap()); }
+            }
+            assert_eq!(result.len(), expected.stdout.len(), "{name}");
+            let mismatch = result.iter().zip(&expected.stdout).position(|(a, b)| a != b);
+            assert_eq!(mismatch, None, "{name}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

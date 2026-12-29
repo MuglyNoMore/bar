@@ -29,7 +29,7 @@ OPUS=opus-1.6.1
 # arrive through Barfoo's own AVIO callbacks.
 AUDIO=$(tr -d '\r' < "$(dirname "$0")/../../tools/ffmpeg-audio.txt" | paste -sd, -)
 test -n "$AUDIO" || exit 1
-FFMPEG_WITH="$FFMPEG $LAME aac mp4 $OPUS file $AUDIO"
+FFMPEG_WITH="$FFMPEG $LAME aac mp4 native-iec61937 $OPUS file $AUDIO"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in
@@ -121,8 +121,8 @@ echo "$OPUS" > "$OUT/lib/.opus-version"
 rm -f "$OUT/lib/.ffmpeg-with"
 fi
 
-# FFmpeg: shared libraries, decoders and demuxers, and the little barfoo writes with: the
-# spdif muxer, and MP3 (LAME) and AAC encoding with their mp3 and ipod (M4A) muxers.
+# FFmpeg: shared libraries, decoders and demuxers, and the little barfoo writes with:
+# MP3 (LAME) and AAC encoders, their MP3 and iPod muxers, and the MP4 remux fallback.
 # Use paths relative to the build folder: FFmpeg keeps its
 # configure options in the library, and an absolute path would put this folder's in it.
 if [ "$(cat "$OUT/lib/.ffmpeg-with" 2>/dev/null)" != "$FFMPEG_WITH" ]; then
@@ -137,7 +137,7 @@ PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" PKG_CONFIG_PATH= \
     --enable-shared --disable-static --enable-pic $ASM \
     --disable-programs --disable-doc --disable-network --disable-protocols \
     --disable-decoders --enable-decoder="$AUDIO" \
-    --disable-encoders --disable-muxers --enable-muxer=spdif \
+    --disable-encoders --disable-muxers \
     --enable-libmp3lame --enable-encoder=libmp3lame --enable-encoder=aac \
     --enable-muxer=mp3 --enable-muxer=ipod --enable-muxer=mp4 --enable-protocol=file \
     --disable-hwaccels --disable-indevs --disable-outdevs --disable-filters \

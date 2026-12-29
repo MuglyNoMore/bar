@@ -87,7 +87,7 @@ Write what is the case, without dates or history. Figures are for one thread.
 | DSD over DLNA | DSF made on the fly, 3.0 to 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
 | MP3 repair, ReplayGain | [src/mp3fix.rs](src/mp3fix.rs), [src/rg.rs](src/rg.rs) | Decodes |
 | MP3 and AAC encoding | Prepares planar PCM and drives the encoders ([src/lossy.rs](src/lossy.rs)) | `libmp3lame`, `aac` |
-| HDMI passthrough, Linux and Android | [src/spdif.rs](src/spdif.rs) | Makes the IEC 61937 bursts |
+| HDMI passthrough, Linux and Android | [Native IEC 61937 bursts](src/spdif/burst.rs) | Packet input and codec profiles |
 | Everything else | | Demuxes and decodes |
 
 - Integer PCM is passed on unchanged, left-justified in i32 ([src/decode.rs](src/decode.rs)). Only lossy formats and DSD are

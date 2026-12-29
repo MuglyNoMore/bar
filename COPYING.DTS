@@ -14,6 +14,14 @@ under the GNU Lesser General Public License, version 2.1 or any later version.
   Copyright (c) 2009, 2011 Sebastian Gesemann. All rights reserved.
   Copyright (c) 2014 Peter Ross
 
+The IEC 61937 and MAT packet writer in src/spdif/burst.rs follows FFmpeg 9.1's
+libavformat/spdifenc.c under the GNU Lesser General Public License, version 2.1
+or any later version.
+
+  Copyright (c) 2009 Bartlomiej Wolowiec
+  Copyright (c) 2010, 2020 Anssi Hannula
+  Copyright (c) 2010 Carl Eugen Hoyos
+
 The rest of barfoo has a licence of its own.
 
 These files come without any warranty. The source code of all of barfoo, from which it can be built with
