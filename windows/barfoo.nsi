@@ -9,7 +9,7 @@ ManifestDPIAware true
 RequestExecutionLevel admin
 
 !define NAME "barfoo"
-!define VERSION "0.1.0"
+!define VERSION "0.1.1"
 !ifndef STAGE
   !define STAGE "stage"
 !endif
@@ -22,7 +22,7 @@ OutFile "barfoo-setup.exe"
 InstallDir "$PROGRAMFILES64\barfoo"
 InstallDirRegKey HKLM "Software\barfoo" "InstallDir"
 
-VIProductVersion "0.1.0.0"
+VIProductVersion "0.1.1.0"
 VIAddVersionKey "ProductName" "barfoo"
 VIAddVersionKey "FileDescription" "barfoo installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
