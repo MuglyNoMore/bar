@@ -62,6 +62,12 @@ impl Sample {
     }
 }
 
+/// Both DVD readers have already expanded 20-bit samples to 24 bits.
+pub(crate) fn dvd(bytes: &[u8], bits: u8) -> Vec<i32> {
+    let sample = if bits == 16 { Sample::I16Be } else { Sample::I24Be };
+    sample.unpack(bytes)
+}
+
 struct Format {
     sample: Sample,
     channels: u16,

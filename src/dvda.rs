@@ -578,7 +578,7 @@ impl Reader {
             let (width, per_sample) = if bits == 16 { (2, 4) } else { (3, if bits == 20 { 5 } else { 6 }) };
             let group = per_sample * ch;
             let whole = self.buf.len() / group * group;
-            let raw: Vec<u8> = self.buf.drain(..whole).collect();
+            let raw = &self.buf[..whole];
             if raw.is_empty() {
                 return;
             }
@@ -607,6 +607,7 @@ impl Reader {
                 }
                 pcm.extend_from_slice(&unit);
             }
+            self.buf.drain(..whole);
             self.out.push_back(pcm);
         }
     }
@@ -843,6 +844,35 @@ pub(crate) mod tests {
     fn disc(tag: &str, ifo: Vec<u8>, packs: u64) -> Temp {
         let aob: Vec<u8> = (0..packs).flat_map(|n| lpcm_pack(90_000 * n)).collect();
         Temp::new(tag, &image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]))
+    }
+
+    #[test]
+    fn lpcm_depths_and_channel_groups() {
+        for (code, low, shift) in [(0x00, &[][..], 16), (0x11, &[0xab, 0xcd][..], 12), (0x22, &[0xab, 0xcd, 0xef, 0x12][..], 8)] {
+            let ifo = ats_ifo(1, &[(256, &[(0, 1)])]);
+            let mut pack = lpcm_pack(0);
+            pack[35] = code;
+            pack[36] = 0;
+            pack[38] = 3; // rear stereo pair stored before the front pair
+            let mut data = Vec::new();
+            for high in [[0x80, 0, 0xff, 0xff, 0, 3, 0, 4], [0x7f, 0xff, 0, 1, 0, 5, 0, 6]] {
+                data.extend(high);
+                data.extend(low);
+            }
+            pack[40..40 + data.len()].copy_from_slice(&data);
+            let aob = pack.repeat(2);
+            let disc = Temp::new("dvd-a-pcm", &image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]));
+            let mut d = crate::decode::Decoder::open(&disc.path(), 10101).unwrap();
+            assert_eq!((d.fmt.bits, &d.fmt.chmap[..]), (if shift == 16 { 16 } else { 24 }, &[0, 1, 4, 5][..]));
+            let lows = match shift {
+                16 => [0; 4],
+                12 => [10, 11, 12, 13],
+                _ => [0xab, 0xcd, 0xef, 0x12],
+            };
+            let high = [32767, 1, -32768, -1, 5, 6, 3, 4];
+            let expected = std::array::from_fn::<_, 8, _>(|i| (high[i] << 16) | (lows[i % 2 + i / 4 * 2] << shift));
+            assert_eq!(&d.next().unwrap().unwrap().data[..8], &expected);
+        }
     }
 
     /// Times at half the speed over the whole disc, and times that never move: a seek lands where

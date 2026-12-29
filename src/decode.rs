@@ -1,4 +1,4 @@
-//! Decoding: WAV, AIFF, FLAC, WavPack, MLP, TrueHD, DTS-HD Master Audio and DST with barfoo's own
+//! Decoding: WAV, AIFF, DVD LPCM, FLAC, WavPack, MLP, TrueHD, DTS-HD Master Audio and DST with barfoo's own
 //! decoders, everything else with FFmpeg. Integer PCM is passed through untouched (left-justified
 //! in i32); only float-output codecs (lossy formats, DSD) are converted, and PCM above a rate
 //! limit (for DLNA).
@@ -306,6 +306,33 @@ impl Drop for Resampler {
     }
 }
 
+enum DvdReader {
+    Audio { reader: dvda::Reader, first_pts: u32, duration: f64 },
+    Video(dvdv::Reader),
+}
+
+struct DvdPcm {
+    reader: DvdReader,
+    fmt: PcmFormat,
+    data: Vec<i32>,
+    pts: Option<i64>,
+}
+
+impl DvdPcm {
+    fn read(&mut self) -> Result<bool> {
+        let bytes = match &mut self.reader {
+            DvdReader::Audio { reader, .. } => reader.next()?,
+            DvdReader::Video(reader) => reader.next()?.map(|packet| {
+                self.pts = packet.pts;
+                packet.data
+            }),
+        };
+        let Some(bytes) = bytes else { return Ok(false) };
+        self.data = crate::pcm::dvd(&bytes, self.fmt.bits);
+        Ok(true)
+    }
+}
+
 enum Source {
     /// `bd`: a Blu-ray playlist, sought by libbluray's entry points (FFmpeg's own timestamp
     /// search doesn't work across its clips); `start` then follows the clip being read.
@@ -317,8 +344,7 @@ enum Source {
     /// `own_dst`: unpack DST with barfoo's decoder and filter the resulting DSD. This is the
     /// default; setting BARFOO_FFMPEG_DST lets FFmpeg decode DST itself, for comparison.
     Sacd { reader: FrameReader, held: Option<Frame>, track: sacd::SacdTrack, first_lsn: u32, own_dst: Option<OwnDst> },
-    /// A DVD-Audio track in LPCM.
-    Dvda { reader: dvda::Reader, first_pts: u32, duration: f64 },
+    DvdPcm(Box<DvdPcm>),
     Dvdv(Box<dvdv::Reader>),
     /// MLP or TrueHD from a disc or a file, decoded by barfoo itself.
     Mlp(Box<crate::mlpsrc::Mlp>),
@@ -704,8 +730,6 @@ impl Decoder {
         let mut layout: Option<(Vec<i32>, Option<u8>)> = None;
         // Blu-ray: the chapter's place on the playlist's timeline.
         let mut range: Option<(f64, f64)> = None;
-        // The depth of a DVD's uncompressed sound.
-        let mut pcm_bits: Option<u8> = None;
         // Where the audio should end, when the source says (for spotting data that runs out).
         let mut expected: Option<f64> = None;
         let open_audio = |mut ctx: ff::codec::context::Context| -> Result<ff::decoder::Audio> {
@@ -785,18 +809,22 @@ impl Decoder {
             let title = dvdv::open_title(path, number)?;
             let coding = title.audio.get(si).ok_or_else(|| anyhow!("audio stream {si} missing"))?.coding;
             let (from, len) = *title.songs().get(chapter.wrapping_sub(1)).ok_or_else(|| anyhow!("chapter {chapter} missing"))?;
-            range = Some((from, from + len));
             let mut reader = dvdv::Reader::new(path, &title, si)?;
             reader.until(from + len);
             reader.jump(from)?;
-            let dec = Some(match reader.lpcm()? {
-                Some(f) => {
-                    pcm_bits = Some(round_bits(f.bits as i32));
-                    raw_decoder(if f.bits == 16 { ff::codec::Id::PCM_S16BE } else { coding.decoder() }, f.rate, f.channels)?
-                }
-                None => raw_decoder(coding.decoder(), 0, 0)?,
-            });
-            (Source::Dvdv(Box::new(reader)), dec, coding.names().0.to_string())
+            if coding == dvdv::Coding::Lpcm {
+                let f = reader.lpcm()?.context("missing DVD-Video LPCM stream")?;
+                let mask = ff::ChannelLayout::default(f.channels as i32).bits();
+                let chmap = (0..64).filter(|i| mask & (1u64 << i) != 0).collect();
+                let fmt = PcmFormat { rate: f.rate, channels: f.channels, bits: round_bits(f.bits.into()), chmap, spdif: None };
+                let src = Source::DvdPcm(Box::new(DvdPcm { reader: DvdReader::Video(reader), fmt, data: Vec::new(), pts: None }));
+                let mut d = Self::open_native_with(path, subtrack, max_rate, src, output.pcm)?;
+                d.dvd_chapter(from, from + len)?;
+                return Ok(d);
+            }
+            range = Some((from, from + len));
+            let dec = raw_decoder(coding.decoder(), 0, 0)?;
+            (Source::Dvdv(Box::new(reader)), Some(dec), coding.names().0.to_string())
         } else if crate::bluray::is_bluray(path) {
             let (playlist, si, chapter) = crate::bluray::locate(subtrack);
             let mut seeker = crate::bluray::Seeker::new(path, playlist)?;
@@ -838,16 +866,17 @@ impl Decoder {
             if title.mlp {
                 return Self::open_native(path, subtrack, max_rate, Source::Mlp(Box::new(crate::mlpsrc::Mlp::disc(path, title, track - 1)?)));
             }
-            layout = Some((dvda::channel_order(title.assignment).to_vec(), Some(title.bits.max(16).div_ceil(8) * 8)));
-            let id = if title.bits == 16 { ff::codec::Id::PCM_S16BE } else { ff::codec::Id::PCM_S24BE };
-            let dec = raw_decoder(id, title.rate, title.channels())?;
-            let src = Source::Dvda {
+            let fmt = PcmFormat {
+                rate: title.rate, channels: title.channels(), bits: round_bits(title.bits.into()),
+                chmap: dvda::channel_order(title.assignment).to_vec(), spdif: None,
+            };
+            let reader = DvdReader::Audio {
                 reader: dvda::Reader::new(path, title, track - 1)?,
                 first_pts: info.first_pts,
                 duration: info.pts_len as f64 / 90000.0,
             };
-            expected = Some(info.pts_len as f64 / 90000.0);
-            (src, Some(dec), "pcm".to_string())
+            let src = Source::DvdPcm(Box::new(DvdPcm { reader, fmt, data: Vec::new(), pts: None }));
+            return Self::open_native_with(path, subtrack, max_rate, src, output.pcm);
         } else {
             let (mut ictx, mut stream) = match input {
                 Some(i) => i,
@@ -944,21 +973,26 @@ impl Decoder {
         } else if d.dsd.is_none() {
             // SAFETY: `pull` left a frame.
             unsafe { d.format_of_frame(layout, limited, output)? };
-            // Resampled audio is 24-bit, whatever the disc's was.
-            if let Some(bits) = pcm_bits.filter(|_| d.resampler.is_none()) {
-                d.fmt.bits = bits;
-            }
         }
         let first = d.produce()?;
         d.pending.push_back(first);
         if let Some((from, to)) = range {
-            d.set_range(from, to)?;
-            // A DVD's sound may begin a little before its picture: cut there too.
-            if from == 0.0 && matches!(d.src, Source::Dvdv(_)) {
-                d.seek(0.0)?;
+            if matches!(d.src, Source::Dvdv(_)) {
+                d.dvd_chapter(from, to)?;
+            } else {
+                d.set_range(from, to)?;
             }
         }
         Ok(d)
+    }
+
+    fn dvd_chapter(&mut self, from: f64, to: f64) -> Result<()> {
+        self.set_range(from, to)?;
+        // A DVD's sound may begin a little before its picture: cut there too.
+        if from == 0.0 {
+            self.seek(0.0)?;
+        }
+        Ok(())
     }
 
     /// Takes the output's format from the first frame decoded by FFmpeg.
@@ -1045,6 +1079,7 @@ impl Decoder {
 
     fn open_native_with(path: &str, subtrack: u32, max_rate: Option<u32>, src: Source, pcm: crate::config::Resampling) -> Result<Self> {
         let (codec, fmt) = match &src {
+            Source::DvdPcm(p) => ("pcm", p.fmt.clone()),
             Source::Pcm(p) => (p.codec(), p.fmt.clone()),
             Source::Flac(f) => ("flac", f.fmt.clone()),
             Source::WavPack(w) => ("wavpack", w.fmt.clone()),
@@ -1080,6 +1115,10 @@ impl Decoder {
         }
         // The real format is only certain after the first block.
         let (source, duration) = match &d.src {
+            Source::DvdPcm(p) => (p.fmt.clone(), match &p.reader {
+                DvdReader::Audio { duration, .. } => Some(*duration),
+                DvdReader::Video(_) => None,
+            }),
             Source::Pcm(p) => (p.fmt.clone(), Some(p.duration())),
             Source::Flac(f) => (f.fmt.clone(), f.duration()),
             Source::WavPack(w) => (w.fmt.clone(), w.duration()),
@@ -1177,6 +1216,10 @@ impl Decoder {
         if let Source::Pcm(p) = &mut self.src {
             return p.read();
         }
+        if let Source::DvdPcm(p) = &mut self.src {
+            self.diag.settling = false;
+            return p.read();
+        }
         native!(Flac, WavPack, Mlp, Dts);
         if self.dec.is_none() {
             let Some(mut dsd) = self.dsd.take() else { return Ok(false) };
@@ -1229,7 +1272,7 @@ impl Decoder {
                     Err(e) => return Err(e.into()),
                 },
                 // Handled above.
-                Source::Pcm(_) | Source::Flac(_) | Source::WavPack(_) | Source::Mlp(_) | Source::Dts(_) | Source::WavPackDsd(_) | Source::DsdFile { .. } | Source::DstFile { .. } => return Ok(false),
+                Source::DvdPcm(_) | Source::Pcm(_) | Source::Flac(_) | Source::WavPack(_) | Source::Mlp(_) | Source::Dts(_) | Source::WavPackDsd(_) | Source::DsdFile { .. } | Source::DstFile { .. } => return Ok(false),
                 Source::DtsPcm { inner, buf, spacing } => {
                     // Top up to one whole frame, aligned on a sync word.
                     let mut ended = false;
@@ -1266,15 +1309,6 @@ impl Decoder {
                         }
                     }
                 }
-                Source::Dvda { reader, .. } => match reader.next()? {
-                    Some(p) => {
-                        let _ = dec.send_packet(&ff::Packet::copy(&p));
-                    }
-                    None => {
-                        let _ = dec.send_eof();
-                        self.eof_sent = true;
-                    }
-                },
                 Source::Dvdv(reader) => match reader.next()? {
                     Some(p) => {
                         let mut packet = ff::Packet::copy(&p.data);
@@ -1433,6 +1467,7 @@ impl Decoder {
                 p.unpack();
                 Some((p.at(), &mut p.data))
             }
+            Source::DvdPcm(p) => Some((p.pts.map_or(self.pos, |pts| pts as f64 / 90000.0), &mut p.data)),
             Source::Flac(f) => Some((f.at(), &mut f.data)),
             Source::WavPack(w) => {
                 if w.is_float {
@@ -1740,10 +1775,17 @@ impl Decoder {
                 self.pos = secs;
                 self.resync = false;
             }
-            Source::Dvda { reader, first_pts, duration } => {
-                self.pos = reader.seek(secs, *first_pts, *duration)?;
-                self.resync = false;
-            }
+            Source::DvdPcm(p) => match &mut p.reader {
+                DvdReader::Audio { reader, first_pts, duration } => {
+                    self.pos = reader.seek(secs, *first_pts, *duration)?;
+                    self.resync = false;
+                }
+                DvdReader::Video(reader) => {
+                    reader.jump(secs)?;
+                    self.pos = secs;
+                    self.resync = true;
+                }
+            },
             Source::Mlp(m) => {
                 m.seek(secs)?;
                 self.pos = secs;

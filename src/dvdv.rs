@@ -44,12 +44,12 @@ pub enum Coding {
 }
 
 impl Coding {
-    /// The decoder for its packets; LPCM's are 24 bits, or 16 for sound in 16.
+    /// The FFmpeg decoder for a compressed stream.
     pub fn decoder(self) -> ff::codec::Id {
         match self {
             Coding::Ac3 => ff::codec::Id::AC3,
             Coding::Mpeg => ff::codec::Id::MP2,
-            Coding::Lpcm => ff::codec::Id::PCM_S24BE,
+            Coding::Lpcm => unreachable!("LPCM has no compressed packets"),
             Coding::Dts => ff::codec::Id::DTS,
         }
     }
@@ -871,8 +871,8 @@ impl Reader {
     fn give_pcm(&mut self, form: Lpcm, pts: Option<i64>) {
         let whole = self.pcm.len() / form.group() * form.group();
         if whole > 0 {
-            let raw: Vec<u8> = self.pcm.drain(..whole).collect();
-            self.out.push_back(Packet { data: form.unpack(&raw), pts });
+            self.out.push_back(Packet { data: form.unpack(&self.pcm[..whole]), pts });
+            self.pcm.drain(..whole);
         }
     }
 
@@ -989,6 +989,11 @@ mod tests {
         s[20..23].copy_from_slice(&[0x81, 0x80, 5]);
         s[23..28].copy_from_slice(&[0x21, (pts >> 22) as u8, 1 | (pts >> 14) as u8 & 0xfe, (pts >> 7) as u8, 1 | (pts << 1) as u8]);
         s[28..35].copy_from_slice(&[0xa0, 1, 0, 4, 0, 0x01, 0]);
+        for (i, frame) in s[35..2035].chunks_exact_mut(4).enumerate() {
+            let x = (n * 500 + i as u32) as i16;
+            frame[..2].copy_from_slice(&x.to_be_bytes());
+            frame[2..].copy_from_slice(&(!x).to_be_bytes());
+        }
         s
     }
 
@@ -1041,6 +1046,17 @@ mod tests {
 
     fn cells(from: u32, n: u32) -> Vec<(u32, u32)> {
         (0..n).map(|i| (from + 50 * i, from + 50 * i + 49)).collect()
+    }
+
+    #[test]
+    fn lpcm_seeks_to_the_sample() {
+        let d = disc("dvd-v-pcm", &[(20, &cells(0, 5))], 1000);
+        let mut decoder = crate::decode::Decoder::open(&d.path(), subtrack(1, 0, 1)).unwrap();
+        assert_eq!((decoder.fmt.rate, decoder.fmt.bits, &decoder.fmt.chmap[..]), (48000, 16, &[0, 1][..]));
+        for at in [0, 7001, 321, 24999] {
+            decoder.seek(at as f64 / 48000.0).unwrap();
+            assert_eq!(&decoder.next().unwrap().unwrap().data[..2], &[at << 16, !at << 16]);
+        }
     }
 
     /// Songs are called and numbered the same whether all titles are listed or only some.
