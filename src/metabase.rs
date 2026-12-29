@@ -577,6 +577,37 @@ pub fn write(t: &Track, changes: &Fields) -> Result<()> {
     mb.save()
 }
 
+/// An audio file was renamed within its folder: its tags in the folder's barfoo.xml follow.
+pub fn file_renamed(from: &str, to: &str) -> Result<()> {
+    if !sidecar(from) || !xml_path(from).exists() {
+        return Ok(());
+    }
+    let mut mb = Metabase::open(from)?;
+    if mb.items.is_empty() {
+        return Ok(());
+    }
+    let id = file_name(to);
+    // Tags left from a file that had the new name before.
+    let stale = |raw: &String| {
+        roxmltree::Document::parse(raw).is_ok_and(|d| {
+            let r = d.root_element();
+            r.has_tag_name("store") && r.attribute("type") == Some("FILE") && r.attribute("id") == Some(id.as_str())
+        })
+    };
+    mb.before.retain(|r| !stale(r));
+    mb.after.retain(|r| !stale(r));
+    mb.store_id = id;
+    mb.save()
+}
+
+/// Is this XML the one of the disc at `path`?
+pub fn belongs(xml: &Path, path: &str) -> bool {
+    let Ok(text) = crate::vfs::read_to_string(&xml.to_string_lossy()) else { return false };
+    let Ok(doc) = roxmltree::Document::parse(&text) else { return false };
+    let id = store_id(path);
+    doc.root_element().children().find(|n| n.has_tag_name("store")).is_some_and(|n| id.is_some_and(|id| n.attribute("id").is_some_and(|a| a.eq_ignore_ascii_case(&id))))
+}
+
 /// The id a disc's XML carries. None when the image can't be read.
 pub fn store_id(path: &str) -> Option<String> {
     identify(path).ok().map(|(_, id, _, _)| id)

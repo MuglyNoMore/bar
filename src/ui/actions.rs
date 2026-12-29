@@ -95,7 +95,7 @@ pub(super) fn batch(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(
 
 /// `batch`, where the work may also say what it did to a file (lines put ahead of the changes
 /// seen in the file).
-fn batch_noted(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize, &Track) -> anyhow::Result<Option<String>> + Send + 'static) {
+pub(super) fn batch_noted(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize, &Track) -> anyhow::Result<Option<String>> + Send + 'static) {
     use super::changes::{self, Snapshot};
     if tracks.is_empty() {
         return message(ui, "None of the selected files can be changed this way (disc images, cue sheets and some formats can't).");

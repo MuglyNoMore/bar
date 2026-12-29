@@ -16,6 +16,13 @@ pub fn format(pattern: &str, fields: &Fields) -> String {
     p.seq(&[]).0
 }
 
+/// `format`, or None when a field outside `[...]` is missing.
+pub fn complete(pattern: &str, fields: &Fields) -> Option<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let (text, _, missing) = Parser { s: &chars, i: 0, fields }.seq(&[]);
+    (!missing && !text.trim().is_empty()).then_some(text)
+}
+
 struct Parser<'a> {
     s: &'a [char],
     i: usize,
