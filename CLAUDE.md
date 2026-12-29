@@ -625,7 +625,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 - Media buttons: `Buttons` has Player mode's media session, told by the engine's `barfoo: now` lines (only what is new: `Session` in remote.rs).
   With the TV screen up it takes them itself.
 - Try it on the emulator with `wm size 1920x1080`, `wm density 320` and `input keyevent DPAD_DOWN` and so on.
-- The Android engine links libsoxr.a directly. Build FFmpeg without its own copy of libsoxr.
+- The Android engine links libsoxr.a and libbluray.a directly. Build FFmpeg without duplicate copies of either library.
 - Emulator: the host is `10.0.2.2`. Running the arm64 engine there by hand needs `-C link-arg=-Wl,-rpath,<folder>`, and `barfoo convert` may
   crash in `libndk_translation.so` as it exits, after its files are finished.
 - The 32-bit engine hasn't been run on a 32-bit Android: only its code, statically linked, on an A55 under Linux and in `qemu-arm-static`.

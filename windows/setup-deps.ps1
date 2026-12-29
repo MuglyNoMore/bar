@@ -6,8 +6,8 @@
 # FFmpeg must be 9.1 or later, as in the other builds: `git pull` in the vcpkg folder brings its
 # ports up to date. An FFmpeg of another version than the port's is built again.
 #
-# The overlay builds libbluray for the playlist reader alongside FFmpeg. vcpkg's LAME is 3.100,
-# so barfoo has its own port of 4.1, in windows\ports.
+# Barfoo links libbluray directly for playlist access. The overlay supplies LAME 4.1
+# from windows\ports in place of vcpkg's 3.100.
 
 param([switch]$DaemonOnly)
 
@@ -20,53 +20,32 @@ if ([version]$version -lt [version]'9.1') { throw "vcpkg's FFmpeg is $version, a
 
 $root = "$vcpkg\barfoo"
 $overlay = "$root\overlay-ports"
+# Remove the old overlay that added the unused Blu-ray protocol to FFmpeg.
 $port = "$overlay\ffmpeg"
 if (Test-Path $port) { Remove-Item -Recurse -Force $port }
 New-Item -ItemType Directory -Force $overlay | Out-Null
-Copy-Item -Recurse "$vcpkg\ports\ffmpeg" $port
 # Copied as well: used from here, vcpkg's records would name this folder.
 $lame = "$overlay\mp3lame"
 if (Test-Path $lame) { Remove-Item -Recurse -Force $lame }
 Copy-Item -Recurse "$PSScriptRoot\ports\mp3lame" $lame
 
-# Edited as text: files are written without a BOM, which vcpkg requires.
-$utf8 = New-Object System.Text.UTF8Encoding $false
-function Edit-PortFile($file, $find, $replace) {
-    $text = [IO.File]::ReadAllText($file)
-    $at = $text.IndexOf($find)
-    if ($at -lt 0) { throw "The vcpkg ffmpeg port has changed: '$find' is not in $file" }
-    $text = $text.Substring(0, $at) + $replace + $text.Substring($at + $find.Length)
-    [IO.File]::WriteAllText($file, $text, $utf8)
-}
-Edit-PortFile "$port\vcpkg.json" '    "xml2": {' @'
-    "bluray": {
-      "description": "Blu-ray discs through libbluray",
-      "dependencies": [
-        "libbluray"
-      ]
-    },
-    "xml2": {
-'@
-Edit-PortFile "$port\portfile.cmake" 'if("xml2" IN_LIST FEATURES)' @'
-if("bluray" IN_LIST FEATURES)
-    set(OPTIONS "${OPTIONS} --enable-libbluray")
-else()
-    set(OPTIONS "${OPTIONS} --disable-libbluray")
-endif()
-
-if("xml2" IN_LIST FEATURES)
-'@
-
 $triplet = 'x64-windows-release'
-# vcpkg install keeps previously selected features, including the command-line tools.
+# vcpkg install retains features. Drop older FFmpeg builds that included the
+# custom bluray feature before installing the stock port.
+$oldBluray = $false
+if (Test-Path "$root\vcpkg\status") {
+    $installed = & "$vcpkg\vcpkg.exe" list ffmpeg --classic --x-install-root $root
+    if ($LASTEXITCODE -ne 0) { throw "vcpkg failed ($LASTEXITCODE)" }
+    $oldBluray = $installed -match "^ffmpeg\[bluray\]:$triplet\s"
+}
 $tools = "$root\$triplet\tools\ffmpeg\ffmpeg.exe"
 $header = "$root\$triplet\include\libavutil\ffversion.h"
-if ((Test-Path $tools) -or ((Test-Path $header) -and (Get-Content -Raw $header) -notmatch ('"n?' + [regex]::Escape($version) + '"'))) {
+if ($oldBluray -or (Test-Path $tools) -or ((Test-Path $header) -and (Get-Content -Raw $header) -notmatch ('"n?' + [regex]::Escape($version) + '"'))) {
     & "$vcpkg\vcpkg.exe" remove "ffmpeg:$triplet" --classic --overlay-ports $overlay --x-install-root $root
     if ($LASTEXITCODE -ne 0) { throw "vcpkg failed ($LASTEXITCODE)" }
 }
 # --recurse below lets a changed feature list rebuild what is installed. Barfoo loads the soxr DLL directly and uses mp3lame through FFmpeg.
-$packages = @('ffmpeg[core,avcodec,avformat,swresample,zlib,bluray,soxr,mp3lame]')
+$packages = @('ffmpeg[core,avcodec,avformat,swresample,zlib,soxr,mp3lame]', 'libbluray')
 # pkgconf is how the GTK crates find the libraries.
 if (-not $DaemonOnly) { $packages += 'gtk', 'pkgconf' }
 & "$vcpkg\vcpkg.exe" install @packages `

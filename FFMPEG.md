@@ -27,7 +27,7 @@ The [Ogg editor](src/tags/edit.rs#L180) handles Vorbis, Opus and Speex comments 
 
 | Feature | What FFmpeg supplies | Main implementation |
 |---|---|---|
-| Startup | Library initialisation, error reporting and log level. | [main](src/main.rs#L114), [decode](src/decode.rs#L17) |
+| Startup | Library initialisation, error reporting and log level. | [main](src/main.rs#L108), [decode](src/decode.rs#L17) |
 | Library scans, playlist additions, refresh and file properties | Best audio stream, codec, sample rate, channels, valid bits, duration, bitrate, container and stream tags. Standalone FLAC, common PCM WAV and AIFF files and untagged DSF and DFF files have native probes. Barfoo probes WavPack directly, including floating-point files. It falls back to FFmpeg for unknown lengths, cut streams, legacy ID3v1 tags and unsupported headers. | [probe_file](src/decode.rs#L1851) |
 | Tags and album artwork | Read metadata, count attached pictures, detect and extract a front cover or first picture. Standalone FLAC reads its own metadata and pictures. WavPack uses Lofty for APEv2 text and covers. | [read_with_pictures](src/tags.rs#L111), [has_picture](src/tags.rs#L569), [embedded_cover](src/tags.rs#L631) |
 | File and container input | Open files, identify streams, split audio into packets, read timestamps and seek. On Android, Barfoo supplies SMB/NFS read and seek callbacks. | [open_input](src/decode.rs#L475), [VFS](src/vfs.rs#L440) |
@@ -60,4 +60,4 @@ ReplayGain scanning, device profiling, conversion, command-line probing, PCM ext
 - [Cargo](Cargo.toml) enables format (which includes codec) and software resampling. Device registration, filter graphs and video scaling are disabled.
 - [Android](android/native/build-deps.sh) builds the four libraries without programs. The [engine build](android/native/build-engine.sh) stages them beside Barfoo. [Windows](windows/setup-deps.ps1) requests the same components and [packages](windows/package.ps1) DLLs by following imports.
 - Reading embedded DSF/DFF tags directly could further reduce FFmpeg use. Other formats would still need the four shared libraries. Replacing libswresample also requires handling encoder sample formats and systems without SoX.
-- Both packaged builds enable FFmpeg's Blu-ray protocol. [Barfoo supplies its own playlist stream](src/bluray.rs#L785), so the protocol is a candidate for removal. Barfoo still needs its direct libbluray dependency.
+- Android and Windows link libbluray directly. [Barfoo supplies its own playlist stream](src/bluray.rs#L785), so neither package needs FFmpeg’s Blu-ray protocol. Android also avoids embedding a second copy of libbluray in libavformat.

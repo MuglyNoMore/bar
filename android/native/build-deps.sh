@@ -24,7 +24,7 @@ SOXR=soxr-0.1.3-Source
 LAME=lame-4.1
 # What FFmpeg is and is built with: a change rebuilds it, and so does a new LAME. For a new version
 # of one of the others, delete its library in $OUT/lib first.
-FFMPEG_WITH="$FFMPEG libbluray $LAME aac mp4 ogg"
+FFMPEG_WITH="$FFMPEG $LAME aac mp4 ogg"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in
@@ -43,8 +43,8 @@ export PATH
 JOBS=$(nproc)
 
 # libbluray, with libudfread built into it (for ISO images). Static: Meson gives shared
-# libraries versioned names (libbluray.so.3), which an APK can't carry. It ends up inside
-# libavformat (FFmpeg's bluray: input) and inside barfoo (titles, chapters, seeking).
+# libraries versioned names (libbluray.so.3), which an APK can't carry. Only barfoo links it.
+# FFmpeg reads the playlist stream supplied by barfoo.
 # No BD-J (Java menus), fonts or XML metadata: barfoo uses none of them.
 if [ ! -e "$OUT/lib/libbluray.a" ]; then
 [ -e "$DEPS/src/$BLURAY/subprojects/libudfread" ] || {
@@ -71,7 +71,6 @@ rm -rf "$BUILD/bluray"
     -Denable_tools=false -Denable_examples=false -Dbdj_jar=disabled -Dembed_udfread=true \
     -Dfreetype=disabled -Dfontconfig=disabled -Dlibxml2=disabled >/dev/null
 "$MESON" install -C "$BUILD/bluray" >/dev/null
-rm -f "$OUT/lib/.ffmpeg-with"
 fi
 
 # Link libsoxr directly into the engine. Omit OpenMP and the duplicate copy in libswresample.
@@ -107,8 +106,8 @@ rm -f "$OUT/lib/.ffmpeg-with"
 fi
 
 # FFmpeg: shared libraries, decoders and demuxers, and the little barfoo writes with: the
-# spdif muxer, and MP3 (LAME) and AAC encoding with their mp3 and ipod (M4A) muxers. With
-# libbluray for Blu-ray discs. Use paths relative to the build folder: FFmpeg keeps its
+# spdif muxer, and MP3 (LAME) and AAC encoding with their mp3 and ipod (M4A) muxers.
+# Use paths relative to the build folder: FFmpeg keeps its
 # configure options in the library, and an absolute path would put this folder's in it.
 if [ "$(cat "$OUT/lib/.ffmpeg-with" 2>/dev/null)" != "$FFMPEG_WITH" ]; then
 rm -rf "$BUILD/ffmpeg"
@@ -126,7 +125,7 @@ PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" PKG_CONFIG_PATH= \
     --enable-muxer=mp3 --enable-muxer=ipod --enable-muxer=mp4 --enable-muxer=ogg --enable-protocol=file \
     --disable-hwaccels --disable-indevs --disable-outdevs --disable-filters \
     --disable-avdevice --disable-avfilter --disable-swscale \
-    --enable-libbluray --pkg-config=pkg-config --pkg-config-flags=--static --disable-libsoxr --extra-libs=-lm \
+    --disable-libbluray --pkg-config=pkg-config --pkg-config-flags=--static --disable-libsoxr --extra-libs=-lm \
     --extra-cflags=-I../../../$ABI/include --extra-ldflags=-L../../../$ABI/lib \
     --disable-debug
 make -j"$JOBS"
