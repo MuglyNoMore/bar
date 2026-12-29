@@ -61,6 +61,7 @@ dependencies = [
  "ffmpeg-next",
  "gtk4",
  "libc",
+ "libloading",
  "lofty",
  "md-5",
  "mdns-sd",

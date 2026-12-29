@@ -17,6 +17,10 @@ mdns-sd = "0.13"
 lofty = "0.26.0"
 roxmltree = "0.21.3"
 
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# Optional desktop libsoxr, already used by many FFmpeg builds.
+libloading = "0.8"
+
 [target.'cfg(not(any(windows, target_os = "android")))'.dependencies]
 alsa = "0.12"
 

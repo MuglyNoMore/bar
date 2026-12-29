@@ -528,7 +528,28 @@ fn channel_mask(layout: &[i32]) -> u32 {
     }
 }
 
-/// Sample-rate conversion of interleaved f64 with the SoX engine at full precision.
+/// Sample-rate conversion of interleaved f64 using the SoX 28-bit preset when available.
+enum RateConverter {
+    Sox(crate::soxr::Stream<f64>),
+    Av(Swr),
+}
+
+impl RateConverter {
+    fn new(ch: usize, from: u32, to: u32) -> Result<Self> {
+        match crate::soxr::Stream::double(ch, from, to) {
+            Some(s) => Ok(Self::Sox(s)),
+            None => Swr::new(ch, from, to).map(Self::Av),
+        }
+    }
+
+    fn run(&mut self, input: &[f64]) -> Result<Vec<f64>> {
+        match self {
+            Self::Sox(s) => s.run((!input.is_empty()).then_some(input)),
+            Self::Av(s) => Ok(s.run(input)),
+        }
+    }
+}
+
 struct Swr {
     ctx: *mut ff::ffi::SwrContext,
     ch: usize,
@@ -645,7 +666,7 @@ struct Pump {
     mix: Vec<Vec<f64>>,
     /// The mix when it only moves channels: then samples go through untouched.
     perm: Option<Vec<Option<usize>>>,
-    swr: Option<Swr>,
+    swr: Option<RateConverter>,
     q: Quantiser,
     /// Work in float (remix, resample or fewer bits); otherwise copy samples bit-exact.
     float: bool,
@@ -659,7 +680,7 @@ struct Pump {
 impl Pump {
     fn new(fmt: &PcmFormat, p: &Plan, mix: Vec<Vec<f64>>) -> Result<Self> {
         let perm = as_permutation(&mix);
-        let swr = if p.rate != fmt.rate { Some(Swr::new(p.layout.len(), fmt.rate, p.rate)?) } else { None };
+        let swr = if p.rate != fmt.rate { Some(RateConverter::new(p.layout.len(), fmt.rate, p.rate)?) } else { None };
         let float = perm.is_none() || swr.is_some() || p.bits < fmt.bits;
         let q = Quantiser { bits: p.bits, state: 0x2545_f491_4f6c_dd1d, clipped: 0 };
         Ok(Pump { mix, perm, swr, q, float, in_ch: fmt.channels as usize, out_ch: p.layout.len(), bits: p.bits, rate: p.rate, layout: p.layout.clone() })
@@ -691,7 +712,7 @@ impl Pump {
                     }
                 }
                 let data = match self.swr.as_mut() {
-                    Some(r) => r.run(&mixed),
+                    Some(r) => r.run(&mixed)?,
                     None => mixed,
                 };
                 quantise(&mut buf, &mut self.q, &data);
@@ -707,7 +728,7 @@ impl Pump {
         }
         if let Some(r) = self.swr.as_mut() {
             buf.clear();
-            let tail = r.run(&[]);
+            let tail = r.run(&[])?;
             quantise(&mut buf, &mut self.q, &tail);
             put(&buf)?;
         }
@@ -1011,6 +1032,36 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converter_soxr_fills_the_tail_and_preserves_channels() {
+        crate::decode::init();
+        let ch = 6;
+        for (from, to) in [(96_000, 44_100), (44_100, 192_000)] {
+            let Some(mut direct) = crate::soxr::Stream::double(ch, from, to) else { return };
+            let mut reference = Swr::new(ch, from, to).unwrap();
+            let mut samples = vec![0.0; 12345 * ch];
+            for (i, frame) in samples.chunks_exact_mut(ch).enumerate() {
+                frame[2] = (i as i32).wrapping_mul(979_797_979) as f64 / 2147483648.;
+            }
+            let mut got = Vec::new();
+            let mut expected = Vec::new();
+            for part in samples.chunks(431 * ch) {
+                got.extend(direct.run(Some(part)).unwrap());
+                expected.extend(reference.run(part));
+            }
+            got.extend(direct.run(None).unwrap());
+            expected.extend(reference.run(&[]));
+            assert_eq!(got.len(), (12345.0 * to as f64 / from as f64).round() as usize * ch);
+            assert!(got.iter().any(|&x| x != 0.0));
+            assert!(got.iter().enumerate().all(|(i, &v)| i % ch == 2 || v == 0.0));
+            // FFmpeg may have only its own resampler.
+            let config = unsafe { std::ffi::CStr::from_ptr(ff::ffi::swresample_configuration()) };
+            if config.to_string_lossy().contains("--enable-libsoxr") {
+                assert!(got == expected, "{from} to {to}");
+            }
+        }
+    }
 
     /// Speakers above that aren't there go to others above, or to those below them.
     #[test]

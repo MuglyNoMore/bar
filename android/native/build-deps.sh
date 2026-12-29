@@ -24,7 +24,7 @@ SOXR=soxr-0.1.3-Source
 LAME=lame-4.1
 # What FFmpeg is and is built with: a change rebuilds it, and so does a new LAME. For a new version
 # of one of the others, delete its library in $OUT/lib first.
-FFMPEG_WITH="$FFMPEG libbluray libsoxr $LAME aac mp4 ogg"
+FFMPEG_WITH="$FFMPEG libbluray $LAME aac mp4 ogg"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in
@@ -74,8 +74,7 @@ rm -rf "$BUILD/bluray"
 rm -f "$OUT/lib/.ffmpeg-with"
 fi
 
-# libsoxr, the SoX resampler barfoo asks libswresample for (DSD to PCM, rate limits). Static,
-# into libswresample. Default options, as distributions build it, but no OpenMP (speed only).
+# Link libsoxr directly into the engine. Omit OpenMP and the duplicate copy in libswresample.
 # Its CMakeLists predates CMake 3.5, which current CMake refuses without the policy setting.
 if [ ! -e "$OUT/lib/libsoxr.a" ]; then
 rm -rf "$BUILD/soxr"
@@ -109,7 +108,7 @@ fi
 
 # FFmpeg: shared libraries, decoders and demuxers, and the little barfoo writes with: the
 # spdif muxer, and MP3 (LAME) and AAC encoding with their mp3 and ipod (M4A) muxers. With
-# libbluray for Blu-ray discs and libsoxr for resampling. libsoxr is found by paths relative to the build folder: FFmpeg keeps its
+# libbluray for Blu-ray discs. Use paths relative to the build folder: FFmpeg keeps its
 # configure options in the library, and an absolute path would put this folder's in it.
 if [ "$(cat "$OUT/lib/.ffmpeg-with" 2>/dev/null)" != "$FFMPEG_WITH" ]; then
 rm -rf "$BUILD/ffmpeg"
@@ -127,7 +126,7 @@ PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" PKG_CONFIG_PATH= \
     --enable-muxer=mp3 --enable-muxer=ipod --enable-muxer=mp4 --enable-muxer=ogg --enable-protocol=file \
     --disable-hwaccels --disable-indevs --disable-outdevs --disable-filters \
     --disable-avdevice --disable-avfilter --disable-swscale \
-    --enable-libbluray --pkg-config=pkg-config --pkg-config-flags=--static --enable-libsoxr --extra-libs=-lm \
+    --enable-libbluray --pkg-config=pkg-config --pkg-config-flags=--static --disable-libsoxr --extra-libs=-lm \
     --extra-cflags=-I../../../$ABI/include --extra-ldflags=-L../../../$ABI/lib \
     --disable-debug
 make -j"$JOBS"

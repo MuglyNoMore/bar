@@ -41,6 +41,7 @@ struct Channel {
     /// None: the float samples are at the rate wanted.
     resampler: Option<Resampler>,
     out: Vec<i32>,
+    error: Option<anyhow::Error>,
 }
 
 pub struct DsdPcm {
@@ -75,7 +76,7 @@ impl DsdPcm {
                 r.whole = whole;
                 Some(r)
             };
-            Ok(Channel { filter: filter::Filter::new(), resampler, out: Vec::new() })
+            Ok(Channel { filter: filter::Filter::new(), resampler, out: Vec::new(), error: None })
         };
         let channels = (0..channels).map(|_| channel()).collect::<Result<Vec<_>>>()?;
         Ok(DsdPcm { layout, rate, out_rate, channels, workers: vec![()], packets: Vec::new() })
@@ -111,6 +112,7 @@ impl DsdPcm {
         for c in &mut self.channels {
             c.filter.reset();
             c.out.clear();
+            c.error = None;
             if let Some(r) = c.resampler.as_mut() {
                 // SAFETY: it was set up in `new`.
                 unsafe { r.reset()? };
@@ -120,7 +122,7 @@ impl DsdPcm {
     }
 
     /// `packets` as interleaved samples, left-justified.
-    pub fn convert(&mut self) -> Vec<i32> {
+    pub fn convert(&mut self) -> Result<Vec<i32>> {
         let (n, threads, layout, packets) = (self.channels.len(), self.workers.len(), self.layout, std::mem::take(&mut self.packets));
         let len: usize = packets.iter().map(|p| p.len() / n).sum();
         // Six channels on four threads would leave two of them idle half the time. So the stretch is cut
@@ -132,30 +134,33 @@ impl DsdPcm {
             let part_of = |c: usize| (first..(first + threads).min(n * parts)).find(|t| t % n == c).map(|t| t / n);
             let turn: Vec<_> = self.channels.iter_mut().enumerate().filter_map(|(c, channel)| Some((c, channel, part_of(c)?))).collect();
             spread(&mut self.workers, turn.into_iter(), |_, (c, channel, part)| {
-                channel.convert(&packets, layout, c, n, len * part / parts..len * (part + 1) / parts);
+                if channel.error.is_none() {
+                    channel.error = channel.convert(&packets, layout, c, n, len * part / parts..len * (part + 1) / parts).err();
+                }
             });
         }
         self.interleaved()
     }
 
     /// What the resamplers still hold, at the end.
-    pub fn rest(&mut self) -> Vec<i32> {
+    pub fn rest(&mut self) -> Result<Vec<i32>> {
         spread(&mut self.workers, self.channels.iter_mut(), |_, c| {
             if let Some(r) = c.resampler.as_mut() {
                 // SAFETY: a null frame asks for the rest.
-                c.out.extend(unsafe { r.run(std::ptr::null()) });
+                match unsafe { r.run(std::ptr::null()) } { Ok(out) => c.out.extend(out), Err(e) => c.error = Some(e) }
             }
         });
         self.interleaved()
     }
 
-    fn interleaved(&mut self) -> Vec<i32> {
+    fn interleaved(&mut self) -> Result<Vec<i32>> {
+        if let Some(e) = self.channels.iter_mut().find_map(|c| c.error.take()) { return Err(e); }
         let n = self.channels.len();
         let frames = self.channels.iter().map(|c| c.out.len()).min().unwrap_or(0);
         let mut all = vec![0; frames * n];
         if frames == 0 {
             // The resamplers may give nothing at first.
-            return all;
+            return Ok(all);
         }
         for (c, channel) in self.channels.iter_mut().enumerate() {
             for (to, v) in all[c..].iter_mut().step_by(n).zip(&channel.out) {
@@ -163,7 +168,7 @@ impl DsdPcm {
             }
             channel.out.clear();
         }
-        all
+        Ok(all)
     }
 }
 
@@ -175,7 +180,7 @@ fn common(a: usize, b: usize) -> usize {
 impl Channel {
     /// Converts channel `c` of the `n` in these packets onto the end of `out`: those of its bytes that are
     /// in `part`.
-    fn convert(&mut self, packets: &[Vec<u8>], layout: Layout, c: usize, n: usize, part: Range<usize>) {
+    fn convert(&mut self, packets: &[Vec<u8>], layout: Layout, c: usize, n: usize, part: Range<usize>) -> Result<()> {
         let mut start = 0;
         for packet in packets {
             let len = packet.len() / n;
@@ -191,11 +196,11 @@ impl Channel {
             };
             let samples = self.filter.run(input, stride, layout.lsb);
             match self.resampler.as_mut() {
-                // SAFETY: this resampler was configured for one plane of f32.
-                Some(r) => self.out.extend(unsafe { r.run_mono(samples) }),
+                Some(r) => self.out.extend(r.run_mono(samples)?),
                 None => self.out.extend(samples.iter().map(|&v| (v as f64 * 2147483648.0) as i32)),
             }
         }
+        Ok(())
     }
 }
 
@@ -246,8 +251,8 @@ mod tests {
                         if layout.lsb { bytes.iter_mut().for_each(|b| *b = b.reverse_bits()); }
                         d.packets.push(bytes);
                     }
-                    let mut pcm = d.convert();
-                    pcm.extend(d.rest());
+                    let mut pcm = d.convert().unwrap();
+                    pcm.extend(d.rest().unwrap());
                     assert!(!pcm.is_empty());
                     assert_eq!(&pcm, expected.get_or_insert_with(|| pcm.clone()));
                 }

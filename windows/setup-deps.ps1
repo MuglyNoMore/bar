@@ -65,7 +65,7 @@ if ((Test-Path $tools) -or ((Test-Path $header) -and (Get-Content -Raw $header) 
     & "$vcpkg\vcpkg.exe" remove "ffmpeg:$triplet" --classic --overlay-ports $overlay --x-install-root $root
     if ($LASTEXITCODE -ne 0) { throw "vcpkg failed ($LASTEXITCODE)" }
 }
-# --recurse below lets a changed feature list rebuild what is installed. soxr is the resampler barfoo asks FFmpeg for, mp3lame its MP3 encoder.
+# --recurse below lets a changed feature list rebuild what is installed. Barfoo loads the soxr DLL directly and uses mp3lame through FFmpeg.
 $packages = @('ffmpeg[core,avcodec,avformat,swresample,zlib,bluray,soxr,mp3lame]')
 # pkgconf is how the GTK crates find the libraries.
 if (-not $DaemonOnly) { $packages += 'gtk', 'pkgconf' }

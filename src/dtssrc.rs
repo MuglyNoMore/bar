@@ -308,7 +308,7 @@ impl Dts {
             };
             let rate = self.fmt.rate.max(1) as f64;
             let Some(Packet { data: packet, time, stamp }) = packet else {
-                self.finish_conversion();
+                self.finish_conversion()?;
                 (self.at, self.count) = (self.base + self.count as f64 / rate, 0);
                 return Ok(!self.data.is_empty());
             };
@@ -410,7 +410,7 @@ impl Dts {
         }
         self.join = self.joins(end, self.ahead[0].stamp);
         if let Some(join) = self.join {
-            self.finish_conversion();
+            self.finish_conversion()?;
             let keep = ((join.from - self.at) * self.fmt.rate as f64).round().max(0.0) as usize;
             self.data.truncate(keep * self.fmt.channels as usize);
         }
@@ -441,7 +441,7 @@ impl Dts {
             remix(&mut self.data, 0, chmap.len(), weights);
         }
         if let Some(r) = &mut c.resampler {
-            self.data = unsafe { r.run(crate::flacsrc::frame(&self.data, channels, f.rate).as_ptr()) };
+            self.data = r.run_pcm(&self.data)?;
         }
         self.whole_bits(0);
         Ok(())
@@ -454,11 +454,12 @@ impl Dts {
     }
 
     /// Add what the resampler still holds to `data`.
-    fn finish_conversion(&mut self) {
-        let Some(mut r) = self.converter.take().and_then(|c| c.resampler) else { return };
+    fn finish_conversion(&mut self) -> Result<()> {
+        let Some(mut r) = self.converter.take().and_then(|c| c.resampler) else { return Ok(()) };
         let start = self.data.len();
-        self.data.extend(unsafe { r.run(std::ptr::null()) });
+        self.data.extend(unsafe { r.run(std::ptr::null())? });
         self.whole_bits(start);
+        Ok(())
     }
 
     /// Where `data` starts, in seconds.

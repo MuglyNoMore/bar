@@ -66,6 +66,7 @@ mod scan;
 #[cfg(target_os = "android")]
 mod smb;
 mod sort;
+mod soxr;
 mod spdif;
 mod spread;
 mod tags;
