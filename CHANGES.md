@@ -49,6 +49,13 @@ and between the original Windows package and the current `barfoo-setup.exe`.
     (`metabase::disc_kind`, `disc_track_id`). If no id matches, the usual match by track number
     applies. Tags are written through the normal path, so for an ISO they land in the XML beside it.
   - `src/ui/lookup.rs`: the XML row (file box and Choose...) replaces the search rows for this source.
+- **Names files from the tagging XML.** Look up tags has "Rename the files too, from the XML's tags" when the
+  source is an XML file: off until ticked, with an editable pattern, both remembered (`lookup.rename*`).
+  - Audio files are named from their own tags (`[%discnumber%.]%tracknumber%. %title%`), a disc image from the tags all the
+    XML's songs share (`[%album artist% - ]%album%`). Cue sheets and disc folders keep their names.
+  - The preview lists the new names. Nothing is overwritten, and a file whose tags lack part of the name keeps its own.
+  - Files are renamed before the tags are written. A disc's own XML, or a file's entry in `barfoo.xml`, is renamed with
+    it (`fileops::plan_names`, `rename_tagged`, `metabase::file_renamed`), and playlists follow.
 - **DVD-Video discs.** An .iso with VIDEO_TS (and no DVD-Audio titles) plays: chapters are the songs, and its
   AC-3, DTS, LPCM and MPEG streams are versions to choose from. CSS-protected discs are refused. New
   `src/dvdv.rs`; `probe_dvdv` and `Source::Dvdv` in `src/decode.rs`; metabase type "DVDV" (`src/metabase.rs`).
