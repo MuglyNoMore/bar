@@ -101,7 +101,7 @@ pub struct Flac {
 /// order the format lays down for that many.
 fn channel_order(channels: u32, mask: Option<u32>) -> Vec<i32> {
     if let Some(m) = mask.filter(|m| m.count_ones() == channels && m >> 18 == 0) {
-        return (0..18).filter(|i| m >> i & 1 == 1).collect();
+        return crate::speakers::order(m.into(), channels as usize);
     }
     let order: &[i32] = match channels {
         1 => &[2],

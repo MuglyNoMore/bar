@@ -374,10 +374,8 @@ fn plan(fmt: &PcmFormat, s: &Settings) -> Plan {
 
 /// The source's channels in WAV order, as far as WAV can describe them.
 fn source_layout(chmap: &[i32]) -> Vec<i32> {
-    let mut ids = chmap.to_vec();
-    ids.sort_unstable();
-    ids.dedup();
-    if ids.len() == chmap.len() && ids.iter().all(|&i| (0..18).contains(&i)) { ids } else { chmap.to_vec() }
+    let mask = crate::speakers::wav_mask(chmap);
+    if mask == 0 { chmap.to_vec() } else { crate::speakers::order(mask.into(), chmap.len()) }
 }
 
 /// Mix weights, `[output][input]`. Missing channels fold into their neighbours with the usual
@@ -524,11 +522,7 @@ pub fn as_permutation(m: &[Vec<f64>]) -> Option<Vec<Option<usize>>> {
 
 /// WAV channel mask for the layout (0 when it cannot be described).
 fn channel_mask(layout: &[i32]) -> u32 {
-    if layout.windows(2).all(|w| w[0] < w[1]) && layout.iter().all(|&i| (0..18).contains(&i)) {
-        layout.iter().fold(0, |m, &i| m | 1 << i)
-    } else {
-        0
-    }
+    if layout.is_sorted() { crate::speakers::wav_mask(layout) } else { 0 }
 }
 
 /// Independent reference for the SoX comparison tests.

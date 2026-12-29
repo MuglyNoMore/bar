@@ -50,10 +50,6 @@ impl std::fmt::Debug for SampleFormat {
     }
 }
 
-/// A channel layout to offer the device: its WASAPI mask, and for each device channel the
-/// source channel feeding it (None: silence).
-type Layout = (u32, Vec<Option<usize>>);
-
 pub struct DeviceOut {
     client: IAudioClient,
     render: IAudioRenderClient,
@@ -64,46 +60,6 @@ pub struct DeviceOut {
     frames: u32,
     running: bool,
     buf: Vec<u8>,
-}
-
-/// The layouts that carry `chmap` without changing a sample, best first. WASAPI wants channels
-/// in ascending mask order; FFmpeg's channel ids are the bit numbers of the same mask.
-/// After the source's own layout come the standard ones, as HDMI devices often take only
-/// those: side and back surrounds stand in for each other, channels the source lacks are
-/// silent, and mono goes to both fronts.
-fn layouts(chmap: &[i32], channels: usize) -> Vec<Layout> {
-    let mut own = 0u32;
-    for c in chmap {
-        if !(0..18).contains(c) || own & (1 << c) != 0 {
-            own = 0;
-            break;
-        }
-        own |= 1 << c;
-    }
-    if own == 0 || chmap.len() != channels {
-        return vec![(0, (0..channels).map(Some).collect())];
-    }
-    let find = |c: i32| chmap.iter().position(|s| *s == c);
-    let mut all: Vec<Layout> = Vec::new();
-    for mask in [own, 0x3, 0x3f, 0x60f, 0x63f] {
-        let ids = (0..18).filter(|c| mask & (1 << c) != 0);
-        let map: Vec<Option<usize>> = ids
-            .map(|c| {
-                let twin = match c {
-                    4 | 5 => c + 5,
-                    9 | 10 => c - 5,
-                    _ => return find(c).or(if own == 0x4 && mask == 0x3 { Some(0) } else { None }),
-                };
-                // The twin only stands in when it has no place of its own.
-                find(c).or_else(|| if mask & (1 << twin) == 0 { find(twin) } else { None })
-            })
-            .collect();
-        let complete = (0..channels).all(|s| map.contains(&Some(s)));
-        if complete && !all.iter().any(|l| l.0 == mask) {
-            all.push((mask, map));
-        }
-    }
-    all
 }
 
 /// Interleaved left-justified samples as the device takes them: the top bytes of each, which
@@ -213,7 +169,7 @@ impl DeviceOut {
         } else if shared {
             let client = activate(&dev).map_err(|e| explain(e, device))?;
             let bits = if fmt.bits == 16 { 16 } else { 32 };
-            let (mask, map) = layouts(&fmt.chmap, channels).swap_remove(0);
+            let (mask, map) = crate::speakers::wasapi_layouts(&fmt.chmap, channels).swap_remove(0);
             let w = wave(fmt.rate, fmt.channels, mask, bits, bits, KSDATAFORMAT_SUBTYPE_PCM);
             let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_ms as i64 * 10_000, 0, &w.Format, None) }
@@ -230,7 +186,7 @@ impl DeviceOut {
             };
             let probe = activate(&dev).map_err(|e| explain(e, device))?;
             let mut refused = None;
-            let found = layouts(&fmt.chmap, channels).into_iter().find_map(|(mask, map)| {
+            let found = crate::speakers::wasapi_layouts(&fmt.chmap, channels).into_iter().find_map(|(mask, map)| {
                 candidates.iter().find_map(|(container, valid)| {
                     let w = wave(fmt.rate, map.len() as u16, mask, *container, *valid, KSDATAFORMAT_SUBTYPE_PCM);
                     match supports(&probe, &w) {
@@ -432,27 +388,7 @@ pub fn auto_device() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{layouts, pack};
-
-    #[test]
-    fn layouts_keep_every_channel() {
-        let some = |v: &[usize]| v.iter().map(|i| Some(*i)).collect::<Vec<_>>();
-        let masks = |m: &[i32]| layouts(m, m.len()).iter().map(|l| l.0).collect::<Vec<_>>();
-        assert_eq!(layouts(&[0, 1], 2)[0], (0x3, some(&[0, 1])));
-        assert_eq!(masks(&[0, 1]), [0x3, 0x3f, 0x60f, 0x63f]);
-        // Centre first, as AAC orders 5.0; then 5.1 with a silent LFE.
-        let l = layouts(&[2, 0, 1, 4, 5], 5);
-        assert_eq!(l[0], (0x37, some(&[1, 2, 0, 3, 4])));
-        assert_eq!(l[1], (0x3f, vec![Some(1), Some(2), Some(0), None, Some(3), Some(4)]));
-        // Side surrounds on a device that calls them back.
-        assert_eq!(layouts(&[0, 1, 2, 3, 9, 10], 6)[1], (0x3f, some(&[0, 1, 2, 3, 4, 5])));
-        // 7.1 fits nothing smaller, and mono goes to both fronts.
-        assert_eq!(masks(&[0, 1, 2, 3, 4, 5, 9, 10]), [0x63f]);
-        assert_eq!(layouts(&[2], 1)[1], (0x3, vec![Some(0), Some(0)]));
-        // Layouts the mask can't describe stay as they are.
-        assert_eq!(layouts(&[0, 40], 2), [(0, some(&[0, 1]))]);
-        assert_eq!(layouts(&[], 2), [(0, some(&[0, 1]))]);
-    }
+    use super::pack;
 
     #[test]
     fn packing_keeps_every_valid_bit() {

@@ -8,6 +8,7 @@ use crate::dvda;
 use crate::dvdv;
 use crate::flacsrc::Flac;
 use crate::sacd::{self, Frame, FrameReader};
+use crate::speakers;
 use crate::track::{fmt_time, Track};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use ffmpeg_next as ff;
@@ -25,7 +26,7 @@ pub struct PcmFormat {
     pub channels: u16,
     /// Valid bits per sample: 16, 24 or 32.
     pub bits: u8,
-    /// FFmpeg AVChannel ids in stream order (FL=0, FR=1, FC=2, LFE=3, BL=4, BR=5, ... SL=9, SR=10).
+    /// Speaker mask bit positions in stream order (FL=0, FR=1, FC=2, LFE=3, BL=4, BR=5, ... SL=9, SR=10).
     pub chmap: Vec<i32>,
     /// The samples are an IEC 61937 bitstream of this codec (as `output::passthrough_codecs` names
     /// them), not audio: the device must be opened non-audio.
@@ -713,9 +714,7 @@ impl Decoder {
             let frame = &w.dec.as_ref().unwrap().frame;
             let f = frame.as_ptr();
             let ch = (*f).ch_layout.nb_channels as u32;
-            let chmap = (0..ch)
-                .map(|i| ff::ffi::av_channel_layout_channel_from_index(&(*f).ch_layout, i) as i32)
-                .collect();
+            let chmap = speakers::codec_order(&(*f).ch_layout);
             let bits = if matches!(frame.format(), Sample::I16(_)) { 16 } else { 32 };
             w.fmt = PcmFormat { rate: (*f).sample_rate as u32, channels: ch as u16, bits, chmap, spdif: None };
         }
@@ -765,7 +764,7 @@ impl Decoder {
                 unsafe {
                     let p = ctx.as_mut_ptr();
                     (*p).sample_rate = rate as i32;
-                    ff::ffi::av_channel_layout_default(&mut (*p).ch_layout, channels as i32);
+                    (*p).ch_layout = speakers::codec_layout(channels.into(), 0);
                 }
             }
             open_audio(ctx)
@@ -826,8 +825,8 @@ impl Decoder {
             reader.jump(from)?;
             if coding == dvdv::Coding::Lpcm {
                 let f = reader.lpcm()?.context("missing DVD-Video LPCM stream")?;
-                let mask = ff::ChannelLayout::default(f.channels as i32).bits();
-                let chmap = (0..64).filter(|i| mask & (1u64 << i) != 0).collect();
+                let channels = usize::from(f.channels);
+                let chmap = speakers::order(speakers::default_mask(channels), channels);
                 let fmt = PcmFormat { rate: f.rate, channels: f.channels, bits: round_bits(f.bits.into()), chmap, spdif: None };
                 let src = Source::DvdPcm(Box::new(DvdPcm { reader: DvdReader::Video(reader), fmt, data: Vec::new(), pts: None }));
                 let mut d = Self::open_native_with(path, subtrack, max_rate, src, output.pcm)?;
@@ -922,8 +921,7 @@ impl Decoder {
             if let Some(how) = plain {
                 dsd = from_dsd(how, rate, channels)?;
                 // SAFETY: as above.
-                let order = (0..channels as u32).map(|i| unsafe { ff::ffi::av_channel_layout_channel_from_index(&(*ctx.as_ptr()).ch_layout, i) } as i32);
-                layout = Some((order.collect(), None));
+                layout = Some((unsafe { speakers::codec_order(&(*ctx.as_ptr()).ch_layout) }, None));
             }
             let dec = if dsd.is_some() { None } else { Some(open_audio(ctx)?) };
             if dst {
@@ -978,7 +976,7 @@ impl Decoder {
             let bits = if out == rate || output.whole { 32 } else { 24 };
             let chmap = layout.map(|l| l.0).unwrap_or_else(|| {
                 // SAFETY: pull left a live frame with this many channels.
-                (0..ch as u32).map(|i| unsafe { ff::ffi::av_channel_layout_channel_from_index(&(*frame.as_ptr()).ch_layout, i) as i32 }).collect()
+                unsafe { speakers::codec_order(&(*frame.as_ptr()).ch_layout) }
             });
             d.fmt = PcmFormat { rate: out, channels: ch as u16, bits, chmap, spdif: None };
         } else if d.dec.is_some() {
@@ -1043,9 +1041,7 @@ impl Decoder {
                 bits = forced.filter(|_| d.resampler.is_none()).unwrap_or(bits);
                 order
             }
-            _ => (0..ch)
-                .map(|i| ff::ffi::av_channel_layout_channel_from_index(&(*f).ch_layout, i) as i32)
-                .collect(),
+            _ => speakers::codec_order(&(*f).ch_layout),
         };
         d.fmt = PcmFormat { rate, channels: ch as u16, bits, chmap, spdif: None };
         Ok(())
@@ -2163,11 +2159,7 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
                 let raw = if (*p).bits_per_raw_sample > 0 { (*p).bits_per_raw_sample } else { (*p).bits_per_coded_sample };
                 let layout = &(*p).ch_layout;
                 // An LFE channel, where the layout says which channel is which.
-                let lfe = if layout.order == ff::ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC {
-                    None
-                } else {
-                    Some(ff::ffi::av_channel_layout_index_from_channel(layout, ff::ffi::AVChannel::AV_CHAN_LOW_FREQUENCY) >= 0)
-                };
+                let lfe = speakers::has_lfe(layout);
                 ((*p).sample_rate as u32, (*p).ch_layout.nb_channels as u16, raw.clamp(0, 32) as u8, (*p).bit_rate, lfe)
             };
             // FFmpeg's quick look at the start of the playlist told nothing (some discs give

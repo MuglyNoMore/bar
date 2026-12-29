@@ -10,7 +10,7 @@ use crate::decode::{Decoder, PcmFormat};
 use crate::profile::{Format, WavSpec};
 use crate::track::Track;
 use anyhow::Result;
-use ffmpeg_next as ff;
+use crate::speakers;
 use std::collections::{HashMap, HashSet};
 use crate::vfs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -434,7 +434,7 @@ fn source_format(track: &Track) -> Result<PcmFormat> {
 
 /// Which source channels go into each channel of the WAV.
 struct WavMix {
-    /// FFmpeg channel ids in the WAV, in its speaker-mask order (empty: not known).
+    /// Speaker IDs in the WAV, in its speaker-mask order (empty: not known).
     ids: Vec<i32>,
     mask: u32,
     /// When each output is one source channel untouched, or silence; otherwise `mix` applies.
@@ -446,12 +446,12 @@ impl WavMix {
     fn new(fmt: &PcmFormat, spec: WavSpec) -> WavMix {
         let ch = fmt.channels as usize;
         // A mask names 18 speakers; a channel without one has the id -1.
-        let known = fmt.chmap.len() == ch && fmt.chmap.iter().all(|c| (0..18).contains(c));
+        let known = fmt.chmap.len() == ch && speakers::wav_mask(&fmt.chmap) != 0;
         let target = crate::convert::LAYOUTS.iter().find(|(_, ids)| spec.channels != fmt.channels && ids.len() == spec.channels as usize);
         if let Some((_, ids)) = target {
             let source: Vec<i32> = if known { fmt.chmap.clone() } else { (0..ch as i32).collect() };
             let mix = crate::convert::matrix(&source, ids);
-            let mask = ids.iter().map(|c| 1u32 << c).sum();
+            let mask = speakers::wav_mask(ids);
             return WavMix { ids: ids.to_vec(), mask, perm: crate::convert::as_permutation(&mix), mix };
         }
         // WAV wants channels in speaker-mask order; build the permutation from ours.
@@ -460,7 +460,7 @@ impl WavMix {
             order.sort_by_key(|i| fmt.chmap[*i]);
         }
         let ids: Vec<i32> = if known { order.iter().map(|i| fmt.chmap[*i]).collect() } else { Vec::new() };
-        let mask = ids.iter().map(|c| 1u32 << c).sum();
+        let mask = speakers::wav_mask(&ids);
         WavMix { ids, mask, perm: Some(order.into_iter().map(Some).collect()), mix: Vec::new() }
     }
 
@@ -491,33 +491,14 @@ fn reduce(v: f64, bits: u8, state: &mut u64) -> i32 {
     ((x as i64) << (32 - bits)) as i32
 }
 
-/// "2.0", "5.1", "7.1"...: FFmpeg's name for the channel layout, or a channel count.
-fn layout_name(fmt: &crate::decode::PcmFormat) -> String {
-    let ch = fmt.channels as usize;
-    if fmt.chmap.len() == ch {
-        let mask: u64 = fmt.chmap.iter().map(|c| 1u64 << (*c).clamp(0, 63)).sum();
-        unsafe {
-            let mut layout: ff::ffi::AVChannelLayout = std::mem::zeroed();
-            if ff::ffi::av_channel_layout_from_mask(&mut layout, mask) == 0 {
-                let mut buf = [0 as std::ffi::c_char; 64];
-                let n = ff::ffi::av_channel_layout_describe(&layout, buf.as_mut_ptr(), buf.len());
-                ff::ffi::av_channel_layout_uninit(&mut layout);
-                if n > 0 {
-                    let name = std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
-                    // FFmpeg's bare channel lists ("FL+FR+...") say less than a count does.
-                    if !name.contains('+') && !name.contains("channels") {
-                        return match name.as_str() {
-                            "mono" => "1.0".into(),
-                            "stereo" => "2.0".into(),
-                            "quad" => "4.0 (quad)".into(),
-                            _ => name,
-                        };
-                    }
-                }
-            }
+/// Show the channel count when the speakers are unknown or ambiguous.
+fn layout_name(fmt: &PcmFormat) -> String {
+    if fmt.chmap.len() == fmt.channels as usize {
+        if let Some(name) = speakers::name(&fmt.chmap) {
+            return name.into();
         }
     }
-    format!("{ch} ch")
+    format!("{} ch", fmt.channels)
 }
 
 fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) -> Result<()> {
@@ -764,6 +745,19 @@ mod tests {
 
     fn pcm(bits: u8, chmap: &[i32]) -> PcmFormat {
         PcmFormat { rate: 48_000, channels: chmap.len() as u16, bits, chmap: chmap.to_vec(), spdif: None }
+    }
+
+    #[test]
+    fn layout_names_and_unknown_speakers() {
+        assert_eq!(layout_name(&pcm(24, &[2, 0, 1])), "3.0");
+        assert_eq!(layout_name(&pcm(24, &[0, 1, 4, 5])), "4.0 (quad)");
+        assert_eq!(layout_name(&pcm(24, &[0, 1, 2, 3, 9, 10])), "5.1(side)");
+        for ids in [[-1, -1], [1, 1], [63, 63], [2, 64]] {
+            let f = pcm(24, &ids);
+            assert_eq!(layout_name(&f), "2 ch");
+            let m = WavMix::new(&f, WavSpec { max_rate: 48000, bits: 24, channels: 2 });
+            assert_eq!((m.mask, m.perm), (0, Some(vec![Some(0), Some(1)])));
+        }
     }
 
     #[test]

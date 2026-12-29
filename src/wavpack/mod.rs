@@ -245,8 +245,7 @@ impl Block {
         }
         // Channels beyond those the mask names have no speaker: -1, as FFmpeg's WAV reader
         // gives them.
-        let named = (0..32).filter(|i| mask >> i & 1 != 0);
-        let chmap = named.chain(std::iter::repeat(-1)).take(channels).collect();
+        let chmap = crate::speakers::order(mask.into(), channels);
         // DSD is counted in bytes per channel, including for the playlist's bit depth.
         let bits = if is_dsd { 8 } else { ((h.flags & 3) + 1) as u8 * 8 };
         Ok(Some(PcmFormat { rate, channels: channels as u16, bits, chmap, spdif: None }))

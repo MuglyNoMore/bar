@@ -9,6 +9,7 @@ mod bench;
 mod bluray;
 mod columns;
 mod config;
+mod speakers;
 mod convert;
 mod crew;
 mod cue;

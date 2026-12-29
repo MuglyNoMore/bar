@@ -120,9 +120,7 @@ impl Dsd {
             // SAFETY: the parameters are the open file's.
             let (rate, chmap) = unsafe {
                 let p = par.as_ptr();
-                let layout = &(*p).ch_layout;
-                let ids = (0..layout.nb_channels as u32).map(|i| ff::ffi::av_channel_layout_channel_from_index(layout, i) as i32);
-                ((*p).sample_rate as u32, ids.collect::<Vec<_>>())
+                ((*p).sample_rate as u32, crate::speakers::codec_order(&(*p).ch_layout))
             };
             if chmap.is_empty() || how == How::Dst && chmap.len() > 6 {
                 return Ok(None);

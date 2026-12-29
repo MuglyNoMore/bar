@@ -5,6 +5,7 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use anyhow::{bail, Context, Result};
+use crate::speakers::{codec_layout, codec_order};
 use ffmpeg_next::ffi;
 use std::ffi::CString;
 use std::io::Write;
@@ -51,29 +52,6 @@ fn check(code: i32, what: &str) -> Result<i32> {
         bail!("{what}: {}", ffmpeg_next::Error::from(code));
     }
     Ok(code)
-}
-
-/// A channel layout that frees itself.
-struct Layout(ffi::AVChannelLayout);
-
-impl Layout {
-    /// The channels of a WAV channel mask, or FFmpeg's usual layout for the count when the
-    /// mask is 0 or doesn't have that many.
-    fn new(channels: usize, mask: u32) -> Self {
-        unsafe {
-            let mut l: ffi::AVChannelLayout = std::mem::zeroed();
-            if mask.count_ones() as usize != channels || ffi::av_channel_layout_from_mask(&mut l, mask as u64) < 0 {
-                ffi::av_channel_layout_default(&mut l, channels as i32);
-            }
-            Layout(l)
-        }
-    }
-}
-
-impl Drop for Layout {
-    fn drop(&mut self) {
-        unsafe { ffi::av_channel_layout_uninit(&mut self.0) }
-    }
 }
 
 /// An encoder taking interleaved samples left-justified in i32, as the converter's pump gives them.
@@ -158,19 +136,20 @@ impl<'a> Encoder<'a> {
         if codec.is_null() {
             bail!("the FFmpeg installed here has no {} encoder", spec.encoder().to_string_lossy());
         }
-        let given = Layout::new(self.channels, mask);
-        let usual = Layout::new(self.channels, 0);
+        let given = codec_layout(self.channels, mask);
+        let usual = codec_layout(self.channels, 0);
         // The channels as they are; an encoder that hasn't that layout gets FFmpeg's usual one
         // for the count, and the audio is remixed to it.
         let mut failure = 0;
-        for layout in [&given, &usual] {
+        for layout in [given, usual] {
             let ctx = ffi::avcodec_alloc_context3(codec);
             if ctx.is_null() {
                 bail!("FFmpeg: out of memory");
             }
             (*ctx).sample_rate = rate as i32;
             (*ctx).time_base = ffi::AVRational { num: 1, den: rate as i32 };
-            ffi::av_channel_layout_copy(&mut (*ctx).ch_layout, &layout.0);
+            // Both candidates contain only a mask, with no owned map.
+            (*ctx).ch_layout = layout;
             match spec {
                 Spec::Mp3Cbr(kbps) => {
                     (*ctx).sample_fmt = ffi::AVSampleFormat::AV_SAMPLE_FMT_S32P;
@@ -205,7 +184,7 @@ impl<'a> Encoder<'a> {
         if !matches!((*ctx).sample_fmt, AV_SAMPLE_FMT_S32P | AV_SAMPLE_FMT_FLTP) {
             bail!("unsupported encoder sample format");
         }
-        self.remix = encoder_mix(&given.0, &(*ctx).ch_layout, self.channels)?;
+        self.remix = encoder_mix(&given, &(*ctx).ch_layout, self.channels)?;
         self.size = if (*ctx).frame_size > 0 { (*ctx).frame_size as usize } else { 1152 };
         self.frame = ffi::av_frame_alloc();
         self.pkt = ffi::av_packet_alloc();
@@ -215,16 +194,16 @@ impl<'a> Encoder<'a> {
         (*self.frame).format = (*ctx).sample_fmt as i32;
         (*self.frame).sample_rate = rate as i32;
         (*self.frame).nb_samples = self.size as i32;
-        ffi::av_channel_layout_copy(&mut (*self.frame).ch_layout, &(*ctx).ch_layout);
+        check(ffi::av_channel_layout_copy(&mut (*self.frame).ch_layout, &(*ctx).ch_layout), "copy encoder layout")?;
         check(ffi::av_frame_get_buffer(self.frame, 0), "FFmpeg: out of memory")?;
         Ok(())
     }
 
     #[cfg(all(test, not(any(windows, target_os = "android"))))]
-    unsafe fn setup_swr(&mut self, given: &Layout, rate: u32) -> Result<()> {
+    unsafe fn setup_swr(&mut self, given: &ffi::AVChannelLayout, rate: u32) -> Result<()> {
         let ctx = self.ctx;
         check(
-            ffi::swr_alloc_set_opts2(&mut self.swr, &(*ctx).ch_layout, (*ctx).sample_fmt, rate as i32, &given.0, ffi::AVSampleFormat::AV_SAMPLE_FMT_S32, rate as i32, 0, null_mut()),
+            ffi::swr_alloc_set_opts2(&mut self.swr, &(*ctx).ch_layout, (*ctx).sample_fmt, rate as i32, given, ffi::AVSampleFormat::AV_SAMPLE_FMT_S32, rate as i32, 0, null_mut()),
             "set up the encoder's input",
         )?;
         check(ffi::swr_init(self.swr), "set up the encoder's input")?;
@@ -351,17 +330,16 @@ impl<'a> Encoder<'a> {
 
 /// Use the same speaker mapping as the converter if an encoder only accepts
 /// the standard layout for this channel count.
-fn encoder_mix(input: &ffi::AVChannelLayout, output: &ffi::AVChannelLayout, channels: usize) -> Result<Option<Vec<Vec<f64>>>> {
+/// Both layouts must be live, including any custom channel maps.
+unsafe fn encoder_mix(input: &ffi::AVChannelLayout, output: &ffi::AVChannelLayout, channels: usize) -> Result<Option<Vec<Vec<f64>>>> {
     if channels == 0 || input.nb_channels as usize != channels || output.nb_channels as usize != channels {
         bail!("unexpected encoder channel count");
     }
-    // SAFETY: both layouts are live for this call and the indices are in bounds.
-    unsafe {
-        if ffi::av_channel_layout_compare(input, output) == 0 { return Ok(None); }
-        let ids = |l: &ffi::AVChannelLayout| (0..channels as u32)
-            .map(|i| ffi::av_channel_layout_channel_from_index(l, i) as i32).collect::<Vec<_>>();
-        Ok(Some(crate::convert::matrix(&ids(input), &ids(output))))
+    if input.order == ffi::AVChannelOrder::AV_CHANNEL_ORDER_NATIVE && output.order == input.order && input.u.mask == output.u.mask {
+        return Ok(None);
     }
+    let (source, target) = (codec_order(input), codec_order(output));
+    Ok((source != target).then(|| crate::convert::matrix(&source, &target)))
 }
 
 /// Each channel needs one writable, aligned plane with room for samples.len() / channels elements.
@@ -398,11 +376,14 @@ mod tests {
 
     #[test]
     fn fallback_encoder_layout_maps_sides_to_backs() {
-        let sides = Layout::new(6, 0x60f);
-        let backs = Layout::new(6, 0x3f);
-        assert!(encoder_mix(&sides.0, &sides.0, 6).unwrap().is_none());
-        assert!(encoder_mix(&sides.0, &backs.0, 2).is_err());
-        let weights = encoder_mix(&sides.0, &backs.0, 6).unwrap().unwrap();
+        let sides = codec_layout(6, 0x60f);
+        let backs = codec_layout(6, 0x3f);
+        // SAFETY: the layouts have no external storage.
+        let weights = unsafe {
+            assert!(encoder_mix(&sides, &sides, 6).unwrap().is_none());
+            assert!(encoder_mix(&sides, &backs, 2).is_err());
+            encoder_mix(&sides, &backs, 6).unwrap().unwrap()
+        };
         let mut samples = vec![1, 2, 3, 4, 5, 6];
         crate::mlpsrc::remix(&mut samples, 0, 6, &weights);
         assert_eq!(samples, [1, 2, 3, 4, 5, 6]);
@@ -426,7 +407,7 @@ mod tests {
                 let mut enc = Encoder::to_stream(spec, channels, mask, 48000, &mut bytes).unwrap();
                 assert!(enc.swr.is_null());
                 if reference {
-                    unsafe { enc.setup_swr(&Layout::new(channels, mask), 48000).unwrap() };
+                    unsafe { enc.setup_swr(&codec_layout(channels, mask), 48000).unwrap() };
                 }
                 // Blocks cross packet boundaries and leave a partial final frame.
                 for part in samples.chunks(1511 * channels) {

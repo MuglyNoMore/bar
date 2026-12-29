@@ -298,7 +298,7 @@ impl Reader {
         if len == 0 || len % stride != 0 || frames.is_some_and(|n| n != len / stride) {
             return None;
         }
-        let chmap = if mask == 0 { vec![-1; channels as usize] } else { (0..32).filter(|i| mask & (1 << i) != 0).collect() };
+        let chmap = crate::speakers::order(mask.into(), channels as usize);
         let fmt = PcmFormat { channels, rate, bits: bits.clamp(16, 32) as u8, chmap, spdif: None };
         let mut file = f.into_inner();
         let check_bursts = wav && matches!(sample, Sample::I16Le);
