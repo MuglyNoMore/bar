@@ -111,9 +111,11 @@ rm -f "$OUT/lib/.ffmpeg-with"
 fi
 
 # FFmpeg's native Opus decoder requires libswresample. Link libopus instead.
+# Its assertions name the source files too.
 if [ "$(cat "$OUT/lib/.opus-version" 2>/dev/null)" != "$OPUS" ] || [ ! -f "$OUT/lib/libopus.a" ]; then
 cmake -S "$DEPS/src/$OPUS" -B "$BUILD/$OPUS" -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-$API -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_FLAGS="-fmacro-prefix-map=$DEPS/src/=" \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX="$OUT"
 cmake --build "$BUILD/$OPUS" -j"$JOBS"
 cmake --install "$BUILD/$OPUS"
