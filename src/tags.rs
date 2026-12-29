@@ -123,7 +123,7 @@ fn read_fields(path: &str, count_pictures: bool) -> Result<(Fields, usize)> {
         (w.text(true), w.pictures().count())
     } else if let Some(p) = crate::pcm::Reader::probe(path) {
         (p.tags, 0)
-    } else if let Some(d) = id3_info(path, count_pictures) {
+    } else if let Some(d) = native_tags(path, count_pictures) {
         (d.text, d.pictures.len())
     } else {
         fallback_wv = ext(path) == "wv";
@@ -426,21 +426,26 @@ impl WavPackInfo {
     }
 }
 
-pub(crate) struct Id3Info {
+pub(crate) struct TagInfo {
     pub text: Vec<(String, String)>,
     pictures: Vec<lofty::picture::Picture>,
 }
 
-pub(crate) fn dsd_info(path: &str, pictures: bool) -> Option<(crate::dsdfile::Reader, Id3Info)> {
+pub(crate) fn dsd_info(path: &str, pictures: bool) -> Option<(crate::dsdfile::Reader, TagInfo)> {
     let (reader, bytes) = crate::dsdfile::Reader::probe(path)?;
     Some((reader, id3_fields(edit::parse_id3(bytes, pictures).ok()?)))
 }
 
-fn id3_info(path: &str, pictures: bool) -> Option<Id3Info> {
-    use lofty::tag::Accessor;
-    if !path.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case("mp3")) {
-        return dsd_info(path, pictures).map(|(_, tags)| tags);
+fn native_tags(path: &str, pictures: bool) -> Option<TagInfo> {
+    match ext(path).as_str() {
+        "ogg" | "oga" | "opus" | "spx" => ogg::info(path, pictures).ok(),
+        "mp3" => mp3_info(path, pictures),
+        _ => dsd_info(path, pictures).map(|(_, tags)| tags),
     }
+}
+
+fn mp3_info(path: &str, pictures: bool) -> Option<TagInfo> {
+    use lofty::tag::Accessor;
     let mut file = edit::read_mp3(path, pictures).ok()?;
     // Mixed APE/ID3 metadata still uses the demuxer's precedence rules.
     if file.ape().is_some() {
@@ -464,9 +469,9 @@ fn id3_info(path: &str, pictures: bool) -> Option<Id3Info> {
 
 /// Use the editor's frame names. The playlist probe expects the container
 /// names for track, disc and album artist.
-fn id3_fields(tag: lofty::id3::v2::Id3v2Tag) -> Id3Info {
+fn id3_fields(tag: lofty::id3::v2::Id3v2Tag) -> TagInfo {
     use lofty::id3::v2::Frame;
-    let mut info = Id3Info { text: Vec::new(), pictures: Vec::new() };
+    let mut info = TagInfo { text: Vec::new(), pictures: Vec::new() };
     if let Some(genres) = tag.genres() {
         info.text.push(("genre".into(), genres.collect::<Vec<_>>().join("; ")));
     }
@@ -641,7 +646,7 @@ pub fn has_picture(path: &str) -> bool {
     if let Some(w) = wavpack_info(path, true) {
         return w.pictures().next().is_some();
     }
-    if let Some(d) = id3_info(path, true) {
+    if let Some(d) = native_tags(path, true) {
         return !d.pictures.is_empty();
     }
     ff_input(path).is_some_and(|ictx| ictx.streams().any(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)))
@@ -704,7 +709,7 @@ pub fn embedded_cover(path: &str) -> Result<Option<(Vec<u8>, &'static str)>> {
     } else if let Some(w) = wavpack_info(path, true) {
         let Some((_, bytes)) = w.pictures().min_by_key(|(front, _)| !front) else { return Ok(None) };
         (bytes.to_vec(), String::new())
-    } else if let Some(d) = id3_info(path, true) {
+    } else if let Some(d) = native_tags(path, true) {
         let Some(pic) = d.pictures.into_iter().min_by_key(|p| p.pic_type() != lofty::picture::PictureType::CoverFront) else { return Ok(None) };
         let mime = pic.mime_type().map_or("", |m| m.as_str()).to_string();
         (pic.into_data(), mime)

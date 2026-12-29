@@ -286,10 +286,10 @@ pub fn info(path: &str) -> Result<Option<Info>> {
 /// Vorbis comments as barfoo reads tags from FFmpeg for other formats, so that a file says the
 /// same here as it would there: repeated ones joined with ';', empty ones and chapter marks left
 /// out, and FFmpeg's names for the fields that have one.
-fn named(comments: &[String]) -> Vec<(String, String)> {
+pub(crate) fn named(comments: &[impl AsRef<str>]) -> Vec<(String, String)> {
     let mut joined: Vec<(String, String)> = Vec::new();
     for c in comments {
-        let Some((k, v)) = c.split_once('=') else { continue };
+        let Some((k, v)) = c.as_ref().split_once('=') else { continue };
         let k = k.to_lowercase();
         let chapter = k.strip_prefix("chapter").is_some_and(|r| r.len() >= 3 && r.as_bytes()[..3].iter().all(u8::is_ascii_digit) && matches!(&r[3..], "" | "name"));
         if k.is_empty() || v.is_empty() || chapter {

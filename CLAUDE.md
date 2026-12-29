@@ -73,6 +73,7 @@ Write what is the case, without dates or history. Figures are for one thread.
 |---|---|---|
 | WAV and AIFF | PCM playback, seeking, basic tags ([src/pcm.rs](src/pcm.rs)) | Compressed or unsupported variants, richer tags |
 | FLAC | Decoder, encoder, tags ([src/flac](src/flac/mod.rs), [src/flacsrc.rs](src/flacsrc.rs)) | Takes Ogg, Matroska and MP4 apart |
+| Ogg | [Tags and pictures](src/tags/ogg.rs) for Vorbis, Opus, Speex and FLAC | Stream probes, packet input, lossy decoding and tag fallback |
 | WavPack | Integer PCM, lossless and hybrid, and DSD, both ways. Floating-point decoding. Native [probe](src/wavpack/mod.rs) and [APEv2 tags and covers](src/tags.rs) with Lofty | Fallback probes |
 | DSF and DFF | Playback, lossless conversion, seeking and probes ([src/dsdfile.rs](src/dsdfile.rs)). ID3v2 text and pictures via Lofty | Unsupported layouts and tag fallback |
 | DST | Decoder, for SACD and DFF ([src/dst.rs](src/dst.rs)) | Only with `BARFOO_FFMPEG_DST`, and beyond 6 channels |

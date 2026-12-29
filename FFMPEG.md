@@ -19,7 +19,11 @@ Android and Windows use FFmpeg’s libopus wrapper with floating-point output. B
 | Optimise or minimise file layout | The [native MP4 editor](src/tags/mp4.rs) relocates progressive files. Fragmented files, offset overflow and unsupported layouts use the remuxer. | [optimize](src/tags.rs#L557) |
 | Remove all tags and pictures | MP4 with track references (including chapters) or unsupported layouts. Simple files use the native editor. | [remove_all](src/tags.rs) |
 
-[Ogg editing](src/tags/edit.rs) uses Lofty for Vorbis, Opus and Speex. [FLAC in Ogg](src/tags/ogg.rs) uses Barfoo’s FLAC metadata editor and ogg_pager. All four support stripping fields and pictures without FFmpeg. Ordinary MP3 and MP4 tag writes use Lofty. For MP3 properties and artwork Barfoo reads ID3v2 and ID3v1 with Lofty through the virtual filesystem. Text-only reads skip pictures. APE tags, unsupported headers and parse failures use FFmpeg as a fallback. Playlist probes still use FFmpeg for MP3 stream parameters and the tags it returns with them. [MP3 tag removal](src/mp3fix.rs#L414) copies the audio region, including its Xing/LAME header. Tag reads can still need the libraries.
+[Ogg editing](src/tags/edit.rs) uses Lofty for Vorbis, Opus and Speex. [FLAC in Ogg](src/tags/ogg.rs) uses Barfoo’s FLAC metadata editor and ogg_pager. All four support stripping fields and pictures without FFmpeg.
+
+[Ogg metadata reads](src/tags/ogg.rs) use Barfoo’s virtual filesystem and verify the checksums and sequence of the header pages. Properties and cover lookup read Vorbis, Opus, Speex and Ogg FLAC comments, including legacy COVERART and FLAC picture blocks. Text-only reads skip image decoding. Unsupported headers, interleaved streams encountered in the headers, damaged pages, headers over 64 MiB and more than 4,096 fields fall back to FFmpeg. Playback and playlist probing still use FFmpeg for Ogg stream input.
+
+Ordinary MP3 and MP4 tag writes use Lofty. For MP3 properties and artwork Barfoo reads ID3v2 and ID3v1 with Lofty through the virtual filesystem. Text-only reads skip pictures. APE tags, unsupported headers and parse failures use FFmpeg as a fallback. Playlist probes still use FFmpeg for MP3 stream parameters and the tags it returns with them. [MP3 tag removal](src/mp3fix.rs#L414) copies the audio region, including its Xing/LAME header. Tag reads can still need the libraries.
 
 ## Linked libraries in the player and tools
 

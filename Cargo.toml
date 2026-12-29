@@ -16,6 +16,7 @@ serde_json = "1"
 mdns-sd = "0.13"
 lofty = "0.26.0"
 ogg_pager = "0.8"
+data-encoding = "2"
 roxmltree = "0.21.3"
 
 [target.'cfg(not(any(windows, target_os = "android")))'.dependencies]

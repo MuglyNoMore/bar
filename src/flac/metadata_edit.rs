@@ -815,6 +815,15 @@ fn find_marker<R: Read + Seek>(file: &mut R) -> Result<u64> {
 /// Parses the body of a comment block exactly: the vendor string and the comments, with no
 /// byte left over and no count that the block does not bear out.
 fn parse_comments(body: &[u8]) -> Result<(&[u8], Vec<&[u8]>)> {
+    let (vendor, comments, tail) = comment_fields(body, usize::MAX)?;
+    if !tail.is_empty() {
+        return Err(BAD_COMMENTS);
+    }
+    Ok((vendor, comments))
+}
+
+/// Ogg can append a framing bit or padding after the same comment fields.
+pub(crate) fn comment_fields(body: &[u8], limit: usize) -> Result<(&[u8], Vec<&[u8]>, &[u8])> {
     fn take<'a>(rest: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
         if rest.len() < n {
             return Err(BAD_COMMENTS);
@@ -832,7 +841,7 @@ fn parse_comments(body: &[u8]) -> Result<(&[u8], Vec<&[u8]>)> {
     let vendor = take(&mut rest, vendor_length)?;
     let count = length(&mut rest)?;
     // Each comment takes at least its four length bytes.
-    if count > rest.len() / 4 {
+    if count > limit || count > rest.len() / 4 {
         return Err(BAD_COMMENTS);
     }
     // Room is made as the comments turn up, not on the word of the count.
@@ -841,10 +850,7 @@ fn parse_comments(body: &[u8]) -> Result<(&[u8], Vec<&[u8]>)> {
         let n = length(&mut rest)?;
         comments.push(take(&mut rest, n)?);
     }
-    if !rest.is_empty() {
-        return Err(BAD_COMMENTS);
-    }
-    Ok((vendor, comments))
+    Ok((vendor, comments, rest))
 }
 
 fn header_length(header: &[u8; 4]) -> u32 {

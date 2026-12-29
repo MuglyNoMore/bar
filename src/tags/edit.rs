@@ -442,8 +442,8 @@ mod tests {
                 d[s..e].to_vec()
             };
             let before = audio(&path);
-            assert!(super::super::id3_info(&path, false).unwrap().pictures.is_empty());
-            assert_eq!(super::super::id3_info(&path, true).unwrap().pictures.len(), 2);
+            assert!(super::super::mp3_info(&path, false).unwrap().pictures.is_empty());
+            assert_eq!(super::super::mp3_info(&path, true).unwrap().pictures.len(), 2);
             assert_eq!(super::super::read_with_pictures(&path).unwrap().1, 2);
             assert_eq!(super::super::embedded_cover(&path).unwrap().unwrap().1, "png");
             let hidden = |p: &str| id3v2(&std::fs::read(p).unwrap()).unwrap().into_iter().filter(|f| matches!(f.id_str(), "UFID" | "POPM")).count();
@@ -475,17 +475,20 @@ mod tests {
             old[33..36].copy_from_slice(b"Who");
             d.extend(old);
             std::fs::write(&path, d).unwrap();
-            assert!(super::super::id3_info(&path, false).is_some());
+            assert!(super::super::mp3_info(&path, false).is_some());
             assert_eq!(get(&path, "title"), "Old");
             write(&path, &[("title", "New")]);
             assert_eq!((get(&path, "title").as_str(), get(&path, "artist").as_str()), ("New", "Who"));
         }
 
-        for (name, codec) in [("a.ogg", "libvorbis"), ("a.opus", "libopus"), ("b.ogg", "flac")] {
+        for (name, codec) in [("a.ogg", "libvorbis"), ("a.opus", "libopus"), ("b.ogg", "flac"), ("speech.oga", "libspeex")] {
             let cover = picture(lofty::picture::PictureType::CoverFront);
             let encoded = String::from_utf8(cover.as_flac_bytes(Default::default(), true)).unwrap();
             let comment = format!("METADATA_BLOCK_PICTURE={encoded}");
             let mut options = vec!["-c:a", codec, "-metadata", "title=Old", "-metadata", "TOTALTRACKS=12", "-metadata", "track=3", "-metadata", "ALBUM ARTIST=X"];
+            if codec == "libspeex" {
+                options.extend(["-ar", "32000", "-ac", "1"]);
+            }
             if codec == "flac" {
                 options.extend(["-metadata", &comment]);
             }
@@ -504,6 +507,17 @@ mod tests {
                 lofty::ogg::OggPictureStorage::insert_picture(&mut tag, picture(lofty::picture::PictureType::CoverFront), Some(Default::default())).unwrap();
                 tag.save_to_path(&path, WriteOptions::default()).unwrap();
             }
+            let native = super::super::ogg::info(&path, true).unwrap();
+            assert_eq!(native.pictures.len(), 1, "{name}");
+            assert!(super::super::ogg::info(&path, false).unwrap().pictures.is_empty());
+            let (input, idx) = crate::decode::open_input(&path).unwrap();
+            let stream = input.stream(idx).unwrap();
+            for (key, value) in stream.metadata().iter() {
+                if key.eq_ignore_ascii_case("encoder") { continue; }
+                let own = native.text.iter().find(|(k, _)| k.eq_ignore_ascii_case(key));
+                assert_eq!(own.map(|(_, v)| v.as_str()), Some(value), "{name}: {key}");
+            }
+            drop(input);
             write(&path, &[("title", "New"), ("totaltracks", "20"), ("album artist", "Y")]);
             assert_eq!(super::super::embedded_cover(&path).unwrap().unwrap().0, cover.data());
             assert_eq!((get(&path, "title").as_str(), get(&path, "totaltracks").as_str()), ("New", "20"), "{name}");
