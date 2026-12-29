@@ -22,6 +22,7 @@ macro_rules! compiled {
 mod dsd;
 mod encode;
 mod hybrid;
+mod float;
 mod search;
 mod shaping;
 mod specs;
@@ -377,6 +378,10 @@ fn decode_block(main: &Block, rest: Option<&Block>, out: &mut [i32], stride: usi
         "WavPack PCM checksum mismatch at sample {}",
         h.index
     );
+    if f & FLOAT != 0 {
+        let len = h.frames * stride - (stride - h.channels());
+        return float::restore(&mut out[..len], stride, n, f & FALSE_STEREO != 0, &fields);
+    }
     let shift = (f >> 13) & 31;
     let bits = ((f & 3) + 1) * 8;
     let info = if f & INT32 != 0 {
@@ -611,7 +616,9 @@ const SILENCE: u64 = 65_536;
 pub struct Decoder {
     file: File,
     pub fmt: PcmFormat,
+    /// For floats each word holds the IEEE 754 bits, including signed zeros.
     pub data: Vec<i32>,
+    pub is_float: bool,
     /// Whether the audio is DSD. It is then in `dsd`, not `data`: bytes of eight samples, the
     /// first in the highest bit, from each channel in turn. A frame is a byte from each, and
     /// `fmt.rate` counts those.
@@ -666,7 +673,7 @@ pub fn probe(file: &mut File) -> Option<(PcmFormat, f64)> {
 }
 
 impl Decoder {
-    /// None for what this decoder doesn't do (floating point, versions before 4).
+    /// None for what this decoder doesn't do (unsupported sample layouts).
     pub fn open(path: &str) -> Result<Option<Self>> {
         let mut file = File::open(path)?;
         let mut magic = [0; 4];
@@ -686,6 +693,7 @@ impl Decoder {
             fmt,
             data: Vec::new(),
             is_dsd: false,
+            is_float: false,
             dsd: Vec::new(),
             plain: Vec::new(),
             first: 0,
@@ -706,7 +714,7 @@ impl Decoder {
         // Whatever comes first says what the file is.
         let block = loop {
             let b = d.block()?.context("no WavPack audio")?;
-            if b.h.flags & FLOAT != 0 {
+            if b.h.flags & FLOAT != 0 && (b.h.flags & (DSD | INT32 | 3) != 3 || b.field(8).len() != 4) {
                 return Ok(None);
             }
             if b.h.frames != 0 && b.h.flags & FIRST != 0 {
@@ -717,6 +725,7 @@ impl Decoder {
         let Some(fmt) = block.format()? else { return Ok(None) };
         d.fmt = fmt;
         d.is_dsd = h.flags & DSD != 0;
+        d.is_float = h.flags & FLOAT != 0;
         d.hybrid = h.flags & HYBRID != 0 && !d.is_dsd;
         if d.hybrid {
             // One that doesn't belong to this file is as good as none.
@@ -936,7 +945,7 @@ impl Decoder {
                 "misaligned WavPack block"
             );
             ensure!(
-                h.flags & FLOAT == 0
+                (h.flags & FLOAT != 0) == self.is_float
                     && (h.flags & HYBRID != 0) == self.hybrid
                     && (h.flags & DSD != 0) == self.is_dsd
                     && (h.flags & 3) + 1 == self.storage,
@@ -1049,6 +1058,7 @@ pub struct StoredMd5 {
 pub enum Order {
     /// Little-endian PCM of this many bits.
     Pcm(u8),
+    Float,
     /// DSD as `Decoder::dsd` has it, which is a DFF's.
     Dff,
     /// DSD as in a DSF: blocks of 4096 bytes for each channel, zeros after the end, and the first
@@ -1062,7 +1072,7 @@ pub fn stored_md5(path: &str) -> Option<StoredMd5> {
     if !d.is_lossless() {
         return None;
     }
-    let mut order = if d.is_dsd { Order::Dff } else { Order::Pcm(d.storage as u8 * 8) };
+    let mut order = if d.is_dsd { Order::Dff } else if d.is_float { Order::Float } else { Order::Pcm(d.storage as u8 * 8) };
     let mut file = File::open(path).ok()?;
     let mut at = 0;
     while let Some(b) = Block::read(&mut file, at).ok()? {

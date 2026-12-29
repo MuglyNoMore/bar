@@ -951,3 +951,31 @@ fn chains() {
         }
     }
 }
+
+#[test]
+fn float_bit_patterns_and_seek() {
+    use std::process::Command;
+    if Command::new("wavpack").arg("--version").output().is_err() { return; }
+    let file = Fixture::new("float-bits");
+    let raw = file.0.with_extension("raw");
+    let mut values: Vec<u32> = (0..100000u32).map(|i| (i.wrapping_mul(1234567) as i32 as f32 / 2147483648.).to_bits()).collect();
+    values[..8].copy_from_slice(&[0, 1, 0x80000000, 0x807fffff, 0x7fc12345, 0xff800000, 0x7f800000, 0x00800000]);
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    fs::write(&raw, &bytes).unwrap();
+    let status = Command::new("wavpack").args(["-q", "-y", "-m", "--raw-pcm=48000,32f,2,le"]).arg(&raw).arg("-o").arg(&file.0).status().unwrap();
+    fs::remove_file(raw).unwrap();
+    assert!(status.success());
+    let mut d = file.open();
+    assert!(d.is_float);
+    let (decoded, damage) = all(&mut d);
+    assert_eq!(damage, 0);
+    assert!(decoded.iter().map(|&v| v as u32).eq(values.iter().copied()));
+    d.seek(0.5).unwrap();
+    assert!(d.read().unwrap());
+    assert_eq!(d.data[0] as u32, values[48000]);
+    let stored = super::stored_md5(file.0.to_str().unwrap()).unwrap();
+    assert_eq!(stored.order, super::Order::Float);
+    let mut hashing = crate::Hashing::wavpack(file.0.to_str().unwrap(), stored.order).unwrap();
+    hashing.fill(bytes.len()).unwrap();
+    assert!(hashing.bytes == bytes);
+}

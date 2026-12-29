@@ -696,7 +696,7 @@ impl Decoder {
         if path.to_ascii_lowercase().ends_with(".wv") {
             match crate::wavpack::Decoder::open(path)? {
                 Some(w) if w.is_dsd => packed_dsd = Some(Box::new(w)),
-                Some(w) => return Self::open_native(path, subtrack, max_rate, Source::WavPack(Box::new(w))),
+                Some(w) => return Self::open_native_with(path, subtrack, max_rate, Source::WavPack(Box::new(w)), output.unwrap_or_default().pcm),
                 None => {}
             }
         }
@@ -1094,6 +1094,7 @@ impl Decoder {
         d.fmt = max_rate.map_or(source.clone(), |m| source.limited(m));
         let floating = match &d.src {
             Source::Pcm(p) => p.float_bits(),
+            Source::WavPack(w) if w.is_float => Some(32),
             _ => None,
         };
         let high = floating.is_some() && source.rate >= 352800 && pcm.rate == 0;
@@ -1433,7 +1434,20 @@ impl Decoder {
                 Some((p.at(), &mut p.data))
             }
             Source::Flac(f) => Some((f.at(), &mut f.data)),
-            Source::WavPack(w) => Some((w.at(), &mut w.data)),
+            Source::WavPack(w) => {
+                if w.is_float {
+                    if let Some(r) = self.resampler.as_mut() {
+                        if std::mem::take(&mut self.resync) { self.pos = w.at(); }
+                        // SAFETY: each complete i32 word contains one native-endian IEEE sample.
+                        let bytes = unsafe { std::slice::from_raw_parts(w.data.as_ptr().cast(), w.data.len() * 4) };
+                        return r.run_float(bytes, 32);
+                    }
+                    for v in &mut w.data {
+                        *v = (f32::from_bits(*v as u32) as f64 * 2147483648.) as i32;
+                    }
+                }
+                Some((w.at(), &mut w.data))
+            }
             Source::Mlp(m) => Some((m.at(), &mut m.data)),
             Source::Dts(s) => Some((s.at(), &mut s.data)),
             _ => None,

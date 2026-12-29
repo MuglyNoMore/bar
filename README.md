@@ -210,12 +210,12 @@ cargo build --release --no-default-features
 ```
 
 barfoo has its own codecs, in Rust with assembly for x86-64 and ARM: FLAC and WavPack (PCM
-and DSD) both ways, and decoders for DST, MLP, TrueHD with Atmos, and DTS-HD Master
+and DSD) both ways, and decoders for floating-point WavPack, DST, MLP, TrueHD with Atmos, and DTS-HD Master
 Audio. Barfoo reads DSF, DFF and uncompressed WAV and AIFF directly. It uses Lofty for
 embedded ID3v2 tags and artwork in DSF and DFF files. Its DSD filter
 produces one PCM sample per byte. Barfoo uses libsoxr for sample rate changes. The default 28-bit Very High Quality setting controls
 filter precision independently of the output bit depth. FFmpeg's libraries handle other formats
-including floating-point WavPack, and encode MP3 and AAC. Barfoo links [three FFmpeg libraries](FFMPEG.md) directly. FFmpeg itself can load libswresample for Opus. The
+and encode MP3 and AAC. Barfoo links [three FFmpeg libraries](FFMPEG.md) directly. FFmpeg itself can load libswresample for Opus. The
 `ffmpeg` program is only used to prepare some test and benchmark files. Online lookups use `curl`.
 
 ### Windows

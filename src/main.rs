@@ -610,8 +610,8 @@ fn play(paths: Vec<PathBuf>) {
 /// Where the samples to hash come from.
 enum Samples {
     Pcm(Box<decode::Decoder>),
-    /// DSD in WavPack. `held`: a DSF's blocks not full yet, still by channels in turn.
-    Dsd { file: Box<wavpack::Decoder>, order: wavpack::Order, held: Vec<u8> },
+    /// Raw float or DSD in WavPack. `held`: a DSF's blocks not full yet, still by channels in turn.
+    WavPack { file: Box<wavpack::Decoder>, order: wavpack::Order, held: Vec<u8> },
 }
 
 /// A track's PCM as little-endian bytes, or its DSD, being hashed.
@@ -633,20 +633,27 @@ impl Hashing {
         Ok(Self { src: Samples::Pcm(Box::new(dec)), fmt, md5: flac::Md5::new(), bytes: Vec::new(), ended: false })
     }
 
-    /// For DSD in WavPack, hashed in the order that the file's own MD5 has it.
-    fn dsd(path: &str, order: wavpack::Order) -> anyhow::Result<Self> {
+    /// Hash WavPack floats and DSD before conversion to integer PCM.
+    fn wavpack(path: &str, order: wavpack::Order) -> anyhow::Result<Self> {
         let file = Box::new(wavpack::Decoder::open(path)?.ok_or_else(|| anyhow::anyhow!("not WavPack"))?);
-        let fmt = decode::PcmFormat { rate: file.fmt.rate * 8, ..file.fmt.clone() };
-        Ok(Self { src: Samples::Dsd { file, order, held: Vec::new() }, fmt, md5: flac::Md5::new(), bytes: Vec::new(), ended: false })
+        let mut fmt = file.fmt.clone();
+        if file.is_dsd { fmt.rate *= 8; }
+        Ok(Self { src: Samples::WavPack { file, order, held: Vec::new() }, fmt, md5: flac::Md5::new(), bytes: Vec::new(), ended: false })
     }
 
     /// Decodes until `least` bytes are waiting, or to the end.
     fn fill(&mut self, least: usize) -> anyhow::Result<()> {
         let dec = match &mut self.src {
             Samples::Pcm(dec) => dec,
-            Samples::Dsd { file, order, held } => {
+            Samples::WavPack { file, order, held } => {
                 while !self.ended && self.bytes.len() < least {
                     self.ended = !file.read()?;
+                    if *order == wavpack::Order::Float {
+                        if !self.ended {
+                            self.bytes.extend(file.data.iter().flat_map(|v| v.to_le_bytes()));
+                        }
+                        continue;
+                    }
                     let dsd = if self.ended { &[][..] } else { &file.dsd };
                     let wavpack::Order::Dsf { msb } = *order else {
                         self.bytes.extend_from_slice(dsd);
@@ -734,7 +741,7 @@ fn pcm_md5s(files: impl Iterator<Item = (String, Stored)>, mut done: impl FnMut(
             let Some((path, with)) = files.next() else { break };
             read_ahead(&path);
             let hashing = match with.1 {
-                Some(order) => Hashing::dsd(&path, order),
+                Some(order) => Hashing::wavpack(&path, order),
                 None => Hashing::new(&track::Track { path: path.clone(), ..Default::default() }),
             };
             let file = match hashing {
