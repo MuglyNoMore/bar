@@ -20,10 +20,18 @@ if ([version]$version -lt [version]'9.1') { throw "vcpkg's FFmpeg is $version, a
 
 $root = "$vcpkg\barfoo"
 $overlay = "$root\overlay-ports"
-# Remove the old overlay that added the unused Blu-ray protocol to FFmpeg.
+# Restrict the stock port to audio decoding and local file access.
 $port = "$overlay\ffmpeg"
 if (Test-Path $port) { Remove-Item -Recurse -Force $port }
 New-Item -ItemType Directory -Force $overlay | Out-Null
+Copy-Item -Recurse "$vcpkg\ports\ffmpeg" $port
+$audio = (Get-Content "$PSScriptRoot\..\tools\ffmpeg-audio.txt") -join ','
+$options = "--disable-network --disable-protocols --enable-protocol=file --disable-decoders --enable-decoder=$audio"
+$template = "$port\build.sh.in"
+$text = Get-Content -Raw $template
+if (-not $text.Contains('@CONFIGURE_OPTIONS@')) { throw 'Check updated FFmpeg port configure options.' }
+[IO.File]::WriteAllText((Get-Item $template).FullName, $text.Replace('@CONFIGURE_OPTIONS@', "@CONFIGURE_OPTIONS@ $options"))
+$stamp = "$root\ffmpeg-options"
 # Copied as well: used from here, vcpkg's records would name this folder.
 $lame = "$overlay\mp3lame"
 if (Test-Path $lame) { Remove-Item -Recurse -Force $lame }
@@ -36,7 +44,8 @@ $oldFeatures = $false
 if (Test-Path "$root\vcpkg\status") {
     $installed = & "$vcpkg\vcpkg.exe" list ffmpeg --classic --x-install-root $root
     if ($LASTEXITCODE -ne 0) { throw "vcpkg failed ($LASTEXITCODE)" }
-    $oldFeatures = $installed -match "^ffmpeg\[(bluray|soxr)\]:$triplet\s"
+    $changed = !(Test-Path $stamp) -or (Get-Content -Raw $stamp) -ne $options
+    $oldFeatures = ($changed -and ($installed -match "^ffmpeg:$triplet\s")) -or $installed -match "^ffmpeg\[(bluray|soxr)\]:$triplet\s"
 }
 $tools = "$root\$triplet\tools\ffmpeg\ffmpeg.exe"
 $header = "$root\$triplet\include\libavutil\ffversion.h"
@@ -53,4 +62,5 @@ if (-not $DaemonOnly) { $packages += 'gtk', 'pkgconf' }
     --triplet $triplet --host-triplet $triplet --classic `
     --overlay-ports $overlay --x-install-root $root --recurse
 if ($LASTEXITCODE -ne 0) { throw "vcpkg failed ($LASTEXITCODE)" }
+Set-Content -NoNewline -Path $stamp -Value $options
 Write-Output "The libraries are in $root\$triplet"

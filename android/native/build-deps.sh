@@ -24,7 +24,11 @@ SOXR=soxr-0.1.3-Source
 LAME=lame-4.1
 # What FFmpeg is and is built with: a change rebuilds it, and so does a new LAME. For a new version
 # of one of the others, delete its library in $OUT/lib first.
-FFMPEG_WITH="$FFMPEG $LAME aac mp4 ogg static-swr"
+# Keep container demuxers and parsers for audio in video files. Network shares
+# arrive through Barfoo's own AVIO callbacks.
+AUDIO=$(tr -d '\r' < "$(dirname "$0")/../../tools/ffmpeg-audio.txt" | paste -sd, -)
+test -n "$AUDIO" || exit 1
+FFMPEG_WITH="$FFMPEG $LAME aac mp4 ogg static-swr file $AUDIO"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in
@@ -119,7 +123,8 @@ PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" PKG_CONFIG_PATH= \
     --cc=$CC --cxx=$CC++ --ar=llvm-ar --nm=llvm-nm \
     --ranlib=llvm-ranlib --strip=llvm-strip \
     --enable-shared --disable-static --enable-pic $ASM \
-    --disable-programs --disable-doc --disable-network \
+    --disable-programs --disable-doc --disable-network --disable-protocols \
+    --disable-decoders --enable-decoder="$AUDIO" \
     --disable-encoders --disable-muxers --enable-muxer=spdif \
     --enable-libmp3lame --enable-encoder=libmp3lame --enable-encoder=aac \
     --enable-muxer=mp3 --enable-muxer=ipod --enable-muxer=mp4 --enable-muxer=ogg --enable-protocol=file \
