@@ -326,22 +326,32 @@ impl Reader {
         Self::open(path, true)
     }
 
-    pub fn playback(path: &str, max_rate: Option<u32>) -> Option<Self> {
-        Self::open(path, false).filter(|p| !p.needs_float_resampling(max_rate))
+    pub fn playback(path: &str) -> Option<Self> {
+        Self::open(path, false)
     }
 
-    pub fn local(path: &str, options: crate::config::Resampling) -> Option<Self> {
-        if options.rate == 0 { return Self::playback(path, None); }
-        Self::open(path, false).filter(|p| !p.is_float() || options.output_rate(p.fmt.rate) == p.fmt.rate)
+    pub fn float_bits(&self) -> Option<u8> {
+        match self.sample {
+            Sample::F32Le | Sample::F32Be => Some(32),
+            Sample::F64Le | Sample::F64Be => Some(64),
+            _ => None,
+        }
     }
 
-    // A rate change must see the original float samples before integer conversion.
-    fn needs_float_resampling(&self, max_rate: Option<u32>) -> bool {
-        self.is_float() && (self.fmt.rate >= 352800 || max_rate.is_some_and(|max| self.fmt.rate > max))
+    // Keep floating-point samples intact until after filtering, including
+    // values above full scale. The next read replaces the whole byte buffer.
+    pub fn filtered(&mut self, r: &mut crate::decode::Resampler) -> anyhow::Result<Vec<i32>> {
+        let big = matches!(self.sample, Sample::F32Be | Sample::F64Be);
+        if big != cfg!(target_endian = "big") {
+            for value in self.bytes.chunks_exact_mut(self.bits as usize / 8) {
+                value.reverse();
+            }
+        }
+        r.run_float(&self.bytes, self.bits)
     }
 
-    fn is_float(&self) -> bool {
-        matches!(self.sample, Sample::F32Le | Sample::F32Be | Sample::F64Le | Sample::F64Be)
+    pub fn unpack(&mut self) {
+        self.data = self.sample.unpack(&self.bytes);
     }
 
     pub fn codec(&self) -> &'static str {
@@ -364,7 +374,6 @@ impl Reader {
             self.file.read_exact(&mut self.bytes)?;
         }
         self.at = self.next as f64 / self.fmt.rate as f64;
-        self.data = self.sample.unpack(&self.bytes);
         self.next += self.bytes.len() as u64 / self.stride;
         Ok(true)
     }

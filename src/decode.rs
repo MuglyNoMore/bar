@@ -217,6 +217,14 @@ impl Resampler {
         unsafe { self.run_planes(&samples.as_ptr().cast(), samples.len() / self.ch) }
     }
 
+    pub(crate) fn run_float(&mut self, bytes: &[u8], bits: u8) -> Result<Vec<i32>> {
+        ensure!(matches!((bits, self.format), (32, Sample::F32(Type::Packed)) | (64, Sample::F64(Type::Packed))), "invalid float format");
+        let stride = self.ch * usize::from(bits / 8);
+        ensure!(stride != 0 && bytes.len() % stride == 0, "incomplete float frame");
+        // SAFETY: run_planes accepts unaligned, native-endian packed samples.
+        unsafe { self.run_planes(&bytes.as_ptr(), bytes.len() / stride) }
+    }
+
     unsafe fn run_planes(&mut self, input: *const *const u8, n: usize) -> Result<Vec<i32>> {
         use std::borrow::Cow;
         // SAFETY: input points to n frames in the sample format given at construction.
@@ -535,7 +543,7 @@ impl Decoder {
     pub fn open_for_conversion(path: &str, subtrack: u32, precision: u8) -> Result<Self> {
         let pcm = crate::config::Resampling { precision, ..Default::default() };
         let output = Output { pcm, ..Default::default() };
-        Self::open_from(path, subtrack, None, Some(output), true, crate::pcm::Reader::playback(path, None), None)
+        Self::open_from(path, subtrack, None, Some(output), true, crate::pcm::Reader::playback(path), None)
     }
 
     /// Like `open`, for DSD: resampled only once, from the rate of the DSD filter (352.8 kHz for DSD64) to
@@ -562,14 +570,14 @@ impl Decoder {
     /// stream. With false the PCM is delivered untouched (a receiver fed bit-perfect PCM over
     /// HDMI can decode the DTS itself, and checksums need the raw samples).
     pub fn open_opts(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool) -> Result<Self> {
-        Self::open_from(path, subtrack, max_rate, None, unwrap_dts, crate::pcm::Reader::playback(path, max_rate), None)
+        Self::open_from(path, subtrack, max_rate, None, unwrap_dts, crate::pcm::Reader::playback(path), None)
     }
 
     /// The file may already be open from checking whether the sink takes its bitstream.
     fn open_from(path: &str, subtrack: u32, max_rate: Option<u32>, output: Option<Output>, unwrap_dts: bool,
                  pcm: Option<crate::pcm::Reader>, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
         let decoder = match pcm {
-            Some(p) => Self::open_native(path, subtrack, max_rate, Source::Pcm(Box::new(p))),
+            Some(p) => Self::open_native_with(path, subtrack, max_rate, Source::Pcm(Box::new(p)), output.unwrap_or_default().pcm),
             None => Self::open_plain(path, subtrack, max_rate, output, input),
         };
         decoder
@@ -1032,6 +1040,10 @@ impl Decoder {
 
     /// The native decoders deliver interleaved, left-justified PCM.
     fn open_native(path: &str, subtrack: u32, max_rate: Option<u32>, src: Source) -> Result<Self> {
+        Self::open_native_with(path, subtrack, max_rate, src, Default::default())
+    }
+
+    fn open_native_with(path: &str, subtrack: u32, max_rate: Option<u32>, src: Source, pcm: crate::config::Resampling) -> Result<Self> {
         let (codec, fmt) = match &src {
             Source::Pcm(p) => (p.codec(), p.fmt.clone()),
             Source::Flac(f) => ("flac", f.fmt.clone()),
@@ -1080,10 +1092,26 @@ impl Decoder {
             d.codec = m.codec().to_string();
         }
         d.fmt = max_rate.map_or(source.clone(), |m| source.limited(m));
+        let floating = match &d.src {
+            Source::Pcm(p) => p.float_bits(),
+            _ => None,
+        };
+        let high = floating.is_some() && source.rate >= 352800 && pcm.rate == 0;
+        if high {
+            let rate = dsd_pcm_rate(source.rate);
+            d.fmt.rate = max_rate.map_or(rate, |max| under(rate, max));
+        } else if floating.is_some() {
+            d.fmt.rate = pcm.output_rate(d.fmt.rate);
+        }
         if d.fmt.rate != source.rate {
+            d.fmt.bits = 24;
             // The resampler takes FFmpeg's frames: an empty one tells it the source's format.
-            let like = crate::flacsrc::frame(&[], source.channels, source.rate);
-            d.resampler = Some(unsafe { Resampler::new(like.as_ptr(), d.fmt.rate, 1.0, true, 28)? });
+            let mut like = crate::flacsrc::frame(&[], source.channels, source.rate);
+            if let Some(bits) = floating {
+                like.set_format(if bits == 64 { Sample::F64(Type::Packed) } else { Sample::F32(Type::Packed) });
+            }
+            let gain = if high { 10f64.powf(crate::config::DSD_GAIN_DB / 20.0) } else { 1.0 };
+            d.resampler = Some(unsafe { Resampler::new(like.as_ptr(), d.fmt.rate, gain, !high, pcm.precision)? });
         }
         let first = d.produce()?;
         d.pending.push_back(first);
@@ -1396,7 +1424,14 @@ impl Decoder {
     /// Turn the frame in `self.frame` into interleaved output samples.
     fn produce(&mut self) -> Result<Vec<i32>> {
         let native = match &mut self.src {
-            Source::Pcm(p) => Some((p.at(), &mut p.data)),
+            Source::Pcm(p) => {
+                if let Some(r) = self.resampler.as_mut().filter(|_| p.float_bits().is_some()) {
+                    if std::mem::take(&mut self.resync) { self.pos = p.at(); }
+                    return p.filtered(r);
+                }
+                p.unpack();
+                Some((p.at(), &mut p.data))
+            }
             Source::Flac(f) => Some((f.at(), &mut f.data)),
             Source::WavPack(w) => Some((w.at(), &mut w.data)),
             Source::Mlp(m) => Some((m.at(), &mut m.data)),
@@ -1778,7 +1813,7 @@ impl Stream {
     fn open_local(track: &Track, sink: &[String], output: Output) -> Result<Self> {
         let (path, subtrack) = (track.path.as_str(), track.subtrack);
         // Compressed WAVs still get their usual passthrough opportunity.
-        let pcm = crate::pcm::Reader::local(path, output.pcm);
+        let pcm = crate::pcm::Reader::playback(path);
         let passthrough = if pcm.is_some() || crate::dsdfile::candidate(path) || crate::flacsrc::is_flac(path) || path.to_ascii_lowercase().ends_with(".wv") {
             // Never a bitstream a receiver takes: no need to open it to see.
             Ok(crate::spdif::Tried::No(None))
@@ -2764,7 +2799,7 @@ mod tests {
     #[test]
     fn wav_falls_back_for_encoded_bursts_and_unknown_metadata() {
         let p = wav("bursts", 48_000, 2, &[0, 0, 0xf872u16 as i16, 0x4e1f]);
-        assert!(crate::pcm::Reader::playback(&p.to_string_lossy(), None).is_none());
+        assert!(crate::pcm::Reader::playback(&p.to_string_lossy()).is_none());
         std::fs::remove_file(p).unwrap();
         let p = wav("tagged", 48_000, 2, &[1, 2, 3, 4]);
         let mut bytes = crate::vfs::read(&p.to_string_lossy()).unwrap();
@@ -2773,7 +2808,7 @@ mod tests {
         bytes[4..8].copy_from_slice(&len.to_le_bytes());
         std::fs::write(&p, bytes).unwrap();
         assert!(crate::pcm::Reader::probe(&p.to_string_lossy()).is_none());
-        assert!(crate::pcm::Reader::playback(&p.to_string_lossy(), None).is_some());
+        assert!(crate::pcm::Reader::playback(&p.to_string_lossy()).is_some());
         std::fs::remove_file(p).unwrap();
     }
 
@@ -2827,6 +2862,31 @@ mod tests {
     }
 
     #[test]
+    fn aifc_double_is_filtered_before_clipping() {
+        init();
+        let p = std::env::temp_dir().join(format!("barfoo-filter-{}.aifc", std::process::id()));
+        let mut bytes = b"FORM\0\0\0\0AIFCCOMM\0\0\0\x18".to_vec();
+        bytes.extend([0, 1, 0, 0, 0x40, 0, 0, 64, 0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0]);
+        bytes.extend(b"fl64\0\0SSND\0\x02\0\x08");
+        bytes.extend([0; 8]);
+        // Alternating samples above full scale average to 0.5, or 0.25 if clipped first.
+        for _ in 0..8192 {
+            bytes.extend(1.5f64.to_be_bytes());
+            bytes.extend((-0.5f64).to_be_bytes());
+        }
+        let len = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&len.to_be_bytes());
+        std::fs::write(&p, bytes).unwrap();
+        let mut d = Decoder::open_limited(&p.to_string_lossy(), 0, Some(22050)).unwrap();
+        assert!(matches!(d.src, Source::Pcm(_)));
+        let data = rest(&mut d);
+        assert_eq!(data.len(), 8192);
+        assert!(data[4096].abs_diff(1 << 30) < 2048);
+        drop(d);
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
     fn local_float_pcm_filters_before_integer_conversion() {
         init();
         let p = std::env::temp_dir().join(format!("barfoo-local-float-{}.wav", std::process::id()));
@@ -2848,6 +2908,7 @@ mod tests {
             let pcm = crate::config::Resampling { rate: target, keep_lower: false, precision: 32 };
             let Stream::Pcm(mut d) = Stream::open_local(&track, &[], Output { pcm, ..Default::default() }).unwrap() else { panic!() };
             assert_eq!(d.fmt.rate, target);
+            assert!(matches!(d.src, Source::Pcm(_)));
             assert!(matches!(d.resampler.as_ref().unwrap().format, Sample::F32(_)));
             assert_eq!(rest(&mut d).len(), target as usize / 10);
         }
