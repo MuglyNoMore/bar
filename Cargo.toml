@@ -5,7 +5,7 @@ edition = "2021"
 description = "Bit-perfect audio player"
 
 [dependencies]
-ffmpeg-next = { version = "9.1", default-features = false, features = ["format", "software-resampling"] }
+ffmpeg-next = { version = "9.1", default-features = false, features = ["format"] }
 rusqlite = "0.40"
 gtk4 = { version = "0.11", features = ["v4_12"], optional = true }
 walkdir = "2"
@@ -18,7 +18,7 @@ lofty = "0.26.0"
 roxmltree = "0.21.3"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-# Optional desktop libsoxr, already used by many FFmpeg builds.
+# Load desktop libsoxr only when the rate changes.
 libloading = "0.8"
 
 [target.'cfg(not(any(windows, target_os = "android")))'.dependencies]
@@ -46,6 +46,10 @@ windows = { version = "0.101", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# Reference comparisons only. The shipped player has no libswresample calls.
+ffmpeg-next = { version = "9.1", default-features = false, features = ["software-resampling"] }
 
 [features]
 # Build with --no-default-features for a daemon-only binary that does not need GTK.

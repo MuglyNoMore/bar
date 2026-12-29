@@ -79,7 +79,9 @@ impl Drop for Layout {
 /// An encoder taking interleaved samples left-justified in i32, as the converter's pump gives them.
 pub struct Encoder<'a> {
     ctx: *mut ffi::AVCodecContext,
-    /// Only needed when the encoder changes the channel layout or sample format.
+    /// Only used when the encoder needs a different speaker layout.
+    remix: Option<Vec<Vec<f64>>>,
+    #[cfg(test)]
     swr: *mut ffi::SwrContext,
     frame: *mut ffi::AVFrame,
     pkt: *mut ffi::AVPacket,
@@ -142,7 +144,12 @@ impl<'a> Encoder<'a> {
     }
 
     fn empty(oc: *mut ffi::AVFormatContext, out: Option<&'a mut dyn Write>, channels: usize) -> Self {
-        Encoder { ctx: null_mut(), swr: null_mut(), frame: null_mut(), pkt: null_mut(), oc, out, channels, size: 0, pending: Vec::new(), sent: 0 }
+        Encoder {
+            ctx: null_mut(), remix: None, frame: null_mut(), pkt: null_mut(), oc, out, channels,
+            size: 0, pending: Vec::new(), sent: 0,
+            #[cfg(test)]
+            swr: null_mut(),
+        }
     }
 
     /// Open the encoder and what turns the pump's samples into its frames.
@@ -195,11 +202,10 @@ impl<'a> Encoder<'a> {
         }
         let ctx = self.ctx;
         use ffi::AVSampleFormat::{AV_SAMPLE_FMT_FLTP, AV_SAMPLE_FMT_S32P};
-        if ffi::av_channel_layout_compare(&given.0, &(*ctx).ch_layout) != 0
-            || !matches!((*ctx).sample_fmt, AV_SAMPLE_FMT_S32P | AV_SAMPLE_FMT_FLTP)
-        {
-            self.setup_swr(&given, rate)?;
+        if !matches!((*ctx).sample_fmt, AV_SAMPLE_FMT_S32P | AV_SAMPLE_FMT_FLTP) {
+            bail!("unsupported encoder sample format");
         }
+        self.remix = encoder_mix(&given.0, &(*ctx).ch_layout, self.channels)?;
         self.size = if (*ctx).frame_size > 0 { (*ctx).frame_size as usize } else { 1152 };
         self.frame = ffi::av_frame_alloc();
         self.pkt = ffi::av_packet_alloc();
@@ -214,6 +220,7 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     unsafe fn setup_swr(&mut self, given: &Layout, rate: u32) -> Result<()> {
         let ctx = self.ctx;
         check(
@@ -260,26 +267,40 @@ impl<'a> Encoder<'a> {
             check(ffi::av_frame_make_writable(self.frame), "FFmpeg: out of memory")?;
             (*self.frame).nb_samples = n;
             (*self.frame).pts = self.sent;
-            let planes = (*self.frame).extended_data;
-            if self.swr.is_null() {
-                // SAFETY: open verified the planar format and identical channel order.
-                // The writable frame holds self.size samples per channel.
-                match (*self.ctx).sample_fmt {
-                    ffi::AVSampleFormat::AV_SAMPLE_FMT_S32P => planar(samples, self.channels, planes, |v| v),
-                    ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP => planar(samples, self.channels, planes, |v| v as f32 / 2147483648.0),
-                    _ => unreachable!(),
-                }
-            } else {
-                let input = samples.as_ptr() as *const u8;
-                let got = check(ffi::swr_convert(self.swr, planes as _, n, &input as *const *const u8 as _, n), "prepare the encoder's input")?;
-                if got != n {
-                    bail!("the encoder's input came out short");
-                }
-            }
+            self.prepare(samples)?;
             self.sent += n as i64;
             check(ffi::avcodec_send_frame(self.ctx, self.frame), "encode")?;
             self.drain()
         }
+    }
+
+    /// Fill the writable frame allocated by open, with at most self.size frames.
+    unsafe fn prepare(&mut self, samples: &[i32]) -> Result<()> {
+        let planes = (*self.frame).extended_data;
+        #[cfg(test)]
+        if !self.swr.is_null() {
+            let input = samples.as_ptr().cast::<u8>();
+            let n = (*self.frame).nb_samples;
+            let got = check(ffi::swr_convert(self.swr, planes as _, n, &input, n), "reference conversion")?;
+            if got != n { bail!("short reference conversion"); }
+            return Ok(());
+        }
+        let mut mixed;
+        let samples = if let Some(weights) = &self.remix {
+            mixed = samples.to_vec();
+            crate::mlpsrc::remix(&mut mixed, 0, self.channels, weights);
+            &mixed[..]
+        } else {
+            samples
+        };
+        // SAFETY: open checked the planar format and channel count. The frame
+        // has room for self.size elements in each aligned plane.
+        match (*self.ctx).sample_fmt {
+            ffi::AVSampleFormat::AV_SAMPLE_FMT_S32P => planar(samples, self.channels, planes, |v| v),
+            ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP => planar(samples, self.channels, planes, |v| v as f32 / 2147483648.0),
+            _ => unreachable!(),
+        }
+        Ok(())
     }
 
     /// Write the packets the encoder has ready.
@@ -328,6 +349,21 @@ impl<'a> Encoder<'a> {
     }
 }
 
+/// Use the same speaker mapping as the converter if an encoder only accepts
+/// the standard layout for this channel count.
+fn encoder_mix(input: &ffi::AVChannelLayout, output: &ffi::AVChannelLayout, channels: usize) -> Result<Option<Vec<Vec<f64>>>> {
+    if channels == 0 || input.nb_channels as usize != channels || output.nb_channels as usize != channels {
+        bail!("unexpected encoder channel count");
+    }
+    // SAFETY: both layouts are live for this call and the indices are in bounds.
+    unsafe {
+        if ffi::av_channel_layout_compare(input, output) == 0 { return Ok(None); }
+        let ids = |l: &ffi::AVChannelLayout| (0..channels as u32)
+            .map(|i| ffi::av_channel_layout_channel_from_index(l, i) as i32).collect::<Vec<_>>();
+        Ok(Some(crate::convert::matrix(&ids(input), &ids(output))))
+    }
+}
+
 /// Each channel needs one writable, aligned plane with room for samples.len() / channels elements.
 unsafe fn planar<T: Copy>(samples: &[i32], channels: usize, planes: *mut *mut u8, convert: impl Fn(i32) -> T) {
     for ch in 0..channels {
@@ -343,6 +379,7 @@ impl Drop for Encoder<'_> {
         unsafe {
             ffi::av_frame_free(&mut self.frame);
             ffi::av_packet_free(&mut self.pkt);
+            #[cfg(test)]
             if !self.swr.is_null() { ffi::swr_free(&mut self.swr); }
             ffi::avcodec_free_context(&mut self.ctx);
             if !self.oc.is_null() {
@@ -358,6 +395,18 @@ impl Drop for Encoder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_encoder_layout_maps_sides_to_backs() {
+        let sides = Layout::new(6, 0x60f);
+        let backs = Layout::new(6, 0x3f);
+        assert!(encoder_mix(&sides.0, &sides.0, 6).unwrap().is_none());
+        assert!(encoder_mix(&sides.0, &backs.0, 2).is_err());
+        let weights = encoder_mix(&sides.0, &backs.0, 6).unwrap().unwrap();
+        let mut samples = vec![1, 2, 3, 4, 5, 6];
+        crate::mlpsrc::remix(&mut samples, 0, 6, &weights);
+        assert_eq!(samples, [1, 2, 3, 4, 5, 6]);
+    }
 
     #[test]
     fn native_planes_match_swresample_packets() {

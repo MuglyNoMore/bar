@@ -9,6 +9,7 @@ use crate::crew::{self, Crew, Worker};
 use crate::decode::{Decoder, PcmFormat};
 use crate::flac::encoder::{Config as FlacConfig, Encoder as FlacEncoder};
 use crate::lossy;
+#[cfg(test)]
 use ffmpeg_next as ff;
 use crate::tags;
 use crate::titlefmt::{self, Fields};
@@ -530,33 +531,14 @@ fn channel_mask(layout: &[i32]) -> u32 {
     }
 }
 
-/// Sample-rate conversion of interleaved f64 using the chosen SoX preset when available.
-enum RateConverter {
-    Sox(crate::soxr::Stream<f64>),
-    Av(Swr),
-}
-
-impl RateConverter {
-    fn new(ch: usize, from: u32, to: u32, bits: u8) -> Result<Self> {
-        match crate::soxr::Stream::double(ch, from, to, bits) {
-            Some(s) => Ok(Self::Sox(s)),
-            None => Swr::new(ch, from, to, bits).map(Self::Av),
-        }
-    }
-
-    fn run(&mut self, input: &[f64]) -> Result<Vec<f64>> {
-        match self {
-            Self::Sox(s) => s.run((!input.is_empty()).then_some(input)),
-            Self::Av(s) => Ok(s.run(input)),
-        }
-    }
-}
-
+/// Independent reference for the SoX comparison tests.
+#[cfg(test)]
 struct Swr {
     ctx: *mut ff::ffi::SwrContext,
     ch: usize,
 }
 
+#[cfg(test)]
 impl Swr {
     fn new(ch: usize, from: u32, to: u32, bits: u8) -> Result<Self> {
         unsafe {
@@ -572,7 +554,7 @@ impl Swr {
             let (engine, precision) = (c"resampler", c"precision");
             ff::ffi::av_opt_set_int(ctx as *mut _, engine.as_ptr(), 1, 0);
             ff::ffi::av_opt_set_double(ctx as *mut _, precision.as_ptr(), bits.into(), 0);
-            // FFmpeg's own resampler only if this build lacks SoX's, as for playback.
+            // Some test installations provide only FFmpeg's built-in resampler.
             let mut ok = ff::ffi::swr_init(ctx) >= 0;
             if !ok {
                 ff::ffi::av_opt_set_int(ctx as *mut _, engine.as_ptr(), 0, 0);
@@ -602,6 +584,7 @@ impl Swr {
     }
 }
 
+#[cfg(test)]
 impl Drop for Swr {
     fn drop(&mut self) {
         unsafe { ff::ffi::swr_free(&mut self.ctx) }
@@ -668,7 +651,7 @@ struct Pump {
     mix: Vec<Vec<f64>>,
     /// The mix when it only moves channels: then samples go through untouched.
     perm: Option<Vec<Option<usize>>>,
-    swr: Option<RateConverter>,
+    resampler: Option<crate::soxr::Stream<f64>>,
     q: Quantiser,
     /// Work in float (remix, resample or fewer bits); otherwise copy samples bit-exact.
     float: bool,
@@ -682,10 +665,10 @@ struct Pump {
 impl Pump {
     fn new(fmt: &PcmFormat, p: &Plan, mix: Vec<Vec<f64>>) -> Result<Self> {
         let perm = as_permutation(&mix);
-        let swr = if p.rate != fmt.rate { Some(RateConverter::new(p.layout.len(), fmt.rate, p.rate, p.precision)?) } else { None };
-        let float = perm.is_none() || swr.is_some() || p.bits < fmt.bits;
+        let resampler = if p.rate != fmt.rate { Some(crate::soxr::Stream::double(p.layout.len(), fmt.rate, p.rate, p.precision)?) } else { None };
+        let float = perm.is_none() || resampler.is_some() || p.bits < fmt.bits;
         let q = Quantiser { bits: p.bits, state: 0x2545_f491_4f6c_dd1d, clipped: 0 };
-        Ok(Pump { mix, perm, swr, q, float, in_ch: fmt.channels as usize, out_ch: p.layout.len(), bits: p.bits, rate: p.rate, layout: p.layout.clone() })
+        Ok(Pump { mix, perm, resampler, q, float, in_ch: fmt.channels as usize, out_ch: p.layout.len(), bits: p.bits, rate: p.rate, layout: p.layout.clone() })
     }
 
     /// Give all of `dec` to `put`, as interleaved samples left-justified in i32. `progress` gets
@@ -713,8 +696,8 @@ impl Pump {
                         mixed[f * out_ch + o] = row.iter().zip(src).map(|(w, v)| w * *v as f64).sum::<f64>() / 2147483648.0;
                     }
                 }
-                let data = match self.swr.as_mut() {
-                    Some(r) => r.run(&mixed)?,
+                let data = match self.resampler.as_mut() {
+                    Some(r) => r.run(Some(&mixed))?,
                     None => mixed,
                 };
                 quantise(&mut buf, &mut self.q, &data);
@@ -728,9 +711,9 @@ impl Pump {
             done += frames as u64;
             progress(done);
         }
-        if let Some(r) = self.swr.as_mut() {
+        if let Some(r) = self.resampler.as_mut() {
             buf.clear();
-            let tail = r.run(&[])?;
+            let tail = r.run(None)?;
             quantise(&mut buf, &mut self.q, &tail);
             put(&buf)?;
         }
@@ -1041,8 +1024,7 @@ mod tests {
         let ch = 6;
         for (from, to, bits) in [(96_000, 44_100, 16), (96_000, 44_100, 20), (96_000, 44_100, 24),
                                  (96_000, 44_100, 28), (44_100, 192_000, 32)] {
-            let mut direct = RateConverter::new(ch, from, to, bits).unwrap();
-            if matches!(direct, RateConverter::Av(_)) { return; }
+            let mut direct = crate::soxr::Stream::double(ch, from, to, bits).unwrap();
             let mut reference = Swr::new(ch, from, to, bits).unwrap();
             let mut samples = vec![0.0; 12345 * ch];
             for (i, frame) in samples.chunks_exact_mut(ch).enumerate() {
@@ -1051,10 +1033,10 @@ mod tests {
             let mut got = Vec::new();
             let mut expected = Vec::new();
             for part in samples.chunks(431 * ch) {
-                got.extend(direct.run(part).unwrap());
+                got.extend(direct.run(Some(part)).unwrap());
                 expected.extend(reference.run(part));
             }
-            got.extend(direct.run(&[]).unwrap());
+            got.extend(direct.run(None).unwrap());
             expected.extend(reference.run(&[]));
             assert_eq!(got.len(), (12345.0 * to as f64 / from as f64).round() as usize * ch);
             assert!(got.iter().any(|&x| x != 0.0));
@@ -1187,13 +1169,13 @@ mod tests {
             settings.precision = precision;
             settings.rate = None;
             let unchanged = plan(&fmt, &settings);
-            assert!(Pump::new(&fmt, &unchanged, matrix(&fmt.chmap, &unchanged.layout)).unwrap().swr.is_none());
+            assert!(Pump::new(&fmt, &unchanged, matrix(&fmt.chmap, &unchanged.layout)).unwrap().resampler.is_none());
             settings.rate = Some(44100);
             let output = plan(&fmt, &settings);
-            let mut converter = Pump::new(&fmt, &output, matrix(&fmt.chmap, &output.layout)).unwrap().swr.unwrap();
-            let Some(mut reference) = crate::soxr::Stream::double(2, 96000, 44100, precision) else { return };
-            let mut got = converter.run(&input).unwrap();
-            got.extend(converter.run(&[]).unwrap());
+            let mut converter = Pump::new(&fmt, &output, matrix(&fmt.chmap, &output.layout)).unwrap().resampler.unwrap();
+            let mut reference = crate::soxr::Stream::double(2, 96000, 44100, precision).unwrap();
+            let mut got = converter.run(Some(&input)).unwrap();
+            got.extend(converter.run(None).unwrap());
             let mut expected = reference.run(Some(&input)).unwrap();
             expected.extend(reference.run(None).unwrap());
             assert_eq!(got.len(), 8820);

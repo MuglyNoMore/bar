@@ -68,6 +68,7 @@ mkdir -p "$JNI"
 cp "target/$TARGET/$PROFILE/barfoo" "$JNI/libbarfoo.so"
 # Discard obsolete libraries from earlier builds of this ABI.
 rm -f "$JNI/libavdevice.so" "$JNI/libavfilter.so" "$JNI/libswscale.so"
+# libavcodec still needs libswresample for its built-in Opus decoder.
 for l in avcodec avformat avutil swresample; do
     cp "$DEPS/$ABI/lib/lib$l.so" "$JNI/"
 done

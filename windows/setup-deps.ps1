@@ -45,6 +45,7 @@ if ($oldBluray -or (Test-Path $tools) -or ((Test-Path $header) -and (Get-Content
     if ($LASTEXITCODE -ne 0) { throw "vcpkg failed ($LASTEXITCODE)" }
 }
 # --recurse below lets a changed feature list rebuild what is installed. Barfoo loads the soxr DLL directly and uses mp3lame through FFmpeg.
+# Keep swresample for FFmpeg's built-in Opus decoder.
 $packages = @('ffmpeg[core,avcodec,avformat,swresample,zlib,soxr,mp3lame]', 'libbluray')
 # pkgconf is how the GTK crates find the libraries.
 if (-not $DaemonOnly) { $packages += 'gtk', 'pkgconf' }

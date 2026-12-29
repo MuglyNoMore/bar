@@ -1,5 +1,5 @@
-//! Direct libsoxr access. Desktop installations without a usable SoX library
-//! retain the libswresample path. Android builds the library with the engine.
+//! Rate changes use libsoxr. Load it on demand on desktop, so playback at
+//! the source rate still works without it. Android links it statically.
 use anyhow::{ensure, Context, Result};
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr};
 use std::marker::PhantomData;
@@ -48,8 +48,13 @@ macro_rules! api {
         fn load() -> Option<Api> {
             #[cfg(windows)]
             let path = std::env::current_exe().ok()?;
+            // windows/build.ps1 test runs in Cargo's deps folder before DLLs
+            // are staged beside the release executable.
+            #[cfg(all(windows, test))]
+            let path = std::env::var_os("FFMPEG_DIR")
+                .map(|dir| std::path::PathBuf::from(dir).join("bin/barfoo.exe")).unwrap_or(path);
             #[cfg(windows)]
-            let names = ["soxr.dll", "libsoxr.dll", "libsoxr-0.dll"].map(|n| path.with_file_name(n));
+            let names = ["soxr.dll", "libsoxr.dll", "libsoxr-0.dll", "soxr-0.dll"].map(|n| path.with_file_name(n));
             #[cfg(not(windows))]
             let names = ["libsoxr.so.0"];
             // SAFETY: use the system ABI or a DLL beside the executable. Retain the
@@ -87,13 +92,13 @@ pub(crate) struct Stream<T> {
 unsafe impl<T: Send> Send for Stream<T> {}
 
 impl Stream<f32> {
-    pub fn float(channels: usize, from: u32, to: u32, precision: u8) -> Option<Self> {
+    pub fn float(channels: usize, from: u32, to: u32, precision: u8) -> Result<Self> {
         Self::create(channels, from, to, precision, 0) // SOXR_FLOAT32_I
     }
 }
 
 impl Stream<f64> {
-    pub fn double(channels: usize, from: u32, to: u32, precision: u8) -> Option<Self> {
+    pub fn double(channels: usize, from: u32, to: u32, precision: u8) -> Result<Self> {
         Self::create(channels, from, to, precision, 1) // SOXR_FLOAT64_I
     }
 }
@@ -105,21 +110,21 @@ fn check(error: Error) -> Result<()> {
 }
 
 impl<T: Copy + Default> Stream<T> {
-    fn create(channels: usize, from: u32, to: u32, precision: u8, format: c_int) -> Option<Self> {
+    fn create(channels: usize, from: u32, to: u32, precision: u8, format: c_int) -> Result<Self> {
         static API: OnceLock<Option<Api>> = OnceLock::new();
-        let api = API.get_or_init(load).as_ref()?;
-        if channels == 0 || from == 0 || to == 0 || from == to {
-            return None;
-        }
+        ensure!(channels > 0 && from > 0 && to > 0 && from != to, "invalid resampling parameters");
+        let api = API.get_or_init(load).as_ref().context("sample rate conversion requires libsoxr, which could not be loaded")?;
+        let mut error = null();
         // SAFETY: the two typed constructors select matching interleaved sample formats.
         let ctx = unsafe {
             let io = (api.soxr_io_spec)(format, format);
             // SOXR_16_BITQ through SOXR_32_BITQ, linear phase.
-            let recipe = match precision { 16 => 3, 20 => 4, 24 => 5, 28 => 6, 32 => 7, _ => return None };
+            let recipe = match precision { 16 => 3, 20 => 4, 24 => 5, 28 => 6, 32 => 7, _ => anyhow::bail!("unsupported SoX precision: {precision}") };
             let quality = (api.soxr_quality_spec)(recipe, 0);
-            (api.soxr_create)(from.into(), to.into(), channels.try_into().ok()?, null_mut(), &io, &quality, null())
+            (api.soxr_create)(from.into(), to.into(), channels.try_into()?, &mut error, &io, &quality, null())
         };
-        Some(Self { api, ctx: NonNull::new(ctx)?, channels, ratio: to as f64 / from as f64, sample: PhantomData })
+        check(error)?;
+        Ok(Self { api, ctx: NonNull::new(ctx).context("cannot create SoX resampler")?, channels, ratio: to as f64 / from as f64, sample: PhantomData })
     }
 
     pub fn reset(&mut self) -> Result<()> {

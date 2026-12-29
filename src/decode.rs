@@ -80,6 +80,7 @@ const DITHER_SEED: u64 = 0x2545_f491_4f6c_dd1d;
 enum Engine {
     Float(crate::soxr::Stream<f32>),
     Double(crate::soxr::Stream<f64>),
+    #[cfg(test)]
     Av(*mut ff::ffi::SwrContext),
 }
 
@@ -130,24 +131,21 @@ pub struct Resampler {
     /// All 32 bits are kept, not 24, for the converter to reduce with dither at the end.
     pub whole: bool,
 }
+// Tests also hold an exclusively owned FFmpeg reference context.
+#[cfg(test)]
 unsafe impl Send for Resampler {}
 
 impl Resampler {
-    /// SoX linear phase at the requested precision. Keep the FFmpeg route
-    /// when libsoxr is unavailable or the input needs a different format conversion.
+    /// SoX linear phase at the requested precision.
     pub unsafe fn new(f: *const ff::ffi::AVFrame, out_rate: u32, gain: f64, dither: bool, precision: u8) -> Result<Self> {
         let ch = (*f).ch_layout.nb_channels as usize;
         let rate = (*f).sample_rate as u32;
         let fmt = Sample::from(std::mem::transmute::<i32, ff::ffi::AVSampleFormat>((*f).format));
-        let direct = match fmt {
-            Sample::F64(_) => crate::soxr::Stream::double(ch, rate, out_rate, precision).map(Engine::Double),
+        let engine = match fmt {
+            Sample::F64(_) | Sample::I64(_) => Engine::Double(crate::soxr::Stream::double(ch, rate, out_rate, precision)?),
             Sample::F32(_) | Sample::I32(_) | Sample::I16(_) | Sample::U8(_) =>
-                crate::soxr::Stream::float(ch, rate, out_rate, precision).map(Engine::Float),
-            _ => None,
-        };
-        let engine = match direct {
-            Some(e) => e,
-            None => Engine::Av(Self::build(f, out_rate, Some(precision)).or_else(|_| Self::build(f, out_rate, None))?),
+                Engine::Float(crate::soxr::Stream::float(ch, rate, out_rate, precision)?),
+            _ => bail!("unsupported resampler input: {fmt:?}"),
         };
         Ok(Self { engine, buffered_pcm: false, format: fmt, ch, gain, dither: dither.then_some(DITHER_SEED), whole: false })
     }
@@ -158,6 +156,7 @@ impl Resampler {
         match &mut self.engine {
             Engine::Float(s) => s.reset()?,
             Engine::Double(s) => s.reset()?,
+            #[cfg(test)]
             Engine::Av(ctx) => {
                 ff::ffi::swr_close(*ctx);
                 if ff::ffi::swr_init(*ctx) < 0 { bail!("cannot reset sample rate conversion"); }
@@ -169,6 +168,7 @@ impl Resampler {
         Ok(())
     }
 
+    #[cfg(test)]
     unsafe fn build(f: *const ff::ffi::AVFrame, out_rate: u32, soxr: Option<u8>) -> Result<*mut ff::ffi::SwrContext> {
         let mut swr = std::ptr::null_mut();
         let r = ff::ffi::swr_alloc_set_opts2(
@@ -250,10 +250,14 @@ impl Resampler {
                 float_to_pcm(s.run(data.as_deref())?)
             }
             Engine::Double(s) => {
-                let Sample::F64(t) = self.format else { unreachable!() };
-                let data = (!input.is_null()).then(|| packed::<f64>(input, n, ch, t));
+                let data = (!input.is_null()).then(|| match self.format {
+                    Sample::F64(t) => packed::<f64>(input, n, ch, t),
+                    Sample::I64(t) => Cow::Owned(packed::<i64>(input, n, ch, t).iter().map(|&x| x as f64 / 9223372036854775808.).collect()),
+                    _ => unreachable!(),
+                });
                 s.run(data.as_deref())?.into_iter().map(|x| (x * 2147483648.).round_ties_even() as i32).collect()
             }
+            #[cfg(test)]
             Engine::Av(ctx) => {
                 let n = n.try_into()?;
                 let cap = ff::ffi::swr_get_out_samples(*ctx, n).max(0);
@@ -287,6 +291,7 @@ impl Resampler {
     }
 }
 
+#[cfg(test)]
 impl Drop for Resampler {
     fn drop(&mut self) {
         if let Engine::Av(ctx) = &mut self.engine { unsafe { ff::ffi::swr_free(ctx) } }
@@ -2479,7 +2484,28 @@ mod tests {
     }
 
     #[test]
-    fn resample_without_soxr() {
+    fn resample_i64_matches_normalised_double() {
+        init();
+        let input: Vec<_> = (0..8192i64).map(|n| n.wrapping_mul(0x1234_5678_9012_3456)).collect();
+        let normalised: Vec<_> = input.iter().map(|&x| x as f64 / 9223372036854775808.).collect();
+        let convert = |format, plane: *const u8| {
+            let mut like = crate::flacsrc::frame(&[], 2, 96000);
+            like.set_format(format);
+            // Both input planes hold 4096 packed stereo frames of the declared type.
+            unsafe {
+                let mut r = Resampler::new(like.as_ptr(), 48000, 1.0, true, 28).unwrap();
+                let mut data = r.run_planes(&plane, 4096).unwrap();
+                data.extend(r.run(std::ptr::null()).unwrap());
+                data
+            }
+        };
+        let pcm = convert(Sample::I64(Type::Packed), input.as_ptr().cast());
+        assert_eq!(pcm.len(), 4096);
+        assert_eq!(pcm, convert(Sample::F64(Type::Packed), normalised.as_ptr().cast()));
+    }
+
+    #[test]
+    fn ffmpeg_reference_reset() {
         init();
         let like = crate::flacsrc::frame(&[], 2, 96000);
         let ctx = unsafe { Resampler::build(like.as_ptr(), 48000, None).unwrap() };
@@ -2501,7 +2527,6 @@ mod tests {
         for (ch, from, to) in [(1, 352800, 176400), (2, 96000, 44100), (6, 192000, 48000), (2, 44100, 96000)] {
             let like = crate::flacsrc::frame(&[], ch, from);
             let mut direct = unsafe { Resampler::new(like.as_ptr(), to, 1.0, true, 28).unwrap() };
-            if matches!(direct.engine, Engine::Av(_)) { return; } // Optional desktop library.
             let Ok(ctx) = (unsafe { Resampler::build(like.as_ptr(), to, Some(28)) }) else { return };
             let mut reference = Resampler { buffered_pcm: false, engine: Engine::Av(ctx), format: Sample::I32(Type::Packed), ch: ch as usize, gain: 1.0, dither: Some(DITHER_SEED), whole: false };
             let input: Vec<_> = (0..32769 * ch as i32).map(|i| i.wrapping_mul(897_321_123)).collect();
@@ -2798,7 +2823,6 @@ mod tests {
         let input: Vec<_> = (0..96000i32).map(|i| i.wrapping_mul(897_321_123)).collect();
         for precision in crate::config::PRECISIONS {
             let mut r = unsafe { Resampler::new(like.as_ptr(), 44100, 1.0, false, precision).unwrap() };
-            if matches!(r.engine, Engine::Av(_)) { return; }
             let Ok(ctx) = (unsafe { Resampler::build(like.as_ptr(), 44100, Some(precision)) }) else { return };
             let mut reference = Resampler { buffered_pcm: false, engine: Engine::Av(ctx), format: Sample::I32(Type::Packed),
                 ch: 2, gain: 1.0, dither: None, whole: false };

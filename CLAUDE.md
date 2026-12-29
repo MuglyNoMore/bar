@@ -79,11 +79,11 @@ Write what is the case, without dates or history. Figures are for one thread.
 | MLP, TrueHD | Decoder ([src/mlp](src/mlp/mod.rs), [src/mlpsrc.rs](src/mlpsrc.rs)) | Cuts streams into access units |
 | Dolby Atmos in TrueHD | Objects, metadata, renderer ([src/mlp/objects.rs](src/mlp/objects.rs), [src/atmos](src/atmos/mod.rs)) | None |
 | DTS-HD Master Audio | Decoder ([src/dts](src/dts/mod.rs), [src/dtssrc.rs](src/dtssrc.rs)) | Takes packets out; decodes all other DTS |
-| SACD, DVD-Audio, cue sheets | [src/sacd.rs](src/sacd.rs), [src/dvda.rs](src/dvda.rs), [src/cue.rs](src/cue.rs) | Fallback resampling |
+| SACD, DVD-Audio, cue sheets | [src/sacd.rs](src/sacd.rs), [src/dvda.rs](src/dvda.rs), [src/cue.rs](src/cue.rs) | None for rate changes |
 | DVD-Video | Titles, chapters, streams and LPCM ([src/dvdv.rs](src/dvdv.rs)); refuses CSS | Decodes AC-3, DTS and MPEG |
 | Blu-ray | Playlists and chapters, with libbluray ([src/bluray.rs](src/bluray.rs)) | Demuxes |
-| DSD to PCM | [96-tap filter](src/dsdpcm/filter.rs), one float sample per DSD byte | Fallback resampling |
-| Sample rate changes | Direct [libsoxr](src/soxr.rs), linear phase, 28-bit by default | Fallback and encoder layout or format changes |
+| DSD to PCM | [96-tap filter](src/dsdpcm/filter.rs), one float sample per DSD byte | None for rate changes |
+| Sample rate changes | Direct [libsoxr](src/soxr.rs), linear phase, 28-bit by default | Reference comparisons in tests |
 | DSD over DLNA | DSF made on the fly, 3.0 to 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
 | MP3 repair, ReplayGain | [src/mp3fix.rs](src/mp3fix.rs), [src/rg.rs](src/rg.rs) | Decodes |
 | MP3 and AAC encoding | Prepares planar PCM and drives the encoders ([src/lossy.rs](src/lossy.rs)) | `libmp3lame`, `aac` |
@@ -625,6 +625,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 - Media buttons: `Buttons` has Player mode's media session, told by the engine's `barfoo: now` lines (only what is new: `Session` in remote.rs).
   With the TV screen up it takes them itself.
 - Try it on the emulator with `wm size 1920x1080`, `wm density 320` and `input keyevent DPAD_DOWN` and so on.
+- FFmpeg 9.1 needs libswresample for its built-in Opus decoder. Package it with libavcodec. Only tests use its API directly.
 - The Android engine links libsoxr.a and libbluray.a directly. Build FFmpeg without duplicate copies of either library.
 - Emulator: the host is `10.0.2.2`. Running the arm64 engine there by hand needs `-C link-arg=-Wl,-rpath,<folder>`, and `barfoo convert` may
   crash in `libndk_translation.so` as it exits, after its files are finished.
