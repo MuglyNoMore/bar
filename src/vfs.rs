@@ -6,7 +6,7 @@ use anyhow::Result;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
-/// Windows returns canonical paths in their `\\?\` form, which FFmpeg and libbluray may not open:
+/// Windows returns canonical paths in their `\\?\` form, which libbluray may not open:
 /// back to the ordinary one. Other paths are left alone.
 pub fn plain(p: PathBuf) -> PathBuf {
     let Some(s) = p.to_str().filter(|_| cfg!(windows)) else { return p };
@@ -17,10 +17,23 @@ pub fn plain(p: PathBuf) -> PathBuf {
     }
 }
 
+/// As much of `to` as there is before the end or an error.
+pub fn read_most(from: &mut impl Read, to: &mut [u8]) -> usize {
+    let mut got = 0;
+    while got < to.len() {
+        match from.read(&mut to[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    got
+}
+
 /// A path that starts with `scheme` (`smb://`, `nfs://`; any case) and has more after it.
 /// Compares bytes: a path from the API can start with any characters, and slicing the text at
 /// the scheme's length would panic inside a multi-byte one.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn has_scheme(path: &str, scheme: &str) -> bool {
     path.len() > scheme.len() && path.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
 }
@@ -87,6 +100,8 @@ pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub struct Pool<C> {
     idle: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<(std::time::Instant, C)>>>>,
+    /// How often it was cleared.
+    era: std::sync::atomic::AtomicU32,
 }
 
 /// Why a call on a share connection failed.
@@ -117,7 +132,12 @@ impl<C: Send> Pool<C> {
     const MOST: usize = 32;
 
     pub const fn new() -> Self {
-        Pool { idle: std::sync::Mutex::new(None) }
+        Pool { idle: std::sync::Mutex::new(None), era: std::sync::atomic::AtomicU32::new(0) }
+    }
+
+    /// Asked for before a connection is taken or opened, and given back with it: one from before `clear` isn't used again.
+    pub fn era(&self) -> u32 {
+        self.era.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The most recently used idle connection to `key`, if one is fresh enough.
@@ -136,9 +156,13 @@ impl<C: Send> Pool<C> {
         found
     }
 
-    pub fn give(&self, key: &str, conn: C) {
+    pub fn give(&self, key: &str, conn: C, era: u32) {
         let spare = {
             let mut idle = self.idle.lock().unwrap();
+            if era != self.era() {
+                drop(idle);
+                return drop(conn);
+            }
             let list = idle.get_or_insert_with(Default::default).entry(key.to_string()).or_default();
             list.push((std::time::Instant::now(), conn));
             (list.len() > Self::MOST).then(|| list.remove(0))
@@ -147,16 +171,21 @@ impl<C: Send> Pool<C> {
     }
 
     pub fn clear(&self) {
-        let all = self.idle.lock().unwrap().take();
+        let all = {
+            let mut idle = self.idle.lock().unwrap();
+            self.era.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            idle.take()
+        };
         drop(all);
     }
 
     /// Run `f` on a connection to `key`: a pooled one, or (when there is none, or `f` loses
     /// it) a new one from `open`. The connection goes back to the pool unless it was lost.
     pub fn with<T>(&self, key: &str, open: impl Fn() -> Result<C>, f: impl Fn(&C) -> Result<T, Failure>) -> Result<T> {
+        let era = self.era();
         self.with_owned(key, open, |c| match f(&c) {
             Ok(v) => {
-                self.give(key, c);
+                self.give(key, c, era);
                 Ok(v)
             }
             Err(e) => Err((c, e)),
@@ -165,11 +194,12 @@ impl<C: Send> Pool<C> {
 
     /// `with`, for an `f` that keeps the connection (an open file has its own) unless it fails.
     pub fn with_owned<T>(&self, key: &str, open: impl Fn() -> Result<C>, f: impl Fn(C) -> Result<T, (C, Failure)>) -> Result<T> {
+        let era = self.era();
         if let Some(c) = self.take(key) {
             match f(c) {
                 Ok(v) => return Ok(v),
                 Err((c, Failure::Refused(e))) => {
-                    self.give(key, c);
+                    self.give(key, c, era);
                     return Err(e);
                 }
                 // The server dropped it while it was idle, most likely.
@@ -178,7 +208,7 @@ impl<C: Send> Pool<C> {
         }
         f(open()?).map_err(|(c, e)| match e {
             Failure::Refused(e) => {
-                self.give(key, c);
+                self.give(key, c, era);
                 e
             }
             Failure::Lost(e) => e,
@@ -261,20 +291,17 @@ impl Read for Remote {
 impl Seek for Remote {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
         let p = match to {
-            SeekFrom::Start(p) => p as i64,
-            SeekFrom::End(d) => self.size as i64 + d,
-            SeekFrom::Current(d) => self.pos as i64 + d,
+            SeekFrom::Start(p) => Some(p),
+            SeekFrom::End(d) => self.size.checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
         };
-        if p < 0 {
-            return Err(std::io::Error::other("seek before the start"));
-        }
-        self.pos = p as u64;
+        self.pos = p.ok_or_else(|| std::io::Error::other("seek before the start"))?;
         Ok(self.pos)
     }
 }
 
-/// A file opened for reading, here or on a share: what barfoo's own readers (SACD, DVD-Audio,
-/// DSF packaging, the DLNA server, FFmpeg's input from shares) use in place of `std::fs::File`.
+/// A file opened for reading, here or on a share: what barfoo's own readers (containers, discs, DSF packaging,
+/// the DLNA server) use in place of `std::fs::File`.
 pub enum File {
     Local(std::fs::File),
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -282,6 +309,7 @@ pub enum File {
 }
 
 impl File {
+    /// `ErrorKind::NotFound` is only said of a local file: from a share it might be the server that isn't there.
     pub fn open(path: impl AsRef<str>) -> std::io::Result<Self> {
         let path = path.as_ref();
         #[cfg(target_os = "android")]
@@ -323,10 +351,21 @@ impl Seek for File {
     }
 }
 
+/// The most that `read_small` and `read_to_string` take. An XML may have pictures in it.
+const SMALL: u64 = 256 << 20;
+
 /// A whole file.
 pub fn read(path: &str) -> Result<Vec<u8>> {
     let mut d = Vec::new();
     File::open(path)?.read_to_end(&mut d)?;
+    Ok(d)
+}
+
+/// A whole file that is known by its name alone, such as a cue sheet: one far too large for that isn't read into memory.
+pub fn read_small(path: &str) -> Result<Vec<u8>> {
+    let mut d = Vec::new();
+    File::open(path)?.take(SMALL + 1).read_to_end(&mut d)?;
+    anyhow::ensure!(d.len() as u64 <= SMALL, "far too large for a file of this kind");
     Ok(d)
 }
 
@@ -362,7 +401,8 @@ pub fn stamp(path: &str) -> Option<(u64, Option<std::time::SystemTime>)> {
 /// A whole (small) file: barfoo's XML beside a disc image, say.
 pub fn read_to_string(path: &str) -> Result<String> {
     let mut s = String::new();
-    File::open(path)?.read_to_string(&mut s)?;
+    File::open(path)?.take(SMALL + 1).read_to_string(&mut s)?;
+    anyhow::ensure!(s.len() as u64 <= SMALL, "far too large for a file of this kind");
     Ok(s)
 }
 
@@ -372,6 +412,19 @@ pub fn exists(path: &str) -> bool {
         return st.is_some();
     }
     std::path::Path::new(path).exists()
+}
+
+/// Is there surely no such file? An error where that can't be told: a share that is away for the moment also says that it finds nothing.
+pub fn missing(path: &str) -> std::io::Result<bool> {
+    if is_remote(path) {
+        return Ok(!exists(path));
+    }
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(false),
+        // Of all that counts as not found on Windows, only this comes from the file's own folder. On Unix it is the same number.
+        Err(e) if e.raw_os_error() == Some(2) => Ok(true),
+        Err(e) => Err(e),
+    }
 }
 
 /// What became of a local file.
@@ -422,7 +475,10 @@ pub fn join(dir: &str, name: &str) -> String {
 
 /// Every file under a share folder, in sorted order, as `scan` lists local folders.
 pub fn walk(dir: &str, out: &mut Vec<String>) {
-    let Ok(mut entries) = list(dir) else { return };
+    let mut entries = match list(dir) {
+        Ok(entries) => entries,
+        Err(e) => return crate::errlog::report(dir, &format!("what is in it isn't added: {e:#}")),
+    };
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, is_dir) in entries {
         let p = join(dir, &name);
@@ -431,96 +487,6 @@ pub fn walk(dir: &str, out: &mut Vec<String>) {
         } else {
             out.push(p);
         }
-    }
-}
-
-/// An FFmpeg input for a share path: FFmpeg reads it through `io_open` and frees it through
-/// `io_close2`, so the context closes like any other.
-#[cfg(target_os = "android")]
-pub fn ffmpeg_input(path: &str) -> Result<ffmpeg_next::format::context::Input> {
-    use ffmpeg_next::ffi::*;
-    use std::ffi::{c_char, c_int, c_void, CString};
-
-    const BUF: usize = 1 << 16;
-
-    unsafe extern "C" fn read(opaque: *mut c_void, buf: *mut u8, size: c_int) -> c_int {
-        let f = unsafe { &mut *(opaque as *mut File) };
-        let to = unsafe { std::slice::from_raw_parts_mut(buf, size as usize) };
-        match f.read(to) {
-            Ok(0) => AVERROR_EOF,
-            Ok(n) => n as c_int,
-            Err(_) => AVERROR(libc::EIO),
-        }
-    }
-
-    unsafe extern "C" fn seek(opaque: *mut c_void, offset: i64, whence: c_int) -> i64 {
-        let f = unsafe { &mut *(opaque as *mut File) };
-        let to = match whence & !AVSEEK_FORCE {
-            AVSEEK_SIZE => return f.len().map(|n| n as i64).unwrap_or(AVERROR(libc::EIO) as i64),
-            libc::SEEK_SET => SeekFrom::Start(offset.max(0) as u64),
-            libc::SEEK_CUR => SeekFrom::Current(offset),
-            libc::SEEK_END => SeekFrom::End(offset),
-            _ => return AVERROR(libc::EINVAL) as i64,
-        };
-        f.seek(to).map(|p| p as i64).unwrap_or(AVERROR(libc::EINVAL) as i64)
-    }
-
-    unsafe extern "C" fn open(_s: *mut AVFormatContext, pb: *mut *mut AVIOContext, url: *const c_char, flags: c_int, _o: *mut *mut AVDictionary) -> c_int {
-        if flags & AVIO_FLAG_WRITE != 0 {
-            return AVERROR(libc::EACCES);
-        }
-        let url = unsafe { std::ffi::CStr::from_ptr(url) }.to_string_lossy();
-        // Not ENOENT: an unreachable server would read as a missing file.
-        let Ok(file) = File::open(&*url) else { return AVERROR(libc::EIO) };
-        unsafe {
-            let buf = av_malloc(BUF) as *mut u8;
-            if buf.is_null() {
-                return AVERROR(libc::ENOMEM);
-            }
-            let opaque = Box::into_raw(Box::new(file)) as *mut c_void;
-            let ctx = avio_alloc_context(buf, BUF as c_int, 0, opaque, Some(read), None, Some(seek));
-            if ctx.is_null() {
-                av_free(buf as *mut c_void);
-                drop(Box::from_raw(opaque as *mut File));
-                return AVERROR(libc::ENOMEM);
-            }
-            *pb = ctx;
-        }
-        0
-    }
-
-    unsafe extern "C" fn close(_s: *mut AVFormatContext, pb: *mut AVIOContext) -> c_int {
-        if pb.is_null() {
-            return 0;
-        }
-        unsafe {
-            drop(Box::from_raw((*pb).opaque as *mut File));
-            av_freep(&mut (*pb).buffer as *mut *mut u8 as *mut c_void);
-            let mut pb = pb;
-            avio_context_free(&mut pb);
-        }
-        0
-    }
-
-    unsafe {
-        let mut ctx = avformat_alloc_context();
-        if ctx.is_null() {
-            anyhow::bail!("out of memory");
-        }
-        (*ctx).io_open = Some(open);
-        (*ctx).io_close2 = Some(close);
-        let url = CString::new(path)?;
-        let r = avformat_open_input(&mut ctx, url.as_ptr(), std::ptr::null(), std::ptr::null_mut());
-        if r < 0 {
-            // avformat_open_input frees the context when it fails.
-            anyhow::bail!("open {path}: {}", ffmpeg_next::Error::from(r));
-        }
-        let r = avformat_find_stream_info(ctx, std::ptr::null_mut());
-        if r < 0 {
-            avformat_close_input(&mut ctx);
-            anyhow::bail!("open {path}: {}", ffmpeg_next::Error::from(r));
-        }
-        Ok(ffmpeg_next::format::context::Input::wrap(ctx))
     }
 }
 
@@ -533,7 +499,7 @@ mod tests {
     #[test]
     fn gone_or_out_of_reach() {
         use super::{fate, Fate};
-        let dir = std::env::temp_dir().join(format!("barfoo-fate-{}", std::process::id()));
+        let dir = crate::testing::Folder::new("fate");
         std::fs::create_dir_all(dir.join("album")).unwrap();
         std::fs::write(dir.join("album/a.flac"), "a").unwrap();
         let of = |p: &str| fate(&dir.join(p).to_string_lossy());
@@ -543,7 +509,6 @@ mod tests {
         // An empty folder may stand for a drive, but not on Windows.
         std::fs::remove_file(dir.join("album/a.flac")).unwrap();
         assert_eq!(of("album/a.flac"), if cfg!(windows) { Fate::Gone } else { Fate::OutOfReach });
-        std::fs::remove_dir_all(&dir).unwrap();
         // A folder missing at the top of a drive: another disk may be in its place.
         assert_eq!(fate(if cfg!(windows) { "C:/barfoo-no-such/a.flac" } else { "/barfoo-no-such/a.flac" }), Fate::OutOfReach);
         #[cfg(windows)]
@@ -569,6 +534,13 @@ mod tests {
         assert_eq!(pool.with("s", open, lost).unwrap(), 2);
         assert_eq!(pool.take("s"), Some(2));
         assert_eq!(pool.take("s"), None);
+        // One that was in use as the logins changed isn't kept.
+        let (before, clear) = (pool.era(), |c: &u32| { pool.clear(); Ok(*c) });
+        assert_eq!(pool.with("s", open, clear).unwrap(), 3);
+        pool.give("s", 2, before);
+        assert_eq!(pool.take("s"), None);
+        pool.give("s", 4, pool.era());
+        assert_eq!(pool.take("s"), Some(4));
     }
 
     #[test]

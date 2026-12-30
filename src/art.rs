@@ -25,17 +25,17 @@ pub fn folder_of(track_path: &str) -> String {
 }
 
 /// Image files in a folder, sorted by name.
-pub fn images(dir: &str) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(dir)
+pub fn images(dir: &str) -> std::io::Result<Vec<String>> {
+    // A file named without a folder is in the current one.
+    let mut out: Vec<String> = std::fs::read_dir(if dir.is_empty() { "." } else { dir })?
+        .collect::<std::io::Result<Vec<_>>>()?
         .into_iter()
-        .flatten()
-        .flatten()
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| Path::new(n).extension().is_some_and(|x| EXTS.contains(&x.to_string_lossy().to_lowercase().as_str())))
         .collect();
     out.sort_by_key(|n| n.to_lowercase());
-    out
+    Ok(out)
 }
 
 /// A track's picture as the file it is, for the app: the folder's default one, on a share too, else the one in the
@@ -82,9 +82,10 @@ pub fn default_image(names: &[String]) -> Option<String> {
 
 /// The picture for a folder (the chosen file when given and still there, else the default),
 /// as an image (JPEG, or PNG when it has transparency) no larger than THUMB, using and filling the cache for default pictures.
+/// None: there is none that can be drawn. An error: the folder or the file can't be read, now at least.
 #[cfg(feature = "gui")]
 pub fn load(db: &rusqlite::Connection, dir: &str, chosen: Option<&str>) -> Result<Option<Vec<u8>>> {
-    let names = images(dir);
+    let names = images(dir)?;
     let file = match chosen.filter(|c| names.iter().any(|n| n == c)) {
         Some(c) => c.to_string(),
         None => match default_image(&names) {
@@ -103,7 +104,10 @@ pub fn load(db: &rusqlite::Connection, dir: &str, chosen: Option<&str>) -> Resul
             return Ok(hit);
         }
     }
-    let pix = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(&path, THUMB, THUMB, true)?;
+    let pix = match gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(&path, THUMB, THUMB, true) {
+        Err(e) if e.kind::<gtk4::gdk_pixbuf::PixbufError>().is_some() => return Ok(None),
+        pix => pix?,
+    };
     // JPEG keeps the cache small (tens of KB a picture); PNG only where there is transparency.
     let png = if pix.has_alpha() { pix.save_to_bufferv("png", &[])? } else { pix.save_to_bufferv("jpeg", &[("quality", "88")])? };
     if cache {
@@ -118,8 +122,7 @@ mod tests {
 
     #[test]
     fn covers_of_tracks() {
-        let dir = std::env::temp_dir().join(format!("barfoo-covers-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::Folder::new("covers");
         let (track, png) = (dir.join("a.flac"), dir.join("x.png"));
         let track_path = track.to_string_lossy().into_owned();
         let made = |args: &[&str], to: &std::path::Path| {
@@ -147,7 +150,25 @@ mod tests {
         std::fs::remove_file(dir.join("Cover.jpg")).unwrap();
         assert!(made(&sine, &track));
         assert_eq!(of_track(&track_path), None);
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder that can't be listed isn't one without pictures.
+    #[test]
+    fn folders_out_of_reach() {
+        assert!(images("").is_ok());
+        let dir = crate::testing::Folder::new("art");
+        let (here, gone) = (dir.to_string_lossy().into_owned(), dir.join("gone").to_string_lossy().into_owned());
+        assert!(images(&here).unwrap().is_empty());
+        assert!(images(&gone).is_err());
+        #[cfg(feature = "gui")]
+        {
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            assert!(load(&db, &here, None).unwrap().is_none());
+            assert!(load(&db, &gone, None).is_err());
+            // A picture that is none.
+            std::fs::write(dir.join("folder.jpg"), "no picture").unwrap();
+            assert!(load(&db, &here, None).unwrap().is_none());
+        }
     }
 
     #[test]

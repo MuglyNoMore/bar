@@ -48,6 +48,19 @@ impl Mux {
             Self::TrueHd(mat) => mat.push(packet),
         }
     }
+
+    /// Nothing more follows: the bursts that are left, the last filled up with nothing. Of AC-3 and DTS
+    /// each packet has its own.
+    pub fn finish(&mut self) -> Vec<u8> {
+        match self {
+            Self::TrueHd(mat) => mat.finish(),
+            Self::Eac3 { frames, data } if *frames > 0 => {
+                *frames = 0;
+                burst(0x15, data.len(), 24576, &std::mem::take(data), false).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 // The length word counts bits for AC-3 and core DTS, bytes for the HD formats.
@@ -143,6 +156,24 @@ fn restart(sync: &[u8]) -> Option<u16> {
 }
 
 impl Mat {
+    fn finish(&mut self) -> Vec<u8> {
+        let mut mat = std::mem::take(self);
+        let mut out: Vec<u8> = mat.ready.drain(..).flatten().collect();
+        // Only the marks: without a unit there is nothing to hear.
+        if mat.data.len() > START.len() {
+            if mat.data.len() < 30708 {
+                mat.data.resize(30708, 0);
+            }
+            if mat.data.len() == 30708 {
+                mat.data.extend(MIDDLE);
+            }
+            mat.data.resize(61408, 0);
+            mat.data.extend(END);
+            out.extend(burst(0x16, 61424, 61440, &mat.data, false).unwrap_or_default());
+        }
+        out
+    }
+
     fn push(&mut self, mut packet: &[u8]) -> Result<Vec<u8>> {
         ensure!((10..=8190).contains(&packet.len()), "invalid TrueHD unit size");
         let input = u16::from_be_bytes([packet[2], packet[3]]);
@@ -199,5 +230,63 @@ impl Mat {
             } else { break; }
         }
         Ok(self.ready.pop_front().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a burst has after its preamble, in the order of the packets.
+    fn payload(burst: &[u8], from: usize) -> Vec<u8> {
+        burst[from..].chunks_exact(2).flat_map(|w| [w[1], w[0]]).collect()
+    }
+
+    /// All units of a TrueHD stream leave, wherever it ends, and the bursts before the last don't change.
+    #[test]
+    fn truehd_ends_with_its_last_unit() {
+        // Only the headers count: a unit's time, and a sync in the first.
+        let units: Vec<Vec<u8>> = (0..1205u16).map(|i| {
+            let mut unit: Vec<u8> = (0..400u32).map(|k| (i as u32 * 31 + k * 7) as u8 | 1).collect();
+            unit[2..4].copy_from_slice(&i.wrapping_mul(40).to_be_bytes());
+            unit[4..9].copy_from_slice(if i == 0 { &[0xf8, 0x72, 0x6f, 0xba, 0] } else { &[1; 5] });
+            unit
+        }).collect();
+        for n in [0, 1, 11, 12, 13, 23, 24, 25, 48, 1205] {
+            let mut mux = Mux::new("truehd", None);
+            let sent: Vec<u8> = units[..n].iter().flat_map(|u| mux.write(u).unwrap()).collect();
+            let last = mux.finish();
+            assert_eq!((sent.len() + last.len(), last.len() % 61440), (n.div_ceil(24) * 61440, 0), "{n} units");
+            assert!(mux.finish().is_empty());
+            let mut left: Vec<u8> = Vec::new();
+            for burst in [sent, last].concat().chunks_exact(61440) {
+                assert_eq!(burst[..8], [0x72, 0xf8, 0x1f, 0x4e, 0x16, 0, 0xf0, 0xef]);
+                let data = payload(burst, 8);
+                assert!(data.starts_with(START) && data[30708..].starts_with(MIDDLE) && data[61408..].starts_with(END));
+                left.extend([&data[START.len()..30708], &data[30708 + MIDDLE.len()..61408]].concat());
+            }
+            // Each unit begins at its time.
+            let mut at = 0;
+            for (i, unit) in units[..n].iter().enumerate() {
+                let found = left[at..].windows(unit.len()).position(|w| w == unit);
+                at += found.unwrap_or_else(|| panic!("unit {i} of {n} is missing")) + unit.len();
+            }
+        }
+    }
+
+    /// Frames of E-AC-3 with fewer than six blocks go out together, also the last ones, which may be too few.
+    #[test]
+    fn eac3_ends_with_its_last_frame() {
+        // Two blocks a frame: three for a burst.
+        let frame = |i: u8| [vec![11, 119, 0, 0x7f, 0x14, 0x80, i], vec![i; 121]].concat();
+        for n in 1..8u8 {
+            let mut mux = Mux::new("eac3", None);
+            let mut all: Vec<u8> = (0..n).flat_map(|i| mux.write(&frame(i)).unwrap()).collect();
+            all.extend(mux.finish());
+            assert!(mux.finish().is_empty());
+            assert_eq!(all.len(), n.div_ceil(3) as usize * 24576);
+            let got: Vec<u8> = all.chunks_exact(24576).flat_map(|b| payload(&b[..8 + u16::from_le_bytes([b[6], b[7]]) as usize], 8)).collect();
+            assert!(got == (0..n).flat_map(frame).collect::<Vec<_>>(), "{n} frames");
+        }
     }
 }

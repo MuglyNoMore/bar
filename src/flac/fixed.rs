@@ -18,6 +18,35 @@ use std::f64::consts::LN_2;
 
 pub const MAX_FIXED_ORDER: usize = 4;
 
+/// A sample of up to 32 bits, or one of the side channel of two such, which has 33.
+pub trait Sample: Copy + Into<i64> {
+    /// Its low 32 bits.
+    fn low(self) -> i32;
+    fn real(self) -> f32;
+}
+
+impl Sample for i32 {
+    #[inline(always)]
+    fn low(self) -> i32 {
+        self
+    }
+    #[inline(always)]
+    fn real(self) -> f32 {
+        self as f32
+    }
+}
+
+impl Sample for i64 {
+    #[inline(always)]
+    fn low(self) -> i32 {
+        self as i32
+    }
+    #[inline(always)]
+    fn real(self) -> f32 {
+        self as f32
+    }
+}
+
 /// `local_abs`: `(uint32_t)((x)<0? -(x) : (x))`
 #[inline(always)]
 fn local_abs(x: i32) -> u32 {
@@ -58,34 +87,41 @@ fn best_order(e: [u64; 5]) -> u32 {
     }
 }
 
-/// The sums of the absolute residuals of the five fixed predictors over `data[4..]`, in
-/// wrapping 32-bit arithmetic: the loop of `FLAC__fixed_compute_best_predictor`.
+/// The absolute residuals of the five fixed predictors for `w[4]`, in wrapping 32-bit arithmetic.
 #[inline(always)]
-pub fn total_errors_32(data: &[i32]) -> [u32; 5] {
-    let (mut total_error_0, mut total_error_1, mut total_error_2, mut total_error_3, mut total_error_4) =
-        (0u32, 0u32, 0u32, 0u32, 0u32);
-    for w in data.windows(5) {
-        // w[4] is data[i], w[3] is data[i-1], and so on.
-        let (d0, d1, d2, d3, d4) = (w[4], w[3], w[2], w[1], w[0]);
-        // total_error_0 += local_abs(data[i]);
-        total_error_0 = total_error_0.wrapping_add(local_abs(d0));
-        // total_error_1 += local_abs(data[i] - data[i-1]);
-        total_error_1 = total_error_1.wrapping_add(local_abs(d0.wrapping_sub(d1)));
-        // total_error_2 += local_abs(data[i] - 2 * data[i-1] + data[i-2]);
-        total_error_2 = total_error_2.wrapping_add(local_abs(d0.wrapping_sub(d1.wrapping_mul(2)).wrapping_add(d2)));
-        // total_error_3 += local_abs(data[i] - 3 * data[i-1] + 3 * data[i-2] - data[i-3]);
-        total_error_3 = total_error_3.wrapping_add(local_abs(
-            d0.wrapping_sub(d1.wrapping_mul(3)).wrapping_add(d2.wrapping_mul(3)).wrapping_sub(d3),
-        ));
-        // total_error_4 += local_abs(data[i] - 4 * data[i-1] + 6 * data[i-2] - 4 * data[i-3] + data[i-4]);
-        total_error_4 = total_error_4.wrapping_add(local_abs(
+fn magnitudes(w: &[i32]) -> [u32; 5] {
+    // w[4] is data[i], w[3] is data[i-1], and so on.
+    let (d0, d1, d2, d3, d4) = (w[4], w[3], w[2], w[1], w[0]);
+    [
+        // data[i]
+        local_abs(d0),
+        // data[i] - data[i-1]
+        local_abs(d0.wrapping_sub(d1)),
+        // data[i] - 2 * data[i-1] + data[i-2]
+        local_abs(d0.wrapping_sub(d1.wrapping_mul(2)).wrapping_add(d2)),
+        // data[i] - 3 * data[i-1] + 3 * data[i-2] - data[i-3]
+        local_abs(d0.wrapping_sub(d1.wrapping_mul(3)).wrapping_add(d2.wrapping_mul(3)).wrapping_sub(d3)),
+        // data[i] - 4 * data[i-1] + 6 * data[i-2] - 4 * data[i-3] + data[i-4]
+        local_abs(
             d0.wrapping_sub(d1.wrapping_mul(4))
                 .wrapping_add(d2.wrapping_mul(6))
                 .wrapping_sub(d3.wrapping_mul(4))
                 .wrapping_add(d4),
-        ));
+        ),
+    ]
+}
+
+/// The sums of the absolute residuals of the five fixed predictors over `data[4..]`, in
+/// wrapping 32-bit arithmetic: the loop of `FLAC__fixed_compute_best_predictor`.
+#[inline(always)]
+pub fn total_errors_32(data: &[i32]) -> [u32; 5] {
+    let mut e = [0u32; 5];
+    for w in data.windows(5) {
+        for (sum, x) in e.iter_mut().zip(magnitudes(w)) {
+            *sum = sum.wrapping_add(x);
+        }
     }
-    [total_error_0, total_error_1, total_error_2, total_error_3, total_error_4]
+    e
 }
 
 /// `FLAC__fixed_compute_best_predictor`: picks the fixed predictor order with the smallest sum
@@ -93,17 +129,6 @@ pub fn total_errors_32(data: &[i32]) -> [u32; 5] {
 /// sample of each order. The sums are 32-bit and wrap as in C; the caller uses this version
 /// only when they cannot overflow.
 pub fn compute_best_predictor(
-    signal: &[i32],
-    at: usize,
-    data_len: u32,
-    residual_bits_per_sample: &mut [f32; MAX_FIXED_ORDER + 1],
-) -> u32 {
-    compute_best_predictor_inline(signal, at, data_len, residual_bits_per_sample)
-}
-
-/// The body of [`compute_best_predictor`], for the copies compiled for newer processors.
-#[inline(always)]
-pub fn compute_best_predictor_inline(
     signal: &[i32],
     at: usize,
     data_len: u32,
@@ -141,19 +166,9 @@ pub fn best_predictor_for_errors(
 pub fn total_errors_64(data: &[i32]) -> [u64; 5] {
     let mut e = [0u64; 5];
     for w in data.windows(5) {
-        let (d0, d1, d2, d3, d4) = (w[4], w[3], w[2], w[1], w[0]);
-        e[0] = e[0].wrapping_add(u64::from(local_abs(d0)));
-        e[1] = e[1].wrapping_add(u64::from(local_abs(d0.wrapping_sub(d1))));
-        e[2] = e[2].wrapping_add(u64::from(local_abs(d0.wrapping_sub(d1.wrapping_mul(2)).wrapping_add(d2))));
-        e[3] = e[3].wrapping_add(u64::from(local_abs(
-            d0.wrapping_sub(d1.wrapping_mul(3)).wrapping_add(d2.wrapping_mul(3)).wrapping_sub(d3),
-        )));
-        e[4] = e[4].wrapping_add(u64::from(local_abs(
-            d0.wrapping_sub(d1.wrapping_mul(4))
-                .wrapping_add(d2.wrapping_mul(6))
-                .wrapping_sub(d3.wrapping_mul(4))
-                .wrapping_add(d4),
-        )));
+        for (sum, x) in e.iter_mut().zip(magnitudes(w)) {
+            *sum = sum.wrapping_add(u64::from(x));
+        }
     }
     e
 }
@@ -175,17 +190,6 @@ pub fn magnitude_bits(data: &[i32]) -> u32 {
 /// small enough, runs of residuals are first summed in 32 bits (which cannot overflow over a
 /// run) and the run totals added in 64 bits. Integer sums do not depend on the order.
 pub fn compute_best_predictor_wide(
-    signal: &[i32],
-    at: usize,
-    data_len: u32,
-    residual_bits_per_sample: &mut [f32; MAX_FIXED_ORDER + 1],
-) -> u32 {
-    compute_best_predictor_wide_inline(signal, at, data_len, residual_bits_per_sample)
-}
-
-/// The body of [`compute_best_predictor_wide`], for the copies compiled for newer processors.
-#[inline(always)]
-pub fn compute_best_predictor_wide_inline(
     signal: &[i32],
     at: usize,
     data_len: u32,
@@ -245,20 +249,11 @@ fn check_orders(
 /// `FLAC__fixed_compute_best_predictor_limit_residual`: for samples so wide that a residual
 /// may not fit in 32 bits. Works in 64 bits and rules out the orders whose residual would
 /// overflow. Unlike the versions above it also sums over the four warm-up samples (the loop
-/// starts at `data[-4]`), while still dividing by `data_len`.
-pub fn compute_best_predictor_limit_residual(
-    signal: &[i32],
-    at: usize,
-    data_len: u32,
-    residual_bits_per_sample: &mut [f32; MAX_FIXED_ORDER + 1],
-) -> u32 {
-    compute_best_predictor_limit_residual_inline(signal, at, data_len, residual_bits_per_sample)
-}
-
-/// The body of [`compute_best_predictor_limit_residual`], for the copies compiled for newer processors.
+/// starts at `data[-4]`), while still dividing by `data_len`. With samples of 33 bits it is
+/// `FLAC__fixed_compute_best_predictor_limit_residual_33bit`.
 #[inline(always)]
-pub fn compute_best_predictor_limit_residual_inline(
-    signal: &[i32],
+pub fn compute_best_predictor_limit_residual<S: Sample>(
+    signal: &[S],
     at: usize,
     data_len: u32,
     residual_bits_per_sample: &mut [f32; MAX_FIXED_ORDER + 1],
@@ -266,7 +261,7 @@ pub fn compute_best_predictor_limit_residual_inline(
     let data = &signal[at - 4..at + data_len as usize];
     let mut total_error = [0u64; 5];
     let mut order_is_valid = [true; 5];
-    let d = |k: usize| i64::from(data[k]);
+    let d = |k: usize| -> i64 { data[k].into() };
 
     // for(i = -4; i < (int)data_len; i++): k is i + 4
     for k in 0..data.len() {
@@ -295,137 +290,11 @@ pub fn compute_best_predictor_limit_residual_inline(
     check_orders(&total_error, &order_is_valid, data_len, residual_bits_per_sample)
 }
 
-/// `FLAC__fixed_compute_best_predictor_limit_residual_33bit`: as
-/// [`compute_best_predictor_limit_residual`] for the 33-bit side channel of 32-bit stereo.
-pub fn compute_best_predictor_limit_residual_33bit(
-    signal: &[i64],
-    at: usize,
-    data_len: u32,
-    residual_bits_per_sample: &mut [f32; MAX_FIXED_ORDER + 1],
-) -> u32 {
-    let data = &signal[at - 4..at + data_len as usize];
-    let mut total_error = [0u64; 5];
-    let mut order_is_valid = [true; 5];
-    let d = |k: usize| data[k];
-
-    for k in 0..data.len() {
-        let error_0 = local_abs64(d(k));
-        let error_1 = if k > 0 { local_abs64(d(k).wrapping_sub(d(k - 1))) } else { 0 };
-        let error_2 =
-            if k > 1 { local_abs64(d(k).wrapping_sub(d(k - 1).wrapping_mul(2)).wrapping_add(d(k - 2))) } else { 0 };
-        let error_3 = if k > 2 {
-            local_abs64(
-                d(k).wrapping_sub(d(k - 1).wrapping_mul(3)).wrapping_add(d(k - 2).wrapping_mul(3)).wrapping_sub(d(k - 3)),
-            )
-        } else {
-            0
-        };
-        let error_4 = if k > 3 {
-            local_abs64(
-                d(k).wrapping_sub(d(k - 1).wrapping_mul(4))
-                    .wrapping_add(d(k - 2).wrapping_mul(6))
-                    .wrapping_sub(d(k - 3).wrapping_mul(4))
-                    .wrapping_add(d(k - 4)),
-            )
-        } else {
-            0
-        };
-
-        let errors = [error_0, error_1, error_2, error_3, error_4];
-        for o in 0..5 {
-            total_error[o] = total_error[o].wrapping_add(errors[o]);
-            if errors[o] > i32::MAX as u64 {
-                order_is_valid[o] = false;
-            }
-        }
-    }
-
-    check_orders(&total_error, &order_is_valid, data_len, residual_bits_per_sample)
-}
-
 /// `FLAC__fixed_compute_residual`: the residual of the fixed predictor of the given order over
-/// `signal[at..at + data_len]`, in wrapping 32-bit arithmetic.
-pub fn compute_residual(signal: &[i32], at: usize, data_len: u32, order: u32, residual: &mut [i32]) {
-    compute_residual_inline(signal, at, data_len, order, residual)
-}
-
-/// The body of [`compute_residual`], for the copies compiled for newer processors.
+/// `signal[at..at + data_len]`, in wrapping 32-bit arithmetic. The low 32 bits of what
+/// `FLAC__fixed_compute_residual_wide` and `FLAC__fixed_compute_residual_wide_33bit` work out in 64 are the same.
 #[inline(always)]
-pub fn compute_residual_inline(signal: &[i32], at: usize, data_len: u32, order: u32, residual: &mut [i32]) {
-    let n = data_len as usize;
-    let order = order as usize;
-    debug_assert!(order <= MAX_FIXED_ORDER);
-    let data = &signal[at - order..at + n];
-    let residual = &mut residual[..n];
-    match order {
-        0 => residual.copy_from_slice(data),
-        1 => {
-            for (r, w) in residual.iter_mut().zip(data.windows(2)) {
-                // residual[i] = data[i] - data[i-1];
-                *r = w[1].wrapping_sub(w[0]);
-            }
-        }
-        2 => {
-            for (r, w) in residual.iter_mut().zip(data.windows(3)) {
-                // residual[i] = data[i] - 2*data[i-1] + data[i-2];
-                *r = w[2].wrapping_sub(w[1].wrapping_mul(2)).wrapping_add(w[0]);
-            }
-        }
-        3 => {
-            for (r, w) in residual.iter_mut().zip(data.windows(4)) {
-                // residual[i] = data[i] - 3*data[i-1] + 3*data[i-2] - data[i-3];
-                *r = w[3].wrapping_sub(w[2].wrapping_mul(3)).wrapping_add(w[1].wrapping_mul(3)).wrapping_sub(w[0]);
-            }
-        }
-        _ => {
-            for (r, w) in residual.iter_mut().zip(data.windows(5)) {
-                // residual[i] = data[i] - 4*data[i-1] + 6*data[i-2] - 4*data[i-3] + data[i-4];
-                *r = w[4]
-                    .wrapping_sub(w[3].wrapping_mul(4))
-                    .wrapping_add(w[2].wrapping_mul(6))
-                    .wrapping_sub(w[1].wrapping_mul(4))
-                    .wrapping_add(w[0]);
-            }
-        }
-    }
-}
-
-/// `FLAC__fixed_compute_residual_wide`: as [`compute_residual`] with the arithmetic in 64 bits
-/// and the result truncated to 32.
-pub fn compute_residual_wide(signal: &[i32], at: usize, data_len: u32, order: u32, residual: &mut [i32]) {
-    let n = data_len as usize;
-    let order = order as usize;
-    debug_assert!(order <= MAX_FIXED_ORDER);
-    let data = &signal[at - order..at + n];
-    let residual = &mut residual[..n];
-    let x = |v: i32| i64::from(v);
-    match order {
-        0 => residual.copy_from_slice(data),
-        1 => {
-            for (r, w) in residual.iter_mut().zip(data.windows(2)) {
-                *r = (x(w[1]) - x(w[0])) as i32;
-            }
-        }
-        2 => {
-            for (r, w) in residual.iter_mut().zip(data.windows(3)) {
-                *r = (x(w[2]) - 2 * x(w[1]) + x(w[0])) as i32;
-            }
-        }
-        3 => {
-            for (r, w) in residual.iter_mut().zip(data.windows(4)) {
-                *r = (x(w[3]) - 3 * x(w[2]) + 3 * x(w[1]) - x(w[0])) as i32;
-            }
-        }
-        _ => {
-            for (r, w) in residual.iter_mut().zip(data.windows(5)) {
-                *r = (x(w[4]) - 4 * x(w[3]) + 6 * x(w[2]) - 4 * x(w[1]) + x(w[0])) as i32;
-            }
-        }
-    }
-}
-
-/// `FLAC__fixed_compute_residual_wide_33bit`: as [`compute_residual_wide`] for 33-bit samples.
-pub fn compute_residual_wide_33bit(signal: &[i64], at: usize, data_len: u32, order: u32, residual: &mut [i32]) {
+pub fn compute_residual<S: Sample>(signal: &[S], at: usize, data_len: u32, order: u32, residual: &mut [i32]) {
     let n = data_len as usize;
     let order = order as usize;
     debug_assert!(order <= MAX_FIXED_ORDER);
@@ -433,33 +302,41 @@ pub fn compute_residual_wide_33bit(signal: &[i64], at: usize, data_len: u32, ord
     let residual = &mut residual[..n];
     match order {
         0 => {
-            for (r, &d) in residual.iter_mut().zip(data) {
-                *r = d as i32;
+            for (r, d) in residual.iter_mut().zip(data) {
+                *r = d.low();
             }
         }
         1 => {
             for (r, w) in residual.iter_mut().zip(data.windows(2)) {
-                *r = w[1].wrapping_sub(w[0]) as i32;
+                // residual[i] = data[i] - data[i-1];
+                *r = w[1].low().wrapping_sub(w[0].low());
             }
         }
         2 => {
             for (r, w) in residual.iter_mut().zip(data.windows(3)) {
-                *r = w[2].wrapping_sub(w[1].wrapping_mul(2)).wrapping_add(w[0]) as i32;
+                // residual[i] = data[i] - 2*data[i-1] + data[i-2];
+                *r = w[2].low().wrapping_sub(w[1].low().wrapping_mul(2)).wrapping_add(w[0].low());
             }
         }
         3 => {
             for (r, w) in residual.iter_mut().zip(data.windows(4)) {
-                *r = w[3].wrapping_sub(w[2].wrapping_mul(3)).wrapping_add(w[1].wrapping_mul(3)).wrapping_sub(w[0])
-                    as i32;
+                // residual[i] = data[i] - 3*data[i-1] + 3*data[i-2] - data[i-3];
+                *r = w[3]
+                    .low()
+                    .wrapping_sub(w[2].low().wrapping_mul(3))
+                    .wrapping_add(w[1].low().wrapping_mul(3))
+                    .wrapping_sub(w[0].low());
             }
         }
         _ => {
             for (r, w) in residual.iter_mut().zip(data.windows(5)) {
+                // residual[i] = data[i] - 4*data[i-1] + 6*data[i-2] - 4*data[i-3] + data[i-4];
                 *r = w[4]
-                    .wrapping_sub(w[3].wrapping_mul(4))
-                    .wrapping_add(w[2].wrapping_mul(6))
-                    .wrapping_sub(w[1].wrapping_mul(4))
-                    .wrapping_add(w[0]) as i32;
+                    .low()
+                    .wrapping_sub(w[3].low().wrapping_mul(4))
+                    .wrapping_add(w[2].low().wrapping_mul(6))
+                    .wrapping_sub(w[1].low().wrapping_mul(4))
+                    .wrapping_add(w[0].low());
             }
         }
     }
@@ -467,19 +344,8 @@ pub fn compute_residual_wide_33bit(signal: &[i64], at: usize, data_len: u32, ord
 
 #[cfg(test)]
 mod tests {
+    use super::super::made::noise;
     use super::*;
-
-    fn noise(n: usize, bits: u32, seed: u64) -> Vec<i32> {
-        let mut s = seed | 1;
-        (0..n)
-            .map(|_| {
-                s ^= s << 13;
-                s ^= s >> 7;
-                s ^= s << 17;
-                (s as i32) >> (32 - bits)
-            })
-            .collect()
-    }
 
     /// The decoder's side of the fixed predictors, to check the residuals against.
     fn restore(residual: &[i32], order: usize, warmup: &[i32]) -> Vec<i32> {
@@ -506,20 +372,12 @@ mod tests {
             for order in 0..=4u32 {
                 let n = (signal.len() - order as usize) as u32;
                 let mut residual = vec![0i32; n as usize];
-                if bits + order <= 32 {
-                    compute_residual(&signal, order as usize, n, order, &mut residual);
-                    assert_eq!(restore(&residual, order as usize, &signal[..order as usize]), signal);
-                }
-                // The wide version agrees wherever the residual fits in 32 bits.
-                let mut wide = vec![0i32; n as usize];
-                compute_residual_wide(&signal, order as usize, n, order, &mut wide);
-                if bits + order <= 32 {
-                    assert_eq!(wide, residual, "bits {bits} order {order}");
-                }
+                compute_residual(&signal, order as usize, n, order, &mut residual);
+                assert_eq!(restore(&residual, order as usize, &signal[..order as usize]), signal);
                 let signal64: Vec<i64> = signal.iter().map(|&v| i64::from(v)).collect();
-                let mut wide33 = vec![0i32; n as usize];
-                compute_residual_wide_33bit(&signal64, order as usize, n, order, &mut wide33);
-                assert_eq!(wide33, wide, "bits {bits} order {order}");
+                let mut wide = vec![0i32; n as usize];
+                compute_residual(&signal64, order as usize, n, order, &mut wide);
+                assert_eq!(wide, residual, "bits {bits} order {order}");
             }
         }
     }
@@ -625,14 +483,14 @@ mod tests {
 
         let signal64: Vec<i64> = silence.iter().map(|&v| i64::from(v)).collect();
         let mut rbps64 = [0f32; 5];
-        assert_eq!(compute_best_predictor_limit_residual_33bit(&signal64, 4, 96, &mut rbps64), 0);
+        assert_eq!(compute_best_predictor_limit_residual(&signal64, 4, 96, &mut rbps64), 0);
         assert_eq!(rbps64, rbps);
 
         // On ordinary data the 32-bit and 33-bit versions agree.
         let signal = noise(300, 30, 5);
         let signal64: Vec<i64> = signal.iter().map(|&v| i64::from(v)).collect();
         let a = compute_best_predictor_limit_residual(&signal, 4, 296, &mut rbps);
-        let b = compute_best_predictor_limit_residual_33bit(&signal64, 4, 296, &mut rbps64);
+        let b = compute_best_predictor_limit_residual(&signal64, 4, 296, &mut rbps64);
         assert_eq!(a, b);
         assert_eq!(rbps, rbps64);
     }

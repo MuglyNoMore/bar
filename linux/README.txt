@@ -24,10 +24,12 @@ Online lookups use curl. Making MP3 needs FFmpeg libraries built with LAME, as d
 are. The ffmpeg command-line program is optional for development tests.
 
 barfoo's FLAC decoder and encoder are ported from libFLAC, whose licence is in COPYING.Xiph.
-The lossless integer PCM and DSD codec is based on WavPack 5.9.0, licensed under COPYING.WavPack.
+The WavPack codec is ported from WavPack 5.9.0, licensed under COPYING.WavPack.
 The MLP and TrueHD decoder is ported from the Rust crates truehd and oamd, licensed under COPYING.truehd.
-The DTS-HD Master Audio decoder and the DSD filter are under the GNU LGPL 2.1 or later. COPYING.DTS
-says where their source is.
+The ALAC decoder follows Apple's reference decoder, licensed under COPYING.alac.
+The decoders for DTS-HD Master Audio, Monkey's Audio, TAK and WMA Lossless, the DSD filter and the
+writer of HDMI bitstreams are under the GNU LGPL 2.1 or later, and so is the resampler, which is
+ported from libsoxr. COPYING.DTS and COPYING.soxr say where their source is.
 
 Phone app
 ---------

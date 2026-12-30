@@ -1,5 +1,6 @@
 package org.barfoo.remote
 
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -27,6 +28,9 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
         private set
     var tracks by mutableStateOf(listOf<Track>())
         private set
+    /** The playlist that [tracks] are of: for a while not yet the one [selected]. */
+    var listed by mutableStateOf<Long?>(null)
+        private set
     var message by mutableStateOf<String?>(null)
     /** The search box's text, kept while the search screen is closed. */
     var query by mutableStateOf("")
@@ -51,6 +55,11 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
      */
     private var refreshing = Mutex()
     private var rev = -1L
+    /** The revision when last asked. */
+    private var seen = -1L
+    /** When the playlists were last loaded, and how long that took, in ms. */
+    private var loaded = 0L
+    private var took = 0L
     /** The playing playlist and track last followed. */
     private var followed: Pair<Long, Long>? = null
 
@@ -87,6 +96,7 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
         status = null
         playlists = listOf()
         tracks = listOf()
+        listed = null
         selected = null
         rev = -1
         followed = null
@@ -99,9 +109,9 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
     /**
      * Read the player's state, and its playlists and the selected one's tracks when they have
      * changed. Nothing read is kept once [api] is another player's or none, and the tracks
-     * only while their playlist is still the one selected.
+     * only while their playlist is still the one selected. With [now] they are read however long they are.
      */
-    private suspend fun refresh(a: Api): Unit = refreshing.withLock {
+    private suspend fun refresh(a: Api, now: Boolean = false): Unit = refreshing.withLock {
         if (api !== a) return
         val s = withContext(Dispatchers.IO) { a.status() }
         if (api !== a) return
@@ -119,7 +129,11 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
             selected = s.playlist
             rev = -1
         }
-        if (s.rev != rev) {
+        // While tracks are being added it changes each time: long lists are loaded for a tenth of the time at most then.
+        val begun = SystemClock.elapsedRealtime()
+        val settled = now || moved || rev == -1L || s.rev == seen || begun - loaded > 10 * took
+        seen = s.rev
+        if (s.rev != rev && settled) {
             val lists = withContext(Dispatchers.IO) { a.playlists() }
             if (api !== a) return
             playlists = lists
@@ -130,7 +144,10 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
             // Another tab chosen meanwhile: select() has set rev to -1, and its refresh loads that one.
             if (selected == sel) {
                 tracks = rows
+                listed = sel
                 rev = s.rev
+                loaded = SystemClock.elapsedRealtime()
+                took = loaded - begun
             }
         }
         if (moved) follow++
@@ -156,7 +173,7 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { block(a) }
-                refresh(a)
+                refresh(a, now = true)
                 if (api === a) message = null
             } catch (e: Exception) {
                 if (api === a) message = e.message ?: "Request failed"

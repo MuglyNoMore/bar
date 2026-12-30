@@ -18,8 +18,12 @@
 mod bits;
 mod codes;
 mod core;
-mod exss;
+pub mod exss;
 mod fast;
+#[cfg(target_arch = "x86_64")]
+mod join;
+#[cfg(target_arch = "x86_64")]
+mod samples;
 mod synth;
 pub mod made;
 mod tables;
@@ -32,6 +36,7 @@ mod x96;
 mod xll;
 
 use self::core::{Core, Header};
+pub use bits::crc16;
 use bits::word;
 use xll::{CoreSamples, Got, Xll};
 
@@ -138,6 +143,20 @@ impl Format {
     }
 }
 
+/// The rate and FFmpeg's ids of the channels that a packet with nothing lossless in it is decoded to. The extensions are looked
+/// for, as headers name some that aren't there or can't be read.
+pub fn lossy(packet: &[u8]) -> Option<(u32, Vec<i32>)> {
+    let h = Header::read(packet).ok().filter(|_| word(packet, 0) == core::SYNC)?;
+    let outside = packet.get(h.size.next_multiple_of(4)..).unwrap_or_default();
+    let parts = if word(outside, 0) == exss::SYNC { exss::Exss::default().read(outside).unwrap_or_default() } else { Default::default() };
+    let part = |at: &Option<std::ops::Range<usize>>| at.clone().and_then(|at| outside.get(at));
+    let mut core = Core::new();
+    core.read(packet, &h, part(&parts.xxch)).ok()?;
+    core.read_x96(packet, &h, part(&parts.x96));
+    let mask = core.speakers(&h).ok()?.iter().fold(0, |m, s| m | 1 << s);
+    Some((h.rate << core.has_x96() as u32, speaker::channels(mask).iter().map(|c| i32::from(c.0)).collect()))
+}
+
 /// What came of a packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Decoded {
@@ -186,7 +205,11 @@ impl Decoder {
             None => packet,
         };
         let parts = match word(outside, 0) {
-            exss::SYNC => self.exss.read(outside),
+            exss::SYNC => match self.exss.read(outside) {
+                // Decoded without that some channels would be missing.
+                Ok(_) if !self.exss.known => damaged("no description of the channels yet"),
+                parts => parts,
+            },
             _ => damaged("no extension substream"),
         };
         let parts = match parts {
@@ -206,7 +229,8 @@ impl Decoder {
             }
         };
         let got = match got {
-            Err(e @ Error::Unsupported(_)) => return Err(e),
+            // In a stream that was being decoded that is damage: the core is heard.
+            Err(e @ Error::Unsupported(_)) if self.format.is_none() => return Err(e),
             Err(e) if header.is_none() => return Err(e),
             Err(_) => Got::Nothing,
             Ok(Got::Nothing) if header.is_none() => return damaged("no lossless frame"),
@@ -249,6 +273,9 @@ impl Decoder {
     /// Add what the lossless part made to `out`.
     fn deliver(&mut self, out: &mut Vec<i32>, sound: bool) -> Result<Decoded> {
         let now = Format { rate: self.xll.rate, bits: self.xll.bits(), channels: speaker::channels(self.xll.mask) };
+        if now.channels.is_empty() {
+            return damaged("channels without a speaker");
+        }
         let format = self.format.get_or_insert_with(|| now.clone());
         if format.rate != now.rate || format.bits < now.bits || now.channels.iter().any(|c| !format.channels.contains(c)) {
             return Err(Error::Changed);

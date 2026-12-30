@@ -1,4 +1,4 @@
-# Orders of instructions for small ARM cores
+# Orders of instructions
 
 barfoo's assembly for cores that run instructions in the order given (Cortex-A55 and A510) is in orders found by these scripts:
 hundreds come from a scheduler that knows what instructions cost, then the best are changed a little and timed, over and
@@ -22,3 +22,11 @@ the lines that come out. If it does something else than before, `present` in the
 
 `arm32` has the same for the 32-bit loops, but only the scheduler: `wavpack.py`, `rice.py`, `dst.py <a|b> <seconds> <processes>`
 and `dsd.py <two|one> <seconds> <processes>` print an order and the cycles they foretell.
+
+`x86` does it for the resampler's loops on x86-64 ([src/soxr/x86.rs](../../src/soxr/x86.rs)), on the computer it runs on, which must have AVX2 and FMA. It
+needs only Python and `rustc`. `CORE` is the number of the core to time on (2).
+
+- `race.py time` times the loops as they are in the source.
+- `race.py find <loop> <pd|ps> [seconds]` looks for a better order (`filter`, `filter_down` or `filter_up`, for `f64` or `f32`), says how it compares and
+  prints the lines for the source. Give it at least ten minutes. The test `assembly_as_the_loops` says whether they do what the loops in Rust do.
+- What a loop does is in `loops.py`, what instructions cost (a Broadwell's) in `KINDS` in `sched.py`.

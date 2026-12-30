@@ -123,6 +123,8 @@ struct State {
     parked: usize,
     waiting: usize,
     jobs: Vec<Job>,
+    /// How many of them can use several threads and aren't done.
+    sharing: usize,
     /// How fast each kind of track goes, for the time left.
     paces: Vec<Pace>,
     told: Instant,
@@ -149,16 +151,25 @@ impl State {
     /// The threads that each DST track may use: 1 while all are needed for tracks of their own.
     fn share(&self) -> usize {
         let spare = self.total.max(self.mode.threads).saturating_sub(self.tracks_left());
-        match self.jobs.iter().filter(|j| j.shares && j.at < 1.0).count() {
+        match self.sharing {
             0 => 1,
             sharing => (1 + spare / sharing).min(MOST_LENT),
         }
     }
 
+    /// A track is so far. Returns its kind, and the work done since it was last told of.
+    fn reached(&mut self, job: usize, at: f64) -> (usize, f64) {
+        let job = &mut self.jobs[job];
+        let open = |at: f64| usize::from(job.shares && at < 1.0);
+        self.sharing = self.sharing + open(at) - open(job.at);
+        let work = job.work * (at - job.at).max(0.0);
+        job.at = at;
+        (job.kind, work)
+    }
+
     /// The threads at work.
     fn in_use(&self) -> usize {
-        let sharing = self.jobs.iter().filter(|j| j.shares && j.at < 1.0).count();
-        self.mode.threads.min(self.tracks_left()) + sharing * (self.share() - 1)
+        self.mode.threads.min(self.tracks_left()) + self.sharing * (self.share() - 1)
     }
 
     /// Go on with the measurement, if there is one.
@@ -279,7 +290,7 @@ impl Crew {
         let usual = Mode { threads: wanted.unwrap_or_else(cores).clamp(1, most), pinned: false };
         let size = if wanted.is_some() { usual.threads } else { logical().min(most).max(usual.threads) };
         let mut kinds: Vec<(&str, u32, u8, u16)> = Vec::new();
-        let jobs = tracks
+        let jobs: Vec<Job> = tracks
             .iter()
             .map(|t| {
                 let kind = (t.codec.as_str(), t.rate, t.bits, t.channels);
@@ -302,6 +313,7 @@ impl Crew {
             running: 0,
             parked: 0,
             waiting: tracks.len(),
+            sharing: jobs.iter().filter(|j| j.shares).count(),
             jobs,
             paces: vec![Pace::default(); kinds.len()],
             told: Instant::now(),
@@ -341,16 +353,21 @@ impl Worker {
 
     /// Wait until this thread may begin another track. False when there is none left.
     pub fn enter(&mut self, cancel: &AtomicBool) -> bool {
-        self.leave();
         let crew = self.crew.clone();
         let mut s = crew.state.lock().unwrap();
+        // Where it goes straight on with the next track the others needn't hear of it: with short tracks they would do little else.
+        let mut left = self.leave(&mut s);
         loop {
-            if s.waiting == 0 || cancel.load(Ordering::Relaxed) {
-                return false;
-            }
+            let over = s.waiting == 0 || cancel.load(Ordering::Relaxed);
             // Tracks half done come first.
-            if s.parked == 0 && s.running < s.mode.threads {
+            if !over && s.parked == 0 && s.running < s.mode.threads {
                 break;
+            }
+            if std::mem::take(&mut left) {
+                crew.wake.notify_all();
+            }
+            if over {
+                return false;
             }
             s = crew.wake.wait_timeout(s, Duration::from_millis(100)).unwrap().0;
         }
@@ -378,9 +395,7 @@ impl Worker {
         let now = Instant::now();
         let time = (now - self.seen).as_secs_f64();
         self.seen = now;
-        let job = &mut s.jobs[self.job];
-        let (kind, work) = (job.kind, job.work * (at - job.at).max(0.0));
-        job.at = at;
+        let (kind, work) = s.reached(self.job, at);
         s.paces[kind].follow(work, time);
         let measured = s.test.as_mut().filter(|t| t.measuring);
         let stretch = if measured.is_some() { s.stretch } else { 0 };
@@ -410,7 +425,7 @@ impl Worker {
 
     /// Its track failed: nothing of it is left to do.
     pub fn failed(&mut self) {
-        self.crew.state.lock().unwrap().jobs[self.job].at = 1.0;
+        self.crew.state.lock().unwrap().reached(self.job, 1.0);
     }
 
     /// Wait here while there are more threads than there should be, and move to the right core.
@@ -464,22 +479,24 @@ impl Worker {
         }
     }
 
-    /// Done with its track.
-    fn leave(&mut self) {
-        let mut s = self.crew.state.lock().unwrap();
+    /// Done with its track. Returns whether it had one.
+    fn leave(&mut self, s: &mut State) -> bool {
         if let Some(core) = self.core.take() {
             s.loads[core] -= 1;
         }
-        if std::mem::take(&mut self.running) {
-            s.running -= 1;
-            self.crew.wake.notify_all();
-        }
+        let had = std::mem::take(&mut self.running);
+        s.running -= usize::from(had);
+        had
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.leave();
+        let crew = self.crew.clone();
+        let had = self.leave(&mut crew.state.lock().unwrap());
+        if had {
+            crew.wake.notify_all();
+        }
     }
 }
 
@@ -607,5 +624,42 @@ mod affinity {
 
     pub fn set(_: &Place) -> Option<Place> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// However tracks go on, fail and end, the ones that can use several threads are counted right, and no thread is left waiting.
+    #[test]
+    fn every_track_has_its_turn() {
+        let tracks: Vec<Track> = (0..500).map(|i| Track { codec: ["flac", "dst", "wavpack"][i % 3].into(), duration: 1.0 + i as f64, rate: 44_100, channels: 2, ..Default::default() }).collect();
+        for wanted in [Some(1), Some(7), None] {
+            let crew = Crew::new(&tracks, wanted);
+            let (next, cancel) = (std::sync::atomic::AtomicUsize::new(0), AtomicBool::new(false));
+            std::thread::scope(|s| {
+                for _ in 0..crew.size {
+                    s.spawn(|| {
+                        let mut w = Worker::new(crew.clone());
+                        while w.enter(&cancel) {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            w.begin(i);
+                            for at in [0.3, 0.2, 1.0].into_iter().take(1 + i % 3) {
+                                w.progress(at);
+                                w.hold(&cancel);
+                                let s = crew.state.lock().unwrap();
+                                assert_eq!(s.sharing, s.jobs.iter().filter(|j| j.shares && j.at < 1.0).count());
+                            }
+                            if i % 3 < 2 {
+                                w.failed();
+                            }
+                        }
+                    });
+                }
+            });
+            let s = crew.state.lock().unwrap();
+            assert_eq!((next.into_inner(), s.sharing, s.running, s.parked, s.waiting), (500, 0, 0, 0, 0));
+        }
     }
 }

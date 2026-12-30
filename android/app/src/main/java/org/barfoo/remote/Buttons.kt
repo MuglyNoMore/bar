@@ -44,7 +44,7 @@ class Buttons(private val service: EngineService, private val changed: () -> Uni
     private val session = MediaSession(service, "barfoo").apply {
         setCallback(object : MediaSession.Callback() {
             override fun onPlay() = play()
-            override fun onPause() { if (track && !paused) call { pause() } }
+            override fun onPause() { if (track) call { pause(true) } }
             override fun onSkipToNext() = call { next() }
             override fun onSkipToPrevious() = call { prev() }
             override fun onStop() = call { stop() }
@@ -64,7 +64,7 @@ class Buttons(private val service: EngineService, private val changed: () -> Uni
     private fun play() {
         val again = last
         if (track) {
-            if (paused) call { pause() }
+            call { pause(false) }
         } else if (again != null) call { play(again.first, again.second) }
     }
 
@@ -72,7 +72,7 @@ class Buttons(private val service: EngineService, private val changed: () -> Uni
     fun press(action: String) = when (action) {
         PREVIOUS -> call { prev() }
         NEXT -> call { next() }
-        else -> if (track && !paused) call { pause() } else play()
+        else -> if (track && !paused) call { pause(true) } else play()
     }
 
     /** What the engine says that it plays: nothing, when there is no track in it. */

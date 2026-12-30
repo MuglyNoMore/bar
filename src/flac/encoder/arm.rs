@@ -19,7 +19,7 @@ use std::arch::asm;
 
 use super::super::fixed;
 use super::super::lpc::{self, FormState, SignalForms, MAX_LPC_ORDER};
-use super::super::md5;
+use super::super::md5::{self, block_between, groups};
 use super::frame::{self, Arrangement, Kernels};
 use super::sve;
 
@@ -175,7 +175,7 @@ fn residual_wide(
     if sve::wanted(order) && sve::residual(signal, at, data_len, qlp_coeff, order, lp_quantization, residual, forms) {
         return;
     }
-    lpc::compute_residual_from_qlp_coefficients_wide_inline(signal, at, data_len, qlp_coeff, order, lp_quantization, residual)
+    lpc::compute_residual_from_qlp_coefficients_wide(signal, at, data_len, qlp_coeff, order, lp_quantization, residual)
 }
 
 /// [`lpc::compute_residual_from_qlp_coefficients`].
@@ -216,12 +216,12 @@ fn residual(
                     }
                 };
             }
-            by_order!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32);
+            by_order!(1 2 3 4 5 6 7 8 9 10 11 12);
         }
     }
     if done < n {
         let (at, left) = (at + done, (n - done) as u32);
-        lpc::compute_residual_from_qlp_coefficients_inline(
+        lpc::compute_residual_from_qlp_coefficients(
             signal, at, left, qlp_coeff, order as u32, lp_quantization, &mut residual[done..n],
         );
     }
@@ -294,20 +294,13 @@ fn autocorrelation_pair_vectors<const V: usize, const N: usize>(
         let mut taken = 0;
         while done + 8 * unit <= common {
             let Some(block) = blocks.get(taken) else { break };
-            let mut words = state;
-            macro_rules! then_group {
-                ($($group:ident)*) => {
-                    $(
-                        steps!(done, done + unit);
-                        done += unit;
-                        md5::groups::$group(&mut words, block);
-                    )*
+            macro_rules! unit_steps {
+                ($group:literal) => {
+                    steps!(done, done + unit);
+                    done += unit;
                 };
             }
-            then_group!(group_0 group_1 group_2 group_3 group_4 group_5 group_6 group_7);
-            for (state, word) in state.iter_mut().zip(words) {
-                *state = state.wrapping_add(word);
-            }
+            block_between!(state, block, unit_steps);
             taken += 1;
         }
         md5.taken(taken, state);
@@ -338,7 +331,6 @@ fn autocorrelation_pair(max_lag: u32) -> Option<lpc::AutocorrelationPairFn> {
         9..=10 => Some(autocorrelation_pair_vectors::<5, 10>),
         11..=12 => Some(autocorrelation_pair_vectors::<6, 12>),
         13..=14 => Some(autocorrelation_pair_vectors::<7, 14>),
-        15..=16 => Some(autocorrelation_pair_vectors::<8, 16>),
         _ => None,
     }
 }
@@ -501,7 +493,6 @@ fn precompute_partition_info_sums(
     sums: &mut [u64],
     residual_samples: u32,
     predictor_order: u32,
-    min_partition_order: u32,
     max_partition_order: u32,
     bps: u32,
 ) {
@@ -514,26 +505,9 @@ fn precompute_partition_info_sums(
         if wrap { partition_sums::<true>(residual, sums, step, order) } else { partition_sums::<false>(residual, sums, step, order) }
     };
     if !done {
-        frame::precompute_partition_info_sums_inline(
-            residual,
-            sums,
-            residual_samples,
-            predictor_order,
-            min_partition_order,
-            max_partition_order,
-            bps,
-        );
-        return;
+        return frame::precompute_partition_info_sums(residual, sums, residual_samples, predictor_order, max_partition_order, bps);
     }
-    let (mut sums, mut partitions) = (sums, partitions);
-    for _ in min_partition_order..max_partition_order {
-        let (above, below) = sums.split_at_mut(partitions);
-        partitions /= 2;
-        for (sum, pair) in below[..partitions].iter_mut().zip(above.as_chunks::<2>().0) {
-            *sum = pair[0].wrapping_add(pair[1]);
-        }
-        sums = below;
-    }
+    frame::merge_sums(sums, partitions);
 }
 
 /// The sums of the partitions of `step` samples, the first of which is `order` short. False if
@@ -939,28 +913,8 @@ rice_writer! {
 #[cfg(test)]
 mod tests {
     use super::super::super::bitwriter::BitWriter;
+    use super::super::super::made::Rng;
     use super::*;
-
-    struct Rng(u64);
-
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        /// A value of `bits` bits, signed: now and then one of the two extremes.
-        fn sample(&mut self, bits: u32) -> i32 {
-            let r = self.next();
-            match r % 13 {
-                0 => i32::MIN >> (32 - bits),
-                1 => i32::MAX >> (32 - bits),
-                _ => ((r >> 8) as i32) >> (32 - bits),
-            }
-        }
-    }
 
     #[test]
     fn fixed_predictors_match_the_portable_ones() {
@@ -989,7 +943,7 @@ mod tests {
     #[test]
     fn residuals_match_the_portable_ones() {
         let mut rng = Rng(0x1234_5678_9abc);
-        for order in 1..=MAX_LPC_ORDER {
+        for order in 1..=lpc::MOST_ORDER {
             for len in [0, 1, 7, 8, 9, 16, 100, 4096 - order] {
                 for (bits, precision) in [(8, 5), (16, 12), (16, 16), (17, 15), (24, 15), (16, 18)] {
                     let signal: Vec<i32> = (0..order + len).map(|_| rng.sample(bits)).collect();
@@ -1000,7 +954,7 @@ mod tests {
                     // Twice, the second time from the layout made for the first.
                     for _ in 0..2 {
                         residual(&signal, order, len as u32, &c, order as u32, shift, &mut a, &mut forms);
-                        lpc::compute_residual_from_qlp_coefficients_inline(&signal, order, len as u32, &c, order as u32, shift, &mut b);
+                        lpc::compute_residual_from_qlp_coefficients(&signal, order, len as u32, &c, order as u32, shift, &mut b);
                         assert_eq!(a, b, "order {order}, {len} samples of {bits} bits");
                     }
                 }
@@ -1021,7 +975,7 @@ mod tests {
                     let c: [i32; MAX_LPC_ORDER] = std::array::from_fn(|_| rng.sample(15));
                     let shift = (rng.next() % 16) as i32;
                     let (mut a, mut b) = (vec![0; len], vec![0; len]);
-                    lpc::compute_residual_from_qlp_coefficients_wide_inline(&signal, order, len as u32, &c, order as u32, shift, &mut b);
+                    lpc::compute_residual_from_qlp_coefficients_wide(&signal, order, len as u32, &c, order as u32, shift, &mut b);
                     let mut forms = SignalForms::default();
                     // Twice, the second time from the layout made for the first.
                     for _ in 0..2 {
@@ -1039,7 +993,7 @@ mod tests {
     fn autocorrelations_match_and_so_does_the_hash() {
         let mut rng = Rng(0xfeed_beef);
         let audio: Vec<u8> = (0..9000).map(|_| rng.next() as u8).collect();
-        for max_lag in 1..=16u32 {
+        for max_lag in 1..=14u32 {
             let pair = autocorrelation_pair(max_lag).unwrap();
             let single = lpc::autocorrelation_kernel(max_lag);
             for (len_a, len_b) in [(0, 0), (1, 3), (15, 16), (17, 300), (4096, 4096), (2048, 1024), (1000, 4097)] {
@@ -1088,8 +1042,8 @@ mod tests {
                             predictor_order,
                         );
                         let (mut want, mut got) = (vec![0u64; 512], vec![1u64; 512]);
-                        frame::precompute_partition_info_sums(&residual, &mut want, samples, predictor_order, 0, max_order, bps);
-                        precompute_partition_info_sums(&residual, &mut got, samples, predictor_order, 0, max_order, bps);
+                        frame::precompute_partition_info_sums(&residual, &mut want, samples, predictor_order, max_order, bps);
+                        precompute_partition_info_sums(&residual, &mut got, samples, predictor_order, max_order, bps);
                         let len = (2 << max_order) - 1;
                         assert_eq!(got[..len], want[..len], "block {blocksize} order {predictor_order} bits {bps}");
                         let mut from = 0;
@@ -1112,13 +1066,13 @@ mod tests {
     fn four_predictors_match_the_plain_ones() {
         let mut rng = Rng(41);
         for case in 0..40 {
-            for max_order in [1usize, 2, 6, 8, 12, 32] {
+            for max_order in [1usize, 2, 6, 8, 12] {
                 let autoc: [[f64; MAX_LPC_ORDER + 1]; 4] = std::array::from_fn(|_| {
                     let data: Vec<f64> = (0..500).map(|_| f64::from(rng.sample(16) as f32 * 0.3)).collect();
                     let mut autoc = [0.0; MAX_LPC_ORDER + 1];
                     match case {
                         0 => {}
-                        _ => lpc::autocorrelation_kernel(33)(&data, 33, &mut autoc),
+                        _ => lpc::autocorrelation_kernel(13)(&data, 13, &mut autoc),
                     }
                     autoc
                 });

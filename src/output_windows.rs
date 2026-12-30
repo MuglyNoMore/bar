@@ -65,11 +65,14 @@ pub struct DeviceOut {
 /// Interleaved left-justified samples as the device takes them: the top bytes of each, which
 /// is every valid bit.
 fn pack(samples: &[i32], channels: usize, map: &[Option<usize>], container: u16, buf: &mut Vec<u8>) {
-    let skip = 4 - container as usize / 8;
+    let width = container as usize / 8;
     buf.clear();
+    if map.len() == channels && map.iter().enumerate().all(|(i, src)| *src == Some(i)) {
+        return crate::httpd::top_bytes(samples, width, buf);
+    }
     for frame in samples.chunks_exact(channels) {
         for src in map {
-            buf.extend_from_slice(&src.map_or(0, |s| frame[s]).to_le_bytes()[skip..]);
+            buf.extend_from_slice(&src.map_or(0, |s| frame[s]).to_le_bytes()[4 - width..]);
         }
     }
 }
@@ -169,7 +172,7 @@ impl DeviceOut {
         } else if shared {
             let client = activate(&dev).map_err(|e| explain(e, device))?;
             let bits = if fmt.bits == 16 { 16 } else { 32 };
-            let (mask, map) = crate::speakers::wasapi_layouts(&fmt.chmap, channels).swap_remove(0);
+            let (mask, map) = crate::speakers::device_layouts(&fmt.chmap, channels).swap_remove(0);
             let w = wave(fmt.rate, fmt.channels, mask, bits, bits, KSDATAFORMAT_SUBTYPE_PCM);
             let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_ms as i64 * 10_000, 0, &w.Format, None) }
@@ -186,7 +189,7 @@ impl DeviceOut {
             };
             let probe = activate(&dev).map_err(|e| explain(e, device))?;
             let mut refused = None;
-            let found = crate::speakers::wasapi_layouts(&fmt.chmap, channels).into_iter().find_map(|(mask, map)| {
+            let found = crate::speakers::device_layouts(&fmt.chmap, channels).into_iter().find_map(|(mask, map)| {
                 candidates.iter().find_map(|(container, valid)| {
                     let w = wave(fmt.rate, map.len() as u16, mask, *container, *valid, KSDATAFORMAT_SUBTYPE_PCM);
                     match supports(&probe, &w) {
@@ -257,8 +260,11 @@ impl DeviceOut {
         unsafe { self.client.GetCurrentPadding() }.map(|p| p as f64 / self.fmt.rate as f64).unwrap_or(0.0)
     }
 
+    /// With nothing queued (after a seek) it goes on once there is something: started empty it would run dry at once.
     pub fn pause(&mut self, on: bool) {
-        let _ = self.set_running(!on);
+        if on || self.delay_secs() > 0.0 {
+            let _ = self.set_running(!on);
+        }
     }
 
     /// Discard queued audio (seek, stop, manual track change).
@@ -388,7 +394,35 @@ pub fn auto_device() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::pack;
+    use super::*;
+
+    /// Silence through the System output: it takes its time, stands still when paused, and is empty when told.
+    #[test]
+    #[ignore = "needs a device that is on"]
+    fn a_device_plays_pauses_and_empties() {
+        let fmt = PcmFormat { rate: 48_000, channels: 2, bits: 16, chmap: vec![0, 1], spdif: None };
+        let mut out = DeviceOut::open(crate::config::PIPEWIRE_DEVICE, &fmt, 200).unwrap();
+        let silence = |ms: usize| vec![0; ms * 48 * 2];
+        let begun = Instant::now();
+        out.write(&silence(600)).unwrap();
+        let took = begun.elapsed().as_secs_f64();
+        assert!(took > 0.25 && out.running && out.delay_secs() > 0.0, "{took} s");
+        out.pause(true);
+        let held = out.delay_secs();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!out.running && out.delay_secs() == held);
+        out.pause(false);
+        assert!(out.running);
+        // After a seek there is nothing to go on with until something comes.
+        out.pause(true);
+        out.flush();
+        out.pause(false);
+        assert!(!out.running && out.delay_secs() == 0.0);
+        out.write(&silence(50)).unwrap();
+        assert!(!out.running);
+        out.drain();
+        assert!(!out.running && out.delay_secs() == 0.0);
+    }
 
     #[test]
     fn packing_keeps_every_valid_bit() {
@@ -400,5 +434,7 @@ mod tests {
         assert_eq!(b, [0x03, 0x02, 0x01, 0, 0, 0, 0x56, 0x34, 0x12]);
         pack(&[0x1234_5678], 1, &[Some(0)], 32, &mut b);
         assert_eq!(b, [0x78, 0x56, 0x34, 0x12]);
+        pack(&[0x1234_0000, 0x0102_0000], 2, &[Some(0), Some(1)], 16, &mut b);
+        assert_eq!(b, [0x34, 0x12, 0x02, 0x01]);
     }
 }

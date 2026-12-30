@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Times barfoo's decoders against FFmpeg's, and its encoders against their first versions, on real music. See README.md."""
-import argparse, concurrent.futures, glob, hashlib, math, os, re, shlex, subprocess, sys
+import argparse, concurrent.futures, glob, hashlib, os, re, shlex, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -51,7 +51,9 @@ def bench_rs(read):
             keep.append(keep[-1] and m[2] in read(m[1]))
         elif keep[-1]:
             out.append(line)
-    return "".join(out)
+    text = "".join(out)
+    # Versions from before barfoo had demuxers of its own go through another crate.
+    return text if "ffmpeg-sys-next" in read("Cargo.toml") else text.replace("use ffmpeg_sys_next::*;", "use ffmpeg_next::ffi::*;")
 
 
 def source(version, folder):
@@ -80,6 +82,9 @@ def source(version, folder):
                "    pub fn decode(&mut self, packet: &[u8], out: &mut Vec<i32>) -> Result<Decoded> {\n        #[cfg(feature = \"cut\")]\n        crate::suite::tap(packet);\n")
         change("Cargo.toml", "[features]\n", "[features]\ncut = []\n")
     main = bench_rs(read)
+    if "ffmpeg-next =" not in read("Cargo.toml"):
+        # barfoo links to libavcodec alone. Here FFmpeg opens the clips, too.
+        change("Cargo.toml", 'features = ["avcodec"]', 'features = ["avcodec", "avformat"]')
     change("src/main.rs", 'Some("play") =>', 'Some("suite") => suite::run(&args[1..]),\n        Some("play") =>')
     if "stdarch_arm_neon" not in read("src/main.rs"):
         text = read("src/main.rs")
@@ -107,7 +112,7 @@ def build(version, target, cut=False):
     env = dict(os.environ, FFMPEG_DIR=deps, CARGO_TARGET_DIR=into, RUSTC_BOOTSTRAP="1")
     flags = [f"-L native={deps}/lib"]
     if clang:
-        libs += " bluray soxr mp3lame z"
+        libs += " bluray mp3lame z" + " soxr" * os.path.exists(f"{deps}/lib/libsoxr.a")  # older versions link to libsoxr
         ndk = sorted(glob.glob(HOME + "/Android/ndk/*"))[-1] + "/toolchains/llvm/prebuilt/linux-x86_64"
         cc, stub = f"{ndk}/bin/{clang}26-clang", os.path.join(WORK, f"aaudio-{target}")
         open(stub + ".c", "w").write(AAUDIO)

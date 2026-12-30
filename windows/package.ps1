@@ -6,15 +6,18 @@ param([string]$Apk)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$built = "$repo\target\release"
+$built = if ($env:CARGO_TARGET_DIR) { "$env:CARGO_TARGET_DIR\release" } else { "$repo\target\release" }
 $deps = "$env:VCPKG_ROOT\barfoo\x64-windows-release"
-if (-not (Test-Path "$built\gtk-4-1.dll")) { throw 'Run windows\build.ps1 first.' }
 $7z = "$env:ProgramFiles\7-Zip\7z.exe"
 if (-not (Test-Path $7z)) { throw '7-Zip not found.' }
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
 $crt = & $vswhere -latest -products * -find 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\*.dll' | Where-Object { $_ -notmatch 'onecore' }
 if (-not $dumpbin -or -not $crt) { throw 'dumpbin or the Visual C++ runtime not found in Visual Studio.' }
+# The program itself is asked: GTK's DLLs are there after a build without the window too.
+if (-not (Test-Path "$built\barfoo.exe") -or -not (& $dumpbin /nologo /dependents "$built\barfoo.exe" | Select-String -SimpleMatch 'gtk-4-1.dll')) {
+    throw "No barfoo.exe with a window in ${built}: run windows\build.ps1 first, without -DaemonOnly."
+}
 
 $out = "$repo\dist\barfoo"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
@@ -41,6 +44,8 @@ Copy-Item "$repo\COPYING.Xiph" "$out\licenses\flac.txt"
 Copy-Item "$repo\COPYING.WavPack" "$out\licenses\wavpack.txt"
 Copy-Item "$repo\COPYING.truehd" "$out\licenses\truehd.txt"
 Copy-Item "$repo\COPYING.DTS" "$out\licenses\dts.txt"
+Copy-Item "$repo\COPYING.soxr" "$out\licenses\soxr.txt"
+Copy-Item "$repo\COPYING.alac" "$out\licenses\alac.txt"
 if ($Apk) { Copy-Item $Apk "$out\barfoo-remote.apk" }
 
 # Nothing personal goes out: look for home folders in every file, as plain and as 16-bit text,

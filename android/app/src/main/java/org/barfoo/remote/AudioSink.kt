@@ -16,7 +16,6 @@ import android.net.LocalSocket
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Process
-import android.os.SystemClock
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -89,6 +88,12 @@ class AudioSink(private val context: Context) {
                                 Log.w("barfoo", "no audio output", e)
                                 JSONObject().put("error", e.message ?: "Android gives no audio output")
                             })
+                        }
+                        // Answered once the device is free, as the engine may open another output right after.
+                        'X' -> {
+                            out?.close()
+                            out = null
+                            to.write(ByteArray(12))
                         }
                         else -> {
                             val p = out ?: return
@@ -194,6 +199,12 @@ class Hdmi private constructor(
     }
 }
 
+/**
+ * How long, in milliseconds, [left] frames take to be heard, with some time for the device itself; never much longer than
+ * a whole [buffer] of them.
+ */
+internal fun drainMs(left: Long, rate: Int, buffer: Int): Long = minOf(left * 1000 / rate + 200, buffer * 1000L / rate + 500)
+
 /** An AudioTrack and what it was opened for. */
 private class Playing private constructor(
     private var track: AudioTrack,
@@ -269,14 +280,11 @@ private class Playing private constructor(
     fun drain(): Int {
         if (written == 0L) return 0
         if (!started) start()
-        // What is written is still played after this.
+        // What is written is still played after the stop, but Android says at once that it is at 0: only the clock tells
+        // when all has been heard.
+        val wait = drainMs(queued(), track.sampleRate, track.bufferSizeInFrames)
         track.stop()
-        val until = SystemClock.elapsedRealtime() + track.bufferSizeInFrames * 1000L / track.sampleRate + 500
-        while (queued() > 0 && SystemClock.elapsedRealtime() < until) {
-            Thread.sleep(10)
-            // Stopped, it may go back to 0 at the end.
-            if (heard > 0 && track.playbackHeadPosition == 0) break
-        }
+        Thread.sleep(wait)
         reset()
         return 0
     }
@@ -325,7 +333,9 @@ private class Playing private constructor(
                 return Playing(t, make, frame, opened)
             }
             if (bitstream != null) {
-                return attempt(0, "s16", AudioFormat.ENCODING_IEC61937, true) ?: run {
+                fun once() = attempt(0, "s16", AudioFormat.ENCODING_IEC61937, true)
+                // Android gives a device free only a little after the output before let go of it.
+                return once() ?: run { Thread.sleep(150); once() } ?: run {
                     Hdmi.refused += bitstream to hdmi.device?.id
                     throw IllegalStateException("Android doesn't pass $bitstream on")
                 }

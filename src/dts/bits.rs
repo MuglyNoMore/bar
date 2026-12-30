@@ -3,6 +3,7 @@
 //! Reads bits, most significant first, with Rice and Huffman codes, and checks the headers.
 
 use super::codes::{self, Book};
+use crate::mlp::bits::load;
 use std::sync::LazyLock;
 
 /// A bit reader over a slice. Past its end it gives zeros: ask `overran` afterwards.
@@ -12,24 +13,6 @@ pub struct Bits<'a> {
     at: usize,
     /// The bit where what is to be read ends. `data` may go on.
     end: usize,
-}
-
-/// Eight bytes from `from` on as a number, with zeros past the end.
-#[inline(always)]
-fn load(data: &[u8], from: usize) -> u64 {
-    match data.get(from..).and_then(|d| d.first_chunk()) {
-        Some(b) => u64::from_be_bytes(*b),
-        None => load_last(data, from),
-    }
-}
-
-#[inline(never)]
-fn load_last(data: &[u8], from: usize) -> u64 {
-    let mut last = [0; 8];
-    if let Some(d) = data.get(from..) {
-        last[..d.len()].copy_from_slice(d);
-    }
-    u64::from_be_bytes(last)
 }
 
 /// Two rows of Rice codes, for the assembly.
@@ -42,8 +25,6 @@ pub struct Two {
     pub at: [u64; 2],
     /// How many low bits their codes have.
     pub k: [u64; 2],
-    /// The bits of a group whose codes have no zeros in front.
-    pub least: [u64; 2],
     pub to: [*mut i32; 2],
     /// How many groups are left.
     pub groups: u64,
@@ -116,7 +97,7 @@ impl<'a> Bits<'a> {
 
     /// `N` at a time, which must fit in 57 bits.
     #[inline(always)]
-    fn signed_together<const N: usize>(&mut self, n: u32, to: &mut [i32]) {
+    pub fn signed_together<const N: usize>(&mut self, n: u32, to: &mut [i32]) {
         let (groups, rest) = to.as_chunks_mut::<N>();
         for group in groups {
             let mut window = self.window();
@@ -165,6 +146,24 @@ impl<'a> Bits<'a> {
 
     pub fn skip(&mut self, n: usize) {
         self.at += n;
+    }
+
+    /// The same, `n` bits further on.
+    #[inline(always)]
+    pub fn on(&self, n: usize) -> Self {
+        Bits { at: self.at + n, ..*self }
+    }
+
+    /// Whether so many bits more are there, be it behind the end.
+    #[cfg(target_arch = "x86_64")]
+    pub fn whole(&self, n: usize) -> bool {
+        self.at + n <= 8 * self.data.len()
+    }
+
+    /// All that is read from, also behind the end.
+    #[cfg(target_arch = "x86_64")]
+    pub fn data(&self) -> &'a [u8] {
+        self.data
     }
 
     /// How many bits lie before the next one.
@@ -264,27 +263,26 @@ impl<'a> Bits<'a> {
             data: data.as_ptr(),
             at: [both[0].0.at as u64, both[1].0.at as u64],
             k: [both[0].1 as u64, both[1].1 as u64],
-            least: [0, 1].map(|i| N as u64 * (both[i].1 as u64 + 1)),
             to: [both[0].2.as_mut_ptr(), both[1].2.as_mut_ptr()],
             groups: 0,
         };
         let mut done = 0;
         while done < groups {
             let far = (two.at[0].max(two.at[1]) / 8) as usize;
-            let n = (groups - done).min(data.len().saturating_sub(far + 8) / 8);
+            let n = (groups - done).min(data.len().saturating_sub(far + 8) / 8).min(super::x86::MOST / N);
             if n == 0 {
                 break;
             }
             two.groups = n as u64;
-            // SAFETY: BMI2 is there, where this is called. A group has at most 57 bits, so
+            // SAFETY: BMI2 is there, where this is called. A group has at most 56 bits, so
             // all bytes are there, as is room for `groups` groups.
             let stopped = unsafe { super::x86::groups::<N>(&mut two) };
             done += n - two.groups as usize;
-            if stopped == 0 {
+            if !stopped {
                 continue;
             }
-            // The group with a long code, and for the first one the other's too.
-            for i in stopped as usize - 1..2 {
+            // The groups of which one has a long code.
+            for i in 0..2 {
                 let mut b = Bits { data, at: two.at[i] as usize, end: both[i].0.end };
                 for v in &mut both[i].2[N * done..N * (done + 1)] {
                     *v = b.rice_code(both[i].1);
@@ -532,6 +530,7 @@ pub fn word(data: &[u8], at: usize) -> u32 {
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+    use crate::flac::made::Lcg;
 
     /// Two rows by turns are what they are one by one, also with codes that are too long for a
     /// group and where the data ends.
@@ -540,11 +539,8 @@ mod tests {
         if super::super::fast::level() == 0 {
             return;
         }
-        let mut seed = 1u64;
-        let mut next = |below: u32| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            ((seed >> 33) as u32) % below
-        };
+        let mut rng = Lcg(1);
+        let mut next = |below: u32| rng.next() % below;
         let mut together = 0;
         for round in 0..20_000 {
             // More or fewer zeros, and so longer or shorter codes.

@@ -5,7 +5,10 @@ edition = "2021"
 description = "Bit-perfect audio player"
 
 [dependencies]
-ffmpeg-next = { version = "9.1", default-features = false, features = ["format"] }
+# Only src/avcodec.rs, src/lossy.rs and src/speakers.rs know it.
+ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec"] }
+crc32fast = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 rusqlite = "0.40"
 gtk4 = { version = "0.11", features = ["v4_12"], optional = true }
 walkdir = "2"
@@ -14,15 +17,11 @@ libc = "0.2"
 md-5 = "0.10"
 serde_json = "1"
 mdns-sd = "0.13"
-lofty = "0.26.0"
-ogg_pager = "0.8"
 data-encoding = "2"
 roxmltree = "0.21.3"
 
 [target.'cfg(not(any(windows, target_os = "android")))'.dependencies]
 alsa = "0.12"
-# Load system libsoxr only when the rate changes.
-libloading = "0.8"
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Android has no system SQLite for apps to link to.
@@ -47,9 +46,10 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[target.'cfg(not(any(windows, target_os = "android")))'.dev-dependencies]
-# Reference comparisons only. The shipped player has no libswresample calls.
-ffmpeg-next = { version = "9.1", default-features = false, features = ["software-resampling"] }
+[dev-dependencies]
+# Other programs' view of the tags that barfoo writes.
+lofty = "0.26.0"
+ogg_pager = "0.8"
 
 [features]
 # Build with --no-default-features for a daemon-only binary that does not need GTK.

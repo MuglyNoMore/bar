@@ -2,6 +2,7 @@
 //! out which it supports (the work is in profile.rs). This shows the test that formattest.rs
 //! runs, which the companion app can show and answer too.
 
+use super::parts::{button_row, closes, label, note, padded, window};
 use crate::formattest::{self, Stage};
 use crate::profile::{Answer, Options, Verdict};
 use gtk::glib;
@@ -12,18 +13,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 fn text(s: &str) -> gtk::Label {
-    let l = gtk::Label::new(Some(s));
+    let l = label(s);
     l.set_wrap(true);
-    l.set_xalign(0.0);
     l
 }
 
 pub fn open(parent: &gtk::Window, device: crate::dlna::Device) {
-    let win = gtk::Window::builder().title(format!("Test formats: {}", device.label())).transient_for(parent).modal(true).default_width(620).default_height(560).build();
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    for m in [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end] {
-        m(&root, 14);
-    }
+    let win = window(parent, &format!("Test formats: {}", device.label()), 620, 560);
+    let root = padded(8);
     root.append(&text(
         "barfoo finds every format in your playlists (or your library folders, if the playlists are empty), and plays part \
          of a random track in each on the renderer. Formats it can't play are then sent in the closest form that it can.",
@@ -41,8 +38,7 @@ pub fn open(parent: &gtk::Window, device: crate::dlna::Device) {
     root.append(&ask);
     root.append(&quick);
     root.append(&fresh);
-    let elsewhere = text("You can close this window and answer from the barfoo app on your phone: \u{22ee} > Test formats.");
-    elsewhere.add_css_class("dim-label");
+    let elsewhere = note("You can close this window and answer from the barfoo app on your phone: \u{22ee} > Test formats.");
     root.append(&elsewhere);
 
     let bar = gtk::ProgressBar::new();
@@ -61,15 +57,7 @@ pub fn open(parent: &gtk::Window, device: crate::dlna::Device) {
     let scroll = gtk::ScrolledWindow::builder().child(&results).vexpand(true).has_frame(true).build();
     root.append(&scroll);
 
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    buttons.set_halign(gtk::Align::End);
-    let close = gtk::Button::with_label("Close");
-    let stop = gtk::Button::with_label("Stop");
-    let start = gtk::Button::with_label("Start");
-    start.add_css_class("suggested-action");
-    buttons.append(&close);
-    buttons.append(&stop);
-    buttons.append(&start);
+    let (buttons, [close, stop, start]) = button_row(["Close", "Stop", "Start"]);
     root.append(&buttons);
     win.set_child(Some(&root));
 
@@ -96,11 +84,8 @@ pub fn open(parent: &gtk::Window, device: crate::dlna::Device) {
         question.append(&b);
     }
     stop.connect_clicked(|_| formattest::stop());
-    {
-        // A running test goes on without the window.
-        let w = win.clone();
-        close.connect_clicked(move |_| w.close());
-    }
+    // A running test goes on without the window.
+    closes(&close, &win);
 
     // Show a test once it runs (an earlier one's end is old news), until the window goes.
     let following = Rc::new(Cell::new(formattest::running()));
@@ -145,9 +130,7 @@ pub fn open(parent: &gtk::Window, device: crate::dlna::Device) {
                 status.set_text(&now);
             }
             if v.results.len() < shown.get() {
-                while let Some(row) = results.first_child() {
-                    results.remove(&row);
-                }
+                results.remove_all();
                 shown.set(0);
             }
             for (label, verdict) in &v.results[shown.get()..] {

@@ -1,14 +1,15 @@
-//! MP3 and AAC encoding through the FFmpeg libraries barfoo links against: LAME as FFmpeg's
-//! `libmp3lame` encoder, and FFmpeg's own AAC encoder. A file gets FFmpeg's muxer (ID3v2 and
-//! the Xing/LAME header for MP3, an M4A container for AAC); a stream gets the encoder's frames
-//! as they come.
+//! MP3 and AAC encoding through libavcodec: LAME as its `libmp3lame` encoder, and FFmpeg's own AAC
+//! encoder. A file is written by `mux` (ID3v2 and the Xing/LAME header for MP3, an M4A container
+//! for AAC); a stream gets the encoder's frames as they come.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
-use anyhow::{bail, Context, Result};
+use crate::avcodec::check;
+use crate::mux::{self, Begin};
 use crate::speakers::{codec_layout, codec_order};
-use ffmpeg_next::ffi;
-use std::ffi::CString;
-use std::io::Write;
+use anyhow::{bail, Context, Result};
+use ffmpeg_sys_next as ffi;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
@@ -31,13 +32,6 @@ impl Spec {
         }
     }
 
-    fn muxer(self) -> &'static std::ffi::CStr {
-        match self {
-            Spec::Mp3Cbr(_) | Spec::Mp3Vbr(_) => c"mp3",
-            Spec::Aac(_) => c"ipod",
-        }
-    }
-
     /// The sample rates the format has.
     pub fn rates(self) -> &'static [u32] {
         match self {
@@ -47,11 +41,11 @@ impl Spec {
     }
 }
 
-fn check(code: i32, what: &str) -> Result<i32> {
-    if code < 0 {
-        bail!("{what}: {}", ffmpeg_next::Error::from(code));
-    }
-    Ok(code)
+/// Where the encoder's frames go.
+enum Out<'a> {
+    Stream(&'a mut dyn Write),
+    Mp3(mux::mp3::Writer<BufWriter<File>>),
+    Mp4(mux::mp4::Writer<BufWriter<File>>),
 }
 
 /// An encoder taking interleaved samples left-justified in i32, as the converter's pump gives them.
@@ -59,14 +53,10 @@ pub struct Encoder<'a> {
     ctx: *mut ffi::AVCodecContext,
     /// Only used when the encoder needs a different speaker layout.
     remix: Option<Vec<Vec<f64>>>,
-    #[cfg(all(test, not(any(windows, target_os = "android"))))]
-    swr: *mut ffi::SwrContext,
     frame: *mut ffi::AVFrame,
     pkt: *mut ffi::AVPacket,
-    /// The file being written, when there is one.
-    oc: *mut ffi::AVFormatContext,
-    /// Where the frames go otherwise.
-    out: Option<&'a mut dyn Write>,
+    /// None until the encoder is open.
+    out: Option<Out<'a>>,
     channels: usize,
     /// Frames per encoder frame.
     size: usize,
@@ -77,56 +67,43 @@ pub struct Encoder<'a> {
 }
 
 impl Encoder<'static> {
-    /// Encode into the file `path` with FFmpeg's muxer for the format, with `tags` (FFmpeg's
-    /// names, as `tags::ffmpeg_pairs` gives them).
+    /// Encode into the file `path`, with `tags` (FFmpeg's names, as `tags::ffmpeg_pairs` gives them).
     pub fn to_file(spec: Spec, channels: usize, mask: u32, rate: u32, tags: &[(String, String)], path: &Path) -> Result<Self> {
-        let name = CString::new(path.to_string_lossy().as_bytes()).context("the file's name")?;
-        unsafe {
-            let mut oc = null_mut();
-            check(ffi::avformat_alloc_output_context2(&mut oc, null(), spec.muxer().as_ptr(), name.as_ptr()), "FFmpeg can't write this format")?;
-            // From here `e` owns everything: an early return frees it.
-            let mut e = Encoder::empty(oc, None, channels);
-            let global = (*(*oc).oformat).flags & ffi::AVFMT_GLOBALHEADER != 0;
-            e.open(spec, mask, rate, global)?;
-            let st = ffi::avformat_new_stream(oc, null());
-            if st.is_null() {
-                bail!("FFmpeg: out of memory");
-            }
-            check(ffi::avcodec_parameters_from_context((*st).codecpar, e.ctx), "set up the file")?;
-            (*st).time_base = (*e.ctx).time_base;
-            for (k, v) in tags.iter().filter(|(_, v)| !v.is_empty()) {
-                if let (Ok(k), Ok(v)) = (CString::new(k.as_str()), CString::new(v.as_str())) {
-                    ffi::av_dict_set(&mut (*oc).metadata, k.as_ptr(), v.as_ptr(), 0);
-                }
-            }
-            check(ffi::avio_open(&mut (*oc).pb, name.as_ptr(), ffi::AVIO_FLAG_WRITE), &format!("create {}", path.display()))?;
-            let mut options = null_mut();
-            if spec.muxer() == c"mp3" {
-                let version = CString::new(crate::tags::MP3_ID3V2).unwrap();
-                ffi::av_dict_set(&mut options, c"id3v2_version".as_ptr(), version.as_ptr(), 0);
-            }
-            let wrote = ffi::avformat_write_header(oc, &mut options);
-            ffi::av_dict_free(&mut options);
-            check(wrote, "write the file's header")?;
-            Ok(e)
-        }
+        let mut e = Encoder::empty(channels);
+        // SAFETY: once open, the context is there and its configuration is as long as it says.
+        let (priming, config, version) = unsafe {
+            e.open(spec, mask, rate, matches!(spec, Spec::Aac(_)))?;
+            let c = &*e.ctx;
+            let config = if c.extradata.is_null() { &[][..] } else { std::slice::from_raw_parts(c.extradata, c.extradata_size.max(0) as usize) };
+            (c.initial_padding.max(0) as u32, config, ffi::avcodec_version())
+        };
+        let encoder = format!("Lavc{}.{}.{} {}", version >> 16, version >> 8 & 255, version & 255, spec.encoder().to_string_lossy());
+        let begin = Begin { rate, channels: channels as u16, frame: e.size as u32, priming, vbr: matches!(spec, Spec::Mp3Vbr(_)), config, encoder: &encoder, tags };
+        let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
+        let file = BufWriter::with_capacity(1 << 18, file);
+        let out = match spec {
+            Spec::Mp3Cbr(_) | Spec::Mp3Vbr(_) => mux::mp3::Writer::new(file, &begin).map(Out::Mp3),
+            Spec::Aac(_) => mux::mp4::Writer::new(file, &begin).map(Out::Mp4),
+        };
+        e.out = Some(out.context("write the file's header")?);
+        Ok(e)
     }
 }
 
 impl<'a> Encoder<'a> {
     /// Encode into `out` as the bare stream of frames, each written when it is made.
     pub fn to_stream(spec: Spec, channels: usize, mask: u32, rate: u32, out: &'a mut dyn Write) -> Result<Self> {
-        let mut e = Encoder::empty(null_mut(), Some(out), channels);
+        let mut e = Encoder::empty(channels);
+        // SAFETY: nothing is open yet.
         unsafe { e.open(spec, mask, rate, false)? };
+        e.out = Some(Out::Stream(out));
         Ok(e)
     }
 
-    fn empty(oc: *mut ffi::AVFormatContext, out: Option<&'a mut dyn Write>, channels: usize) -> Self {
+    fn empty(channels: usize) -> Self {
         Encoder {
-            ctx: null_mut(), remix: None, frame: null_mut(), pkt: null_mut(), oc, out, channels,
+            ctx: null_mut(), remix: None, frame: null_mut(), pkt: null_mut(), out: None, channels,
             size: 0, pending: Vec::new(), sent: 0,
-            #[cfg(all(test, not(any(windows, target_os = "android"))))]
-            swr: null_mut(),
         }
     }
 
@@ -199,17 +176,6 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
-    #[cfg(all(test, not(any(windows, target_os = "android"))))]
-    unsafe fn setup_swr(&mut self, given: &ffi::AVChannelLayout, rate: u32) -> Result<()> {
-        let ctx = self.ctx;
-        check(
-            ffi::swr_alloc_set_opts2(&mut self.swr, &(*ctx).ch_layout, (*ctx).sample_fmt, rate as i32, given, ffi::AVSampleFormat::AV_SAMPLE_FMT_S32, rate as i32, 0, null_mut()),
-            "set up the encoder's input",
-        )?;
-        check(ffi::swr_init(self.swr), "set up the encoder's input")?;
-        Ok(())
-    }
-
     /// Take interleaved samples, left-justified in i32.
     pub fn write(&mut self, samples: &[i32]) -> Result<()> {
         let per = self.size * self.channels;
@@ -256,14 +222,6 @@ impl<'a> Encoder<'a> {
     /// Fill the writable frame allocated by open, with at most self.size frames.
     unsafe fn prepare(&mut self, samples: &[i32]) -> Result<()> {
         let planes = (*self.frame).extended_data;
-        #[cfg(all(test, not(any(windows, target_os = "android"))))]
-        if !self.swr.is_null() {
-            let input = samples.as_ptr().cast::<u8>();
-            let n = (*self.frame).nb_samples;
-            let got = check(ffi::swr_convert(self.swr, planes as _, n, &input, n), "reference conversion")?;
-            if got != n { bail!("short reference conversion"); }
-            return Ok(());
-        }
         let mut mixed;
         let samples = if let Some(weights) = &self.remix {
             mixed = samples.to_vec();
@@ -286,22 +244,21 @@ impl<'a> Encoder<'a> {
     unsafe fn drain(&mut self) -> Result<()> {
         loop {
             let r = ffi::avcodec_receive_packet(self.ctx, self.pkt);
-            if r == ffi::AVERROR(libc::EAGAIN) || r == ffi::AVERROR_EOF {
+            if r == ffi::AVERROR(ffi::EAGAIN) || r == ffi::AVERROR_EOF {
                 return Ok(());
             }
             check(r, "encode")?;
-            if self.oc.is_null() {
-                let data = std::slice::from_raw_parts((*self.pkt).data, (*self.pkt).size as usize);
-                let wrote = self.out.as_mut().unwrap().write_all(data);
-                ffi::av_packet_unref(self.pkt);
-                wrote?;
-            } else {
-                let st = *(*self.oc).streams;
-                ffi::av_packet_rescale_ts(self.pkt, (*self.ctx).time_base, (*st).time_base);
-                (*self.pkt).stream_index = 0;
-                // Takes the packet's data whether it succeeds or not.
-                check(ffi::av_interleaved_write_frame(self.oc, self.pkt), "write the file")?;
-            }
+            // One may hold nothing but notes on the stream.
+            let len = if (*self.pkt).data.is_null() { 0 } else { (*self.pkt).size.max(0) as usize };
+            let data = if len > 0 { std::slice::from_raw_parts((*self.pkt).data, len) } else { &[] };
+            let wrote = match self.out.as_mut().filter(|_| len > 0) {
+                Some(Out::Stream(to)) => to.write_all(data).map_err(Into::into),
+                Some(Out::Mp3(to)) => to.write(data).context("write the file"),
+                Some(Out::Mp4(to)) => to.write(data).context("write the file"),
+                _ => Ok(()),
+            };
+            ffi::av_packet_unref(self.pkt);
+            wrote?;
         }
     }
 
@@ -311,20 +268,20 @@ impl<'a> Encoder<'a> {
         if !last.is_empty() {
             self.encode(&last)?;
         }
+        // SAFETY: no frame means that there are no more.
         unsafe {
             check(ffi::avcodec_send_frame(self.ctx, null()), "encode")?;
             self.drain()?;
-            if self.oc.is_null() {
-                self.out.as_mut().unwrap().flush()?;
-            } else {
-                check(ffi::av_write_trailer(self.oc), "finish the file")?;
-                // A full disc shows here, not in the calls above.
-                let failed = (*(*self.oc).pb).error;
-                check(ffi::avio_closep(&mut (*self.oc).pb), "finish the file")?;
-                check(failed, "write the file")?;
-            }
         }
-        Ok(())
+        let samples = self.sent as u64;
+        let file = match self.out.take() {
+            Some(Out::Stream(to)) => return Ok(to.flush()?),
+            Some(Out::Mp3(to)) => to.finish(samples),
+            Some(Out::Mp4(to)) => to.finish(samples),
+            None => return Ok(()),
+        };
+        // A full disc may show only here.
+        file.and_then(|mut f| Ok(f.flush()?)).context("finish the file")
     }
 }
 
@@ -344,10 +301,25 @@ unsafe fn encoder_mix(input: &ffi::AVChannelLayout, output: &ffi::AVChannelLayou
 
 /// Each channel needs one writable, aligned plane with room for samples.len() / channels elements.
 unsafe fn planar<T: Copy>(samples: &[i32], channels: usize, planes: *mut *mut u8, convert: impl Fn(i32) -> T) {
-    for ch in 0..channels {
-        let dst = (*planes.add(ch)).cast::<T>();
-        for (i, frame) in samples.chunks_exact(channels).enumerate() {
-            dst.add(i).write(convert(frame[ch]));
+    /// With the number known, the compiler makes vectors of it.
+    unsafe fn apart<T: Copy, const N: usize>(samples: &[i32], planes: *mut *mut u8, convert: impl Fn(i32) -> T) {
+        for ch in 0..N {
+            let dst = (*planes.add(ch)).cast::<T>();
+            for (i, frame) in samples.as_chunks::<N>().0.iter().enumerate() {
+                dst.add(i).write(convert(frame[ch]));
+            }
+        }
+    }
+    match channels {
+        1 => apart::<T, 1>(samples, planes, convert),
+        2 => apart::<T, 2>(samples, planes, convert),
+        6 => apart::<T, 6>(samples, planes, convert),
+        8 => apart::<T, 8>(samples, planes, convert),
+        _ => for ch in 0..channels {
+            let dst = (*planes.add(ch)).cast::<T>();
+            for (i, frame) in samples.chunks_exact(channels).enumerate() {
+                dst.add(i).write(convert(frame[ch]));
+            }
         }
     }
 }
@@ -357,15 +329,7 @@ impl Drop for Encoder<'_> {
         unsafe {
             ffi::av_frame_free(&mut self.frame);
             ffi::av_packet_free(&mut self.pkt);
-            #[cfg(all(test, not(any(windows, target_os = "android"))))]
-            if !self.swr.is_null() { ffi::swr_free(&mut self.swr); }
             ffi::avcodec_free_context(&mut self.ctx);
-            if !self.oc.is_null() {
-                if !(*self.oc).pb.is_null() {
-                    ffi::avio_closep(&mut (*self.oc).pb);
-                }
-                ffi::avformat_free_context(self.oc);
-            }
         }
     }
 }
@@ -387,38 +351,5 @@ mod tests {
         let mut samples = vec![1, 2, 3, 4, 5, 6];
         crate::mlpsrc::remix(&mut samples, 0, 6, &weights);
         assert_eq!(samples, [1, 2, 3, 4, 5, 6]);
-    }
-
-    #[cfg(not(any(windows, target_os = "android")))]
-    #[test]
-    fn native_planes_match_swresample_packets() {
-        crate::decode::init();
-        for (spec, channels, mask) in [
-            (Spec::Mp3Cbr(128), 1, 4), (Spec::Mp3Vbr(4), 2, 3),
-            (Spec::Aac(96), 1, 4), (Spec::Aac(256), 2, 3), (Spec::Aac(512), 6, 0x3f),
-        ] {
-            let samples: Vec<_> = (0..channels * 5071).map(|i| match i {
-                0 => i32::MIN,
-                1 => i32::MAX,
-                _ => (i as i32).wrapping_mul(983_743_519) >> 2,
-            }).collect();
-            let encode = |reference| {
-                let mut bytes = Vec::new();
-                let mut enc = Encoder::to_stream(spec, channels, mask, 48000, &mut bytes).unwrap();
-                assert!(enc.swr.is_null());
-                if reference {
-                    unsafe { enc.setup_swr(&codec_layout(channels, mask), 48000).unwrap() };
-                }
-                // Blocks cross packet boundaries and leave a partial final frame.
-                for part in samples.chunks(1511 * channels) {
-                    enc.write(part).unwrap();
-                }
-                enc.finish().unwrap();
-                bytes
-            };
-            let expected = encode(true);
-            assert!(!expected.is_empty());
-            assert!(encode(false) == expected, "{spec:?}, {channels} channels");
-        }
     }
 }

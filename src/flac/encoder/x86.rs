@@ -20,8 +20,8 @@
 //! Code compiled for AVX2 must not run on a processor without it. Every function in this
 //! file that is, or calls, such code is private. The only way in is [`install`], which puts
 //! the kernels in the encoder's table after it has checked that the processor has AVX2 (and
-//! BMI1, BMI2 and LZCNT, which every processor with AVX2 has, and which the compiler may then
-//! use). The `unsafe` blocks that call across that boundary say so. What needs AVX-512 or VNNI asks for it at
+//! BMI1, BMI2, LZCNT and FMA, which every processor of AMD and Intel with AVX2 has, and which the
+//! compiler may then use). The `unsafe` blocks that call across that boundary say so. What needs AVX-512 or VNNI asks for it at
 //! each call (`avx512vl`, `vnni`). The remaining ones are
 //! unaligned loads and stores through pointers taken from slices or arrays of the right size,
 //! and the assembly of the Rice coder, whose bounds are argued where it stands.
@@ -29,9 +29,11 @@
 use std::arch::asm;
 use std::arch::x86_64::*;
 
+use super::super::cores::slow_vpmulld;
 use super::super::fixed;
 use super::super::lpc::{self, SignalForms, MAX_LPC_ORDER};
-use super::super::md5;
+use super::super::md5::{self, block_between, groups};
+use super::super::pack::{self, turn};
 use super::frame::{self, Kernels};
 
 /// Puts the AVX2 kernels into `kernels` if this processor can run them.
@@ -39,18 +41,23 @@ pub fn install(kernels: &mut Kernels, max_lpc_order: u32) {
     if !(std::is_x86_feature_detected!("avx2")
         && std::is_x86_feature_detected!("bmi1")
         && std::is_x86_feature_detected!("bmi2")
-        && std::is_x86_feature_detected!("lzcnt"))
+        && std::is_x86_feature_detected!("lzcnt")
+        && std::is_x86_feature_detected!("fma"))
     {
         return;
     }
-    let (single, pair) = autocorrelation_kernels(max_lpc_order + 1);
+    // Intel's processors with a slow `vpmulld` are those that add on fewer ports than they fuse on, or on as many.
+    let fused = slow_vpmulld();
+    let (single, pair) = autocorrelation_kernels(max_lpc_order + 1, fused);
     kernels.lpc_compute_autocorrelation = single;
-    kernels.lpc_compute_autocorrelation_pair = pair;
-    kernels.lpc_compute_autocorrelation_four = autocorrelation_four(max_lpc_order + 1);
+    kernels.lpc_compute_autocorrelation_pair = Some(pair);
+    kernels.lpc_compute_autocorrelation_four = Some(autocorrelation_four(max_lpc_order + 1, fused));
     kernels.lpc_autocorrelation_pair_wants_twins = autocorrelation_pair_wants_twins(max_lpc_order + 1);
     kernels.lpc_compute_lp_coefficients_four = Some(lp_coefficients_of_four);
     kernels.sample_range = sample_range;
     kernels.deinterleave_stereo = deinterleave_stereo;
+    kernels.deinterleave = Some(deinterleave);
+    kernels.pack_frames = Some(pack::frames);
     kernels.lpc_window_data = window_data;
     kernels.fixed_compute_best_predictor = fixed_compute_best_predictor;
     kernels.fixed_compute_best_predictor_wide = fixed_compute_best_predictor_wide;
@@ -65,6 +72,7 @@ pub fn install(kernels: &mut Kernels, max_lpc_order: u32) {
     kernels.precompute_partition_info_sums = precompute_partition_info_sums;
     kernels.lpc_compute_residual_and_sums = Some(residual_and_sums);
     kernels.set_partitioned_rice = Some(set_partitioned_rice);
+    kernels.later = Some(frame::Later { fixed: super::sums::fixed, sums: super::sums::sums, merge: merge_sums_avx2, residual: super::sums::residual });
     kernels.write_rice = Some(write_rice);
 }
 
@@ -76,7 +84,6 @@ fn precompute_partition_info_sums(
     sums: &mut [u64],
     residual_samples: u32,
     predictor_order: u32,
-    min_partition_order: u32,
     max_partition_order: u32,
     bps: u32,
 ) {
@@ -93,32 +100,22 @@ fn precompute_partition_info_sums(
         }
     };
     if !done {
-        partition_info_sums_compiled(
-            residual,
-            sums,
-            residual_samples,
-            predictor_order,
-            min_partition_order,
-            max_partition_order,
-            bps,
-        );
-        return;
+        return partition_info_sums_compiled(residual, sums, residual_samples, predictor_order, max_partition_order, bps);
     }
     // SAFETY: as above.
-    unsafe { merge_sums(sums, partitions, max_partition_order.saturating_sub(min_partition_order)) };
+    unsafe { merge_sums(sums, partitions) };
 }
 
-/// The sums of `orders` lower orders, each from pairs of the one before it.
+/// [`merge_sums`] for the encoder's table.
+fn merge_sums_avx2(sums: &mut [u64], partitions: usize) {
+    // SAFETY: the kernels are only installed where there is AVX2.
+    unsafe { merge_sums(sums, partitions) }
+}
+
+/// [`frame::merge_sums`], compiled for AVX2.
 #[target_feature(enable = "avx2")]
-fn merge_sums(mut sums: &mut [u64], mut partitions: usize, orders: u32) {
-    for _ in 0..orders {
-        let (above, below) = sums.split_at_mut(partitions);
-        partitions /= 2;
-        for (sum, pair) in below[..partitions].iter_mut().zip(above.as_chunks::<2>().0) {
-            *sum = pair[0].wrapping_add(pair[1]);
-        }
-        sums = below;
-    }
+fn merge_sums(sums: &mut [u64], partitions: usize) {
+    frame::merge_sums(sums, partitions)
 }
 
 /// The sums of the partitions of `step` samples, the first of which is `order` short. False if
@@ -266,18 +263,82 @@ macro_rules! compiled_for_avx2 {
 
 compiled_for_avx2! {
     /// [`frame::sample_range`].
-    fn sample_range(samples: &[i32], shift: u32) -> (i32, i32) = frame::sample_range_inline;
+    fn sample_range(samples: &[i32], shift: u32) -> (i32, i32) = frame::sample_range;
 }
 
 compiled_for_avx2! {
     /// [`frame::deinterleave_stereo`].
     fn deinterleave_stereo(frames: &[i32], shift: u32, left: &mut [i32], right: &mut [i32]) -> (i32, i32) =
-        frame::deinterleave_stereo_inline;
+        frame::deinterleave_stereo;
+}
+
+/// A [`DeinterleaveFn`](frame::DeinterleaveFn): eight frames at a time, four channels in a register.
+fn deinterleave(frames: &[i32], shift: u32, signals: &mut [Vec<i32>], at: usize) -> (i32, i32) {
+    #[target_feature(enable = "avx2")]
+    fn eights<const C: usize>(frames: &[i32], shift: u32, signals: &mut [Vec<i32>], at: usize) -> (i32, i32) {
+        let n = frames.len() / C;
+        let mut signals = signals.iter_mut();
+        let mut planes: [&mut [i32]; C] = std::array::from_fn(|_| signals.next().map(|signal| &mut signal[at..at + n]).unwrap_or_default());
+        assert!((3..=8).contains(&C) && planes.iter().all(|plane| plane.len() == n));
+        let by = _mm_cvtsi32_si128(shift as i32);
+        let (mut smallest, mut largest) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        let mut done = 0;
+        // Of the last of eight frames, too, eight samples are read.
+        while (done + 7) * C + 8 <= frames.len() {
+            for first in (0..C).step_by(4) {
+                // SAFETY: four samples of each row up to the seventh, no more than eight from its start: see the loop's condition.
+                macro_rules! rows {
+                    ($r:literal) => {
+                        unsafe {
+                            let from = frames.as_ptr().add(done * C + first);
+                            let low = _mm_loadu_si128(from.add($r * C).cast());
+                            _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(low), _mm_loadu_si128(from.add(($r + 4) * C).cast()))
+                        }
+                    };
+                }
+                let turned = turn([rows!(0), rows!(1), rows!(2), rows!(3)]);
+                for (plane, v) in planes[first..].iter_mut().zip(turned) {
+                    let v = _mm256_sra_epi32(v, by);
+                    smallest = _mm256_min_epi32(smallest, v);
+                    largest = _mm256_max_epi32(largest, v);
+                    // SAFETY: a plane has a sample for each frame, and there are eight more.
+                    unsafe { _mm256_storeu_si256(plane.as_mut_ptr().add(done).cast(), v) };
+                }
+            }
+            done += 8;
+        }
+        let (mut low, mut high) = ([0; 8], [0; 8]);
+        store_epi32(&mut low, smallest);
+        store_epi32(&mut high, largest);
+        let mut range = (low.into_iter().fold(0, i32::min), high.into_iter().fold(0, i32::max));
+        for (i, frame) in frames.chunks_exact(C).enumerate().skip(done) {
+            for (plane, &v) in planes.iter_mut().zip(frame) {
+                plane[i] = v >> shift;
+                range = (range.0.min(plane[i]), range.1.max(plane[i]));
+            }
+        }
+        range
+    }
+    // SAFETY: the kernels are only installed where there is AVX2.
+    unsafe {
+        match signals.len() {
+            3 => eights::<3>(frames, shift, signals, at),
+            4 => eights::<4>(frames, shift, signals, at),
+            5 => eights::<5>(frames, shift, signals, at),
+            6 => eights::<6>(frames, shift, signals, at),
+            7 => eights::<7>(frames, shift, signals, at),
+            8 => eights::<8>(frames, shift, signals, at),
+            _ => {
+                frame::deinterleave(frames, shift, signals, at);
+                frame::sample_range(frames, shift)
+            }
+        }
+    }
 }
 
 compiled_for_avx2! {
     /// [`lpc::window_data`].
-    fn window_data(input: &[i32], window: &[f32], out: &mut [f64], data_len: usize) = lpc::window_data_inline;
+    fn window_data(input: &[i32], window: &[f32], out: &mut [f64], data_len: usize) = lpc::window_data;
 }
 
 compiled_for_avx2! {
@@ -293,13 +354,13 @@ compiled_for_avx2! {
 compiled_for_avx2! {
     /// [`fixed::compute_best_predictor_limit_residual`].
     fn fixed_compute_best_predictor_limit_residual(signal: &[i32], at: usize, data_len: u32, bits: &mut [f32; 5]) -> u32 =
-        fixed::compute_best_predictor_limit_residual_inline;
+        fixed::compute_best_predictor_limit_residual;
 }
 
 compiled_for_avx2! {
     /// [`fixed::compute_residual`].
     fn fixed_compute_residual(signal: &[i32], at: usize, data_len: u32, order: u32, residual: &mut [i32]) =
-        fixed::compute_residual_inline;
+        fixed::compute_residual;
 }
 
 compiled_for_avx2! {
@@ -309,10 +370,9 @@ compiled_for_avx2! {
         abs_residual_partition_sums: &mut [u64],
         residual_samples: u32,
         predictor_order: u32,
-        min_partition_order: u32,
         max_partition_order: u32,
         bps: u32,
-    ) = frame::precompute_partition_info_sums_inline;
+    ) = frame::precompute_partition_info_sums;
 }
 
 compiled_for_avx2! {
@@ -324,7 +384,7 @@ compiled_for_avx2! {
         order: u32,
         lp_quantization: i32,
         residual: &mut [i32],
-    ) = lpc::compute_residual_from_qlp_coefficients_inline;
+    ) = lpc::compute_residual_from_qlp_coefficients;
 }
 
 compiled_for_avx2! {
@@ -336,7 +396,7 @@ compiled_for_avx2! {
         order: u32,
         lp_quantization: i32,
         residual: &mut [i32],
-    ) = lpc::compute_residual_from_qlp_coefficients_wide_inline;
+    ) = lpc::compute_residual_from_qlp_coefficients_wide;
 }
 
 compiled_for_avx2! {
@@ -348,7 +408,7 @@ compiled_for_avx2! {
         order: u32,
         lp_quantization: i32,
         residual: &mut [i32],
-    ) -> bool = lpc::compute_residual_from_qlp_coefficients_limit_residual_inline;
+    ) -> bool = lpc::compute_residual_from_qlp_coefficients_limit_residual;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -511,8 +571,12 @@ macro_rules! fixed_kernels {
                 // 2^31 anyway (the residuals are 32-bit). So a 32-bit partial sum can take this many
                 // steps before it could overflow: 2^(27 - bits) of them, or one.
                 let steps = 1usize << 27u32.saturating_sub(fixed::magnitude_bits(data)).min(16);
-                let mut errors = [0u64; 5];
-                let mut done = 0;
+                finish(data, 0, steps, [0; 5], bits)
+            }
+
+            /// Add what comes from `done` on to `errors`, with a 32-bit partial sum for `steps` steps, and choose.
+            #[target_feature(enable = $features)]
+            fn finish(data: &[i32], mut done: usize, steps: usize, mut errors: [u64; 5], bits: &mut [f32; 5]) -> u32 {
                 while data.len() - done >= 12 {
                     let run = &data[done..(done + 8 * steps + 4).min(data.len())];
                     let (sums, len) = $sums(run);
@@ -525,7 +589,7 @@ macro_rules! fixed_kernels {
                 for (error, rest) in errors.iter_mut().zip(rest) {
                     *error = error.wrapping_add(rest);
                 }
-                fixed::best_predictor_for_errors(errors, data_len, bits)
+                fixed::best_predictor_for_errors(errors, data.len() as u32 - 4, bits)
             }
 
             /// The samples have at most `bps` bits, 25 at the most. A 32-bit partial sum can take
@@ -569,31 +633,19 @@ macro_rules! fixed_kernels {
                         }
                         for (block, data) in blocks[..count].iter().zip(data.windows(SAMPLES + 4).step_by(SAMPLES)) {
                             let data: &[i32; SAMPLES + 4] = data.try_into().unwrap();
-                            let mut words = state;
-                            macro_rules! then_group {
-                                ($at:literal $group:ident) => {
+                            macro_rules! steps {
+                                ($at:literal) => {
                                     for step in 0..FIXED_STEPS {
                                         $step!(data, 4 + 8 * ($at * FIXED_STEPS + step), before, sums);
                                     }
                                     if OFTEN {
                                         widen!();
                                     }
-                                    md5::x86::$group(&mut words, block);
                                 };
                             }
-                            then_group!(0 group_0);
-                            then_group!(1 group_1);
-                            then_group!(2 group_2);
-                            then_group!(3 group_3);
-                            then_group!(4 group_4);
-                            then_group!(5 group_5);
-                            then_group!(6 group_6);
-                            then_group!(7 group_7);
+                            block_between!(state, block, steps);
                             if !OFTEN {
                                 widen!();
-                            }
-                            for (state, word) in state.iter_mut().zip(words) {
-                                *state = state.wrapping_add(word);
                             }
                         }
                         md5.taken(count, state);
@@ -606,20 +658,7 @@ macro_rules! fixed_kernels {
                         done = count * SAMPLES;
                     }
                 }
-                let steps = 1usize << (28 - bps).min(16);
-                while data.len() - done >= 12 {
-                    let run = &data[done..(done + 8 * steps + 4).min(data.len())];
-                    let (sums, len) = $sums(run);
-                    for (error, sum) in errors.iter_mut().zip(sums) {
-                        *error += sum_lanes_64(sum);
-                    }
-                    done += len;
-                }
-                let rest = fixed::total_errors_64(&data[done..]);
-                for (error, rest) in errors.iter_mut().zip(rest) {
-                    *error = error.wrapping_add(rest);
-                }
-                fixed::best_predictor_for_errors(errors, data_len, bits)
+                finish(data, done, 1 << (28 - bps).min(16), errors, bits)
             }
         }
     };
@@ -712,9 +751,8 @@ fn fixed_residual_hashing<const ORDER: usize>(
     let residual = residual.as_chunks_mut::<SAMPLES>().0;
     for ((block, data), residual) in blocks[..count].iter().zip(data.windows(SAMPLES + 4).step_by(SAMPLES)).zip(&mut residual[..count]) {
         let data: &[i32; SAMPLES + 4] = data.try_into().unwrap();
-        let mut words = state;
-        macro_rules! then_group {
-            ($at:literal $group:ident) => {
+        macro_rules! steps {
+            ($at:literal) => {
                 for step in 0..RESIDUAL_STEPS {
                     let from = 8 * ($at * RESIDUAL_STEPS + step);
                     let near: &[i32; 12] = data[from..from + 12].try_into().unwrap();
@@ -747,20 +785,9 @@ fn fixed_residual_hashing<const ORDER: usize>(
                     // SAFETY: there is room for eight.
                     unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), value) };
                 }
-                md5::x86::$group(&mut words, block);
             };
         }
-        then_group!(0 group_0);
-        then_group!(1 group_1);
-        then_group!(2 group_2);
-        then_group!(3 group_3);
-        then_group!(4 group_4);
-        then_group!(5 group_5);
-        then_group!(6 group_6);
-        then_group!(7 group_7);
-        for (state, word) in state.iter_mut().zip(words) {
-            *state = state.wrapping_add(word);
-        }
+        block_between!(state, block, steps);
     }
     md5.taken(count, state);
     count * SAMPLES
@@ -786,7 +813,7 @@ fn fixed_residual_hashing<const ORDER: usize>(
 /// Eight `i32` from an array.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn load_epi32(values: &[i32; 8]) -> __m256i {
+pub(super) fn load_epi32(values: &[i32; 8]) -> __m256i {
     // SAFETY: the pointer is to 32 readable bytes, and the load needs no alignment.
     unsafe { _mm256_loadu_si256(values.as_ptr().cast()) }
 }
@@ -794,7 +821,7 @@ fn load_epi32(values: &[i32; 8]) -> __m256i {
 /// Eight `i32` to an array.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn store_epi32(values: &mut [i32; 8], v: __m256i) {
+pub(super) fn store_epi32(values: &mut [i32; 8], v: __m256i) {
     // SAFETY: the pointer is to 32 writable bytes, and the store needs no alignment.
     unsafe { _mm256_storeu_si256(values.as_mut_ptr().cast(), v) }
 }
@@ -896,7 +923,7 @@ fn forms_for_length(forms: &mut SignalForms, len: usize) {
 /// too many, which gets a zero. The coefficients must fit in 16 bits.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn coefficient_pairs<const K: usize>(qlp_coeff: &[i32; MAX_LPC_ORDER], order: usize) -> [__m256i; K] {
+pub(super) fn coefficient_pairs<const K: usize>(qlp_coeff: &[i32; MAX_LPC_ORDER], order: usize) -> [__m256i; K] {
     std::array::from_fn(|j| {
         // pair j holds the samples 2 * (K - j) and 2 * (K - j) - 1 before the predicted one,
         // which coefficients 2 * (K - j) - 1 and 2 * (K - j) - 2 multiply
@@ -1107,7 +1134,7 @@ fn vnni() -> bool {
     is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("avx512vnni")
 }
 
-/// Calls `$m::$f::<K, ..>` for the number of coefficient pairs of the run-time `$order` (1 to 32).
+/// Calls `$m::$f::<K, ..>` for the number of coefficient pairs of the run-time `$order` (1 to 12).
 macro_rules! by_pairs {
     ($m:tt, $f:ident, [$($extra:tt)*], $order:expr, $($arg:expr),*) => {
         match ($order + 1) / 2 {
@@ -1116,17 +1143,7 @@ macro_rules! by_pairs {
             3 => $m::$f::<3 $($extra)*>($($arg),*),
             4 => $m::$f::<4 $($extra)*>($($arg),*),
             5 => $m::$f::<5 $($extra)*>($($arg),*),
-            6 => $m::$f::<6 $($extra)*>($($arg),*),
-            7 => $m::$f::<7 $($extra)*>($($arg),*),
-            8 => $m::$f::<8 $($extra)*>($($arg),*),
-            9 => $m::$f::<9 $($extra)*>($($arg),*),
-            10 => $m::$f::<10 $($extra)*>($($arg),*),
-            11 => $m::$f::<11 $($extra)*>($($arg),*),
-            12 => $m::$f::<12 $($extra)*>($($arg),*),
-            13 => $m::$f::<13 $($extra)*>($($arg),*),
-            14 => $m::$f::<14 $($extra)*>($($arg),*),
-            15 => $m::$f::<15 $($extra)*>($($arg),*),
-            _ => $m::$f::<16 $($extra)*>($($arg),*),
+            _ => $m::$f::<6 $($extra)*>($($arg),*),
         }
     };
 }
@@ -1137,7 +1154,7 @@ macro_rules! by_pairs {
 /// coefficients that fit in 16 bits.
 fn pairs_apply(at: usize, data_len: u32, qlp_coeff: &[i32; MAX_LPC_ORDER], order: u32, lp_quantization: i32) -> bool {
     let order = order as usize;
-    (1..=MAX_LPC_ORDER).contains(&order)
+    (1..=lpc::MOST_ORDER).contains(&order)
         && data_len >= 8
         && at >= 2 * ((order + 1) / 2)
         && (0..32).contains(&lp_quantization)
@@ -1189,12 +1206,12 @@ fn residual_and_sums(
     residual: &mut [i32],
     forms: &mut SignalForms,
     bps: u32,
-    partition_orders: std::ops::RangeInclusive<u32>,
+    max_partition_order: u32,
     sums: &mut [u64],
 ) -> bool {
     let blocksize = data_len + order;
-    let step = blocksize >> partition_orders.end();
-    let partitions = 1usize << partition_orders.end();
+    let step = blocksize >> max_partition_order;
+    let partitions = 1usize << max_partition_order;
     if step % 8 != 0
         || step < order + 8
         || step as usize * partitions != blocksize as usize
@@ -1221,7 +1238,7 @@ fn residual_and_sums(
             let sums = &mut sums[..partitions];
             by_pairs!(self, residual_pairs_and_sums, [], order, pairs, data, qlp_coeff, order, shift, residual, step, sums);
         }
-        merge_sums(sums, partitions, partition_orders.end() - partition_orders.start());
+        merge_sums(sums, partitions);
     }
     true
 }
@@ -1354,30 +1371,44 @@ fn vectors_to_autoc<const V: usize, const N: usize>(acc: &[__m256d; V], lag: usi
     }
 }
 
+/// `sum` with the product of `a` and `b` added, by one instruction if `FUSED`. The samples are products in 32 bits made longer
+/// ([`lpc::window_data`]), so their products fit in a double and only the addition rounds: it is the same either way.
+///
+/// One instruction is quicker where many sums wait for the ports that add, two where few wait for the sums before them.
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+fn add_product<const FUSED: bool>(sum: __m256d, a: __m256d, b: __m256d) -> __m256d {
+    if FUSED {
+        _mm256_fmadd_pd(a, b, sum)
+    } else {
+        _mm256_add_pd(sum, _mm256_mul_pd(a, b))
+    }
+}
+
 /// One step of an autocorrelation: adds to the sum of every lag the product of the newest
 /// sample, `window[N - 1]`, with the sample that lag before it. These are the additions of
 /// the portable kernel ([`lpc::autocorrelation_kernel`]) in the same order for each lag, four
-/// lags to a vector; a multiplication followed by an addition, not a fused multiply-add.
-#[target_feature(enable = "avx2")]
+/// lags to a vector.
+#[target_feature(enable = "avx2,fma")]
 #[inline]
-fn autocorrelation_step<const V: usize, const N: usize>(acc: &mut [__m256d; V], window: &[f64; N]) {
+fn autocorrelation_step<const V: usize, const N: usize, const FUSED: bool>(acc: &mut [__m256d; V], window: &[f64; N]) {
     let d = _mm256_set1_pd(window[N - 1]);
     for v in 0..V {
         let samples = load_pd(window[4 * v..4 * v + 4].try_into().unwrap());
-        acc[v] = _mm256_add_pd(acc[v], _mm256_mul_pd(d, samples));
+        acc[v] = add_product::<FUSED>(acc[v], d, samples);
     }
 }
 
 /// [`lpc::AutocorrelationFn`] with `V` vectors of four running sums (`N` is `4 * V`): for a
 /// lag of up to `N`.
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 fn autocorrelation_vectors<const V: usize, const N: usize>(data: &[f64], lag: u32, autoc: &mut [f64]) {
     const { assert!(N == 4 * V) };
     let lag = lag as usize;
     debug_assert!(lag <= N);
     let mut acc: [__m256d; V] = sums_to_vectors(&lpc::autocorrelation_head::<N>(data));
     for window in data.windows(N) {
-        autocorrelation_step::<V, N>(&mut acc, window.try_into().unwrap());
+        autocorrelation_step::<V, N, false>(&mut acc, window.try_into().unwrap());
     }
     vectors_to_autoc::<V, N>(&acc, lag, autoc);
 }
@@ -1385,9 +1416,9 @@ fn autocorrelation_vectors<const V: usize, const N: usize>(data: &[f64], lag: u3
 /// [`autocorrelation_step`] for step `s` of a pass over a signal held twice: `first` is the
 /// samples of the pass in the first copy, and `low` and `high` are the copies in which four
 /// samples from 1 to 3, and from 5 to 7, past a multiple of eight lie within a cache line.
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 #[inline]
-fn autocorrelation_step_twinned<const V: usize, const N: usize, const W: usize>(
+fn autocorrelation_step_twinned<const V: usize, const N: usize, const W: usize, const FUSED: bool>(
     acc: &mut [__m256d; V],
     first: &[f64; W],
     low: &[f64; W],
@@ -1403,7 +1434,7 @@ fn autocorrelation_step_twinned<const V: usize, const N: usize, const W: usize>(
             _ => high,
         };
         let samples = load_pd(copy[at..at + 4].try_into().unwrap());
-        acc[v] = _mm256_add_pd(acc[v], _mm256_mul_pd(d, samples));
+        acc[v] = add_product::<FUSED>(acc[v], d, samples);
     }
 }
 
@@ -1447,8 +1478,8 @@ fn steps_per_group(available: usize, blocks: usize) -> usize {
 /// stereo, the hash and the first call's autocorrelations in the time of the hash). The
 /// steps that go with the hash read the first copies only: choosing between the copies takes
 /// integer instructions, which is what the hash is short of.
-#[target_feature(enable = "avx2")]
-fn autocorrelation_pair_vectors<const V: usize, const N: usize, const P: usize, const W: usize>(
+#[target_feature(enable = "avx2,fma")]
+fn autocorrelation_pair_vectors<const V: usize, const N: usize, const P: usize, const W: usize, const FUSED: bool>(
     a: &lpc::Windowed,
     b: &lpc::Windowed,
     lag: u32,
@@ -1483,8 +1514,8 @@ fn autocorrelation_pair_vectors<const V: usize, const N: usize, const P: usize, 
                 let (low_a, high_a, low_b, high_b) =
                     if t % 8 == 0 { (first_a, twin_a, first_b, twin_b) } else { (twin_a, first_a, twin_b, first_b) };
                 for s in 0..P {
-                    autocorrelation_step_twinned::<V, N, W>(&mut acc_a, first_a, low_a, high_a, s);
-                    autocorrelation_step_twinned::<V, N, W>(&mut acc_b, first_b, low_b, high_b, s);
+                    autocorrelation_step_twinned::<V, N, W, FUSED>(&mut acc_a, first_a, low_a, high_a, s);
+                    autocorrelation_step_twinned::<V, N, W, FUSED>(&mut acc_b, first_b, low_b, high_b, s);
                 }
             }
         };
@@ -1494,8 +1525,8 @@ fn autocorrelation_pair_vectors<const V: usize, const N: usize, const P: usize, 
         ($from:expr, $to:expr) => {
             let both = data_a[$from..$to + N - 1].windows(N).zip(data_b[$from..$to + N - 1].windows(N));
             for (window_a, window_b) in both {
-                autocorrelation_step::<V, N>(&mut acc_a, window_a.try_into().unwrap());
-                autocorrelation_step::<V, N>(&mut acc_b, window_b.try_into().unwrap());
+                autocorrelation_step::<V, N, FUSED>(&mut acc_a, window_a.try_into().unwrap());
+                autocorrelation_step::<V, N, FUSED>(&mut acc_b, window_b.try_into().unwrap());
             }
         };
     }
@@ -1510,25 +1541,13 @@ fn autocorrelation_pair_vectors<const V: usize, const N: usize, const P: usize, 
         let mut taken = 0;
         while done + 8 * unit <= common {
             let Some(block) = blocks.get(taken) else { break };
-            let mut words = state;
-            macro_rules! then_group {
-                ($group:ident) => {{
+            macro_rules! unit_steps {
+                ($group:literal) => {
                     plain_steps!(done, done + unit);
                     done += unit;
-                    md5::x86::$group(&mut words, block);
-                }};
+                };
             }
-            then_group!(group_0);
-            then_group!(group_1);
-            then_group!(group_2);
-            then_group!(group_3);
-            then_group!(group_4);
-            then_group!(group_5);
-            then_group!(group_6);
-            then_group!(group_7);
-            for (state, word) in state.iter_mut().zip(words) {
-                *state = state.wrapping_add(word);
-            }
+            block_between!(state, block, unit_steps);
             taken += 1;
         }
         md5.taken(taken, state);
@@ -1545,29 +1564,26 @@ fn autocorrelation_pair_vectors<const V: usize, const N: usize, const P: usize, 
         plain_steps!(done, common);
     }
     for window in data_a[common.min(data_a.len())..].windows(N) {
-        autocorrelation_step::<V, N>(&mut acc_a, window.try_into().unwrap());
+        autocorrelation_step::<V, N, FUSED>(&mut acc_a, window.try_into().unwrap());
     }
     for window in data_b[common.min(data_b.len())..].windows(N) {
-        autocorrelation_step::<V, N>(&mut acc_b, window.try_into().unwrap());
+        autocorrelation_step::<V, N, FUSED>(&mut acc_b, window.try_into().unwrap());
     }
     vectors_to_autoc::<V, N>(&acc_a, lag, autoc_a);
     vectors_to_autoc::<V, N>(&acc_b, lag, autoc_b);
 }
 
-/// Defines the kernels for `$v` vectors (`$n` lags): for one signal, and where a pass is
-/// given (`$p` samples, reading `$w`), for two.
+/// Defines the kernels for `$v` vectors (`$n` lags), for one signal and for two, in passes of `$p` samples
+/// that read `$w`.
 macro_rules! autocorrelation_entry {
-    ($single:ident = $v:literal, $n:literal) => {
+    ($single:ident, $pair:ident = $v:literal, $n:literal, $p:literal, $w:literal) => {
         fn $single(data: &[f64], lag: u32, autoc: &mut [f64]) {
-            // SAFETY: needs AVX2; reachable only through the table `install` fills after
+            // SAFETY: needs AVX2 and FMA; reachable only through the table `install` fills after
             // detecting it.
             unsafe { autocorrelation_vectors::<$v, $n>(data, lag, autoc) }
         }
-    };
-    ($single:ident, $pair:ident = $v:literal, $n:literal, $p:literal, $w:literal) => {
-        autocorrelation_entry!($single = $v, $n);
 
-        fn $pair(
+        fn $pair<const FUSED: bool>(
             a: &lpc::Windowed,
             b: &lpc::Windowed,
             lag: u32,
@@ -1575,24 +1591,15 @@ macro_rules! autocorrelation_entry {
             autoc_b: &mut [f64],
             md5: Option<&mut md5::Deferred<'_>>,
         ) {
-            // SAFETY: needs AVX2; reachable only through the table `install` fills after
-            // detecting it.
-            unsafe { autocorrelation_pair_vectors::<$v, $n, $p, $w>(a, b, lag, autoc_a, autoc_b, md5) }
+            // SAFETY: as above.
+            unsafe { autocorrelation_pair_vectors::<$v, $n, $p, $w, FUSED>(a, b, lag, autoc_a, autoc_b, md5) }
         }
     };
 }
 
-// Two signals at once need twice the running sums, and there are sixteen vector registers:
-// above four vectors a signal, they go one after the other.
-autocorrelation_entry!(autocorrelation_4, autocorrelation_pair_4 = 1, 4, 4, 7);
 autocorrelation_entry!(autocorrelation_8, autocorrelation_pair_8 = 2, 8, 4, 11);
 autocorrelation_entry!(autocorrelation_12, autocorrelation_pair_12 = 3, 12, 4, 15);
 autocorrelation_entry!(autocorrelation_16, autocorrelation_pair_16 = 4, 16, 4, 19);
-autocorrelation_entry!(autocorrelation_20 = 5, 20);
-autocorrelation_entry!(autocorrelation_24 = 6, 24);
-autocorrelation_entry!(autocorrelation_28 = 7, 28);
-autocorrelation_entry!(autocorrelation_32 = 8, 32);
-autocorrelation_entry!(autocorrelation_36 = 9, 36);
 
 /// Whether the encoder should give the pair kernel for `max_lag` its signals twice. Inside
 /// the encoder (Zen 4) the second copies pay for themselves only with four vectors a signal, a
@@ -1602,19 +1609,15 @@ fn autocorrelation_pair_wants_twins(max_lag: u32) -> bool {
     (13..=16).contains(&max_lag)
 }
 
-/// The kernels for an encoder whose largest lag is `max_lag` (at most 33): one signal at a
-/// time, and two at a time where the processor has the registers for it.
-fn autocorrelation_kernels(max_lag: u32) -> (lpc::AutocorrelationFn, Option<lpc::AutocorrelationPairFn>) {
-    match max_lag {
-        0..=4 => (autocorrelation_4, Some(autocorrelation_pair_4)),
-        5..=8 => (autocorrelation_8, Some(autocorrelation_pair_8)),
-        9..=12 => (autocorrelation_12, Some(autocorrelation_pair_12)),
-        13..=16 => (autocorrelation_16, Some(autocorrelation_pair_16)),
-        17..=20 => (autocorrelation_20, None),
-        21..=24 => (autocorrelation_24, None),
-        25..=28 => (autocorrelation_28, None),
-        29..=32 => (autocorrelation_32, None),
-        _ => (autocorrelation_36, None),
+/// The kernels for an encoder whose largest lag is `max_lag` (at most 16), for one signal and for two. If
+/// `fused` those add products by one instruction where that is quicker: with more than five sums at once.
+fn autocorrelation_kernels(max_lag: u32, fused: bool) -> (lpc::AutocorrelationFn, lpc::AutocorrelationPairFn) {
+    match (max_lag, fused) {
+        (0..=8, _) => (autocorrelation_8, autocorrelation_pair_8::<false>),
+        (9..=12, false) => (autocorrelation_12, autocorrelation_pair_12::<false>),
+        (9..=12, true) => (autocorrelation_12, autocorrelation_pair_12::<true>),
+        (_, false) => (autocorrelation_16, autocorrelation_pair_16::<false>),
+        (_, true) => (autocorrelation_16, autocorrelation_pair_16::<true>),
     }
 }
 
@@ -1712,8 +1715,8 @@ fn store_pd(values: &mut [f64; 4], v: __m256d) {
 /// the portable kernel, in the same order; the zeros before the signals add nothing.
 ///
 /// The MD5 is woven in as in [`autocorrelation_pair_vectors`].
-#[target_feature(enable = "avx2")]
-fn autocorrelation_four_lags<const L: usize>(
+#[target_feature(enable = "avx2,fma")]
+fn autocorrelation_four_lags<const L: usize, const FUSED: bool>(
     four: &lpc::Four<'_>,
     autoc: &mut [[f64; MAX_LPC_ORDER + 1]; 4],
     ahead: usize,
@@ -1736,7 +1739,7 @@ fn autocorrelation_four_lags<const L: usize>(
                 let window: &[[f64; 4]; L] = rows[last + 1 - L..last + 1].try_into().unwrap();
                 let newest = load_pd(&window[L - 1]);
                 for lag in 0..L {
-                    acc[lag] = _mm256_add_pd(acc[lag], _mm256_mul_pd(newest, load_pd(&window[L - 1 - lag])));
+                    acc[lag] = add_product::<FUSED>(acc[lag], newest, load_pd(&window[L - 1 - lag]));
                 }
             }
         };
@@ -1788,29 +1791,17 @@ fn autocorrelation_four_lags<const L: usize>(
                     ready = n;
                 }
             }
-            let mut words = state;
-            macro_rules! then_group {
-                ($group:ident) => {{
+            macro_rules! unit_steps {
+                ($group:literal) => {
                     // `unit` is at most 8, so this keeps enough of them ready.
                     if along && ready < done + unit + 8 && ready + 8 <= n {
                         window_next!();
                     }
                     steps!(done, done + unit);
                     done += unit;
-                    md5::x86::$group(&mut words, block);
-                }};
+                };
             }
-            then_group!(group_0);
-            then_group!(group_1);
-            then_group!(group_2);
-            then_group!(group_3);
-            then_group!(group_4);
-            then_group!(group_5);
-            then_group!(group_6);
-            then_group!(group_7);
-            for (state, word) in state.iter_mut().zip(words) {
-                *state = state.wrapping_add(word);
-            }
+            block_between!(state, block, unit_steps);
             taken += 1;
         }
         window_rows(four, from + ready, &mut rows[ROWS_BEFORE + ready..ROWS_BEFORE + n]);
@@ -1829,25 +1820,24 @@ fn autocorrelation_four_lags<const L: usize>(
     }
 }
 
-/// The kernel for four signals and lags below `max_lag`: a register for each lag and three more
-/// are all there are.
-fn autocorrelation_four(max_lag: u32) -> Option<lpc::AutocorrelationFourFn> {
+/// The kernel for four signals and lags below `max_lag` (at most 13): a register for each lag and three
+/// more are all there are. `fused` as for [`autocorrelation_kernels`].
+fn autocorrelation_four(max_lag: u32, fused: bool) -> lpc::AutocorrelationFourFn {
     macro_rules! lags {
-        ($lags:literal) => {
-            Some(|four, autoc, ahead, md5| {
-                // SAFETY: needs AVX2; reachable only through the table `install` fills after
-                // detecting it.
-                unsafe { autocorrelation_four_lags::<$lags>(four, autoc, ahead, md5) }
-            })
+        ($lags:literal, $fused:literal) => {
+            |four, autoc, ahead, md5| {
+                // SAFETY: needs AVX2 and FMA; reachable only through the table `install` fills after
+                // detecting them.
+                unsafe { autocorrelation_four_lags::<$lags, $fused>(four, autoc, ahead, md5) }
+            }
         };
     }
-    match max_lag {
-        0..=5 => lags!(5),
-        6..=7 => lags!(7),
-        8..=9 => lags!(9),
-        10..=11 => lags!(11),
-        12..=13 => lags!(13),
-        _ => None,
+    match (max_lag, fused) {
+        (0..=7, _) => lags!(7, false),
+        (8..=9, false) => lags!(9, false),
+        (8..=9, true) => lags!(9, true),
+        (_, false) => lags!(13, false),
+        (_, true) => lags!(13, true),
     }
 }
 
@@ -2030,6 +2020,7 @@ fn write_rice_groups(vals: &[i32], parameter: u32, out: &mut [u8], accum: &mut u
 #[cfg(test)]
 mod tests {
     use super::super::super::bitwriter::BitWriter;
+    use super::super::super::made::Rng;
     use super::*;
 
     /// True (with a notice) if this processor cannot run the kernels: nothing to test.
@@ -2041,31 +2032,6 @@ mod tests {
             eprintln!("notice: this processor has no AVX2; the AVX2 kernels are not tested");
         }
         missing
-    }
-
-    struct Rng(u64);
-
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        /// A value of `bits` bits, signed: now and then one of the two extremes.
-        fn sample(&mut self, bits: u32) -> i32 {
-            let r = self.next();
-            match r % 13 {
-                0 => i32::MIN >> (32 - bits),
-                1 => i32::MAX >> (32 - bits),
-                _ => ((r >> 8) as i32) >> (32 - bits),
-            }
-        }
-
-        fn below(&mut self, n: usize) -> usize {
-            (self.next() % n as u64) as usize
-        }
     }
 
     /// Windowed signals as the encoder makes them: 16, 24 or 33-bit samples under a window,
@@ -2113,46 +2079,47 @@ mod tests {
         }
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let lengths: Vec<usize> = (0..=75).chain([127, 128, 129, 1000, 1365, 2048, 4096, 4097]).collect();
-        for max_order in 0..=32u32 {
-            let max_lag = max_order + 1;
-            let (single, pair) = autocorrelation_kernels(max_lag);
-            let portable = lpc::autocorrelation_kernel(max_lag);
-            for (case, &len) in lengths.iter().enumerate() {
-                let kind = (case + max_order as usize) % 12;
-                let a = windowed(len, kind, &mut rng);
-                // the second signal of a pair: the same length or another
-                let other = if case % 3 == 0 { lengths[rng.below(lengths.len())] } else { len };
-                let b = windowed(other, (kind + 5) % 12, &mut rng);
-                // every lag the kernel may be asked for with this signal, or a sample of them
-                let lags: Vec<u32> = if len <= 75 { (1..=max_lag).collect() } else { vec![1, max_lag] };
-                for lag in lags {
-                    let mut want_a = [f64::NAN; 36];
-                    let mut want_b = [f64::NAN; 36];
-                    portable(&a, lag, &mut want_a);
-                    portable(&b, lag, &mut want_b);
-                    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-                    let lag_len = lag as usize;
+        for fused in [false, true] {
+            for max_order in 0..=12u32 {
+                let max_lag = max_order + 1;
+                let (single, pair) = autocorrelation_kernels(max_lag, fused);
+                let portable = lpc::autocorrelation_kernel(max_lag);
+                for (case, &len) in lengths.iter().enumerate() {
+                    let kind = (case + max_order as usize) % 12;
+                    let a = windowed(len, kind, &mut rng);
+                    // the second signal of a pair: the same length or another
+                    let other = if case % 3 == 0 { lengths[rng.below(lengths.len())] } else { len };
+                    let b = windowed(other, (kind + 5) % 12, &mut rng);
+                    // every lag the kernel may be asked for with this signal, or a sample of them
+                    let lags: Vec<u32> = if len <= 75 { (1..=max_lag).collect() } else { vec![1, max_lag] };
+                    for lag in lags {
+                        let mut want_a = [f64::NAN; 36];
+                        let mut want_b = [f64::NAN; 36];
+                        portable(&a, lag, &mut want_a);
+                        portable(&b, lag, &mut want_b);
+                        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                        let lag_len = lag as usize;
 
-                    let mut got = [f64::NAN; 36];
-                    single(&a, lag, &mut got);
-                    assert_eq!(bits(&got[..lag_len]), bits(&want_a[..lag_len]), "single: order {max_order} len {len} lag {lag}");
+                        let mut got = [f64::NAN; 36];
+                        single(&a, lag, &mut got);
+                        assert_eq!(bits(&got[..lag_len]), bits(&want_a[..lag_len]), "single: order {max_order} len {len} lag {lag}");
 
-                    let Some(pair) = pair else { continue };
-                    // with the twins, without, and with one only (which is as without)
-                    for (twin_a, twin_b) in [(true, true), (false, false), (true, false)] {
-                        let mut got_a = [f64::NAN; 36];
-                        let mut got_b = [f64::NAN; 36];
-                        pair(&held(&a, twin_a), &held(&b, twin_b), lag, &mut got_a, &mut got_b, None);
-                        assert_eq!(
-                            bits(&got_a[..lag_len]),
-                            bits(&want_a[..lag_len]),
-                            "pair, first: order {max_order} lens {len} {other} lag {lag} twins {twin_a} {twin_b}"
-                        );
-                        assert_eq!(
-                            bits(&got_b[..lag_len]),
-                            bits(&want_b[..lag_len]),
-                            "pair, second: order {max_order} lens {len} {other} lag {lag} twins {twin_a} {twin_b}"
-                        );
+                        // with the twins, without, and with one only (which is as without)
+                        for (twin_a, twin_b) in [(true, true), (false, false), (true, false)] {
+                            let mut got_a = [f64::NAN; 36];
+                            let mut got_b = [f64::NAN; 36];
+                            pair(&held(&a, twin_a), &held(&b, twin_b), lag, &mut got_a, &mut got_b, None);
+                            assert_eq!(
+                                bits(&got_a[..lag_len]),
+                                bits(&want_a[..lag_len]),
+                                "pair, first: order {max_order} lens {len} {other} lag {lag} twins {twin_a} {twin_b}"
+                            );
+                            assert_eq!(
+                                bits(&got_b[..lag_len]),
+                                bits(&want_b[..lag_len]),
+                                "pair, second: order {max_order} lens {len} {other} lag {lag} twins {twin_a} {twin_b}"
+                            );
+                        }
                     }
                 }
             }
@@ -2173,32 +2140,34 @@ mod tests {
             md5.update(data);
             md5.finalize()
         };
-        for max_lag in [3u32, 7, 9, 13, 16] {
-            let pair = autocorrelation_kernels(max_lag).1.unwrap();
-            for (len_a, len_b) in [(4096usize, 4096usize), (4096, 1365), (700, 2048), (40, 40), (16, 300)] {
-                let (a, b) = (windowed(len_a, len_a % 3, &mut rng), windowed(len_b, len_b % 3, &mut rng));
-                for twin in [false, true] {
-                    let (a, b) = (held(&a, twin), held(&b, twin));
-                    let mut want = ([0f64; 36], [0f64; 36]);
-                    pair(&a, &b, max_lag, &mut want.0, &mut want.1, None);
-                    // Few blocks, as many as the kernel can take, and more than that; with
-                    // and without a block already begun.
-                    for (before, len) in [(0usize, 0usize), (0, 64), (5, 1000), (0, 4096), (64, 16_384), (33, 39_000)] {
-                        let mut md5 = md5::Md5::new();
-                        md5.update(&bytes[..before]);
-                        let mut deferred = md5.defer(&bytes[before..before + len]);
-                        let waiting = deferred.blocks();
-                        let mut got = ([0f64; 36], [0f64; 36]);
-                        pair(&a, &b, max_lag, &mut got.0, &mut got.1, Some(&mut deferred));
-                        let left = deferred.blocks();
-                        drop(deferred);
-                        let what = format!("lag {max_lag}, lengths {len_a} and {len_b}, twins {twin}, {len} bytes after {before}");
-                        assert_eq!(got.0[..max_lag as usize], want.0[..max_lag as usize], "first signal: {what}");
-                        assert_eq!(got.1[..max_lag as usize], want.1[..max_lag as usize], "second signal: {what}");
-                        assert_eq!(md5.finalize(), hash(&bytes[..before + len]), "hash: {what}");
-                        // Signals this long have room for at least a block's worth of steps.
-                        if len_a.min(len_b) >= 700 && waiting > 0 {
-                            assert!(left < waiting, "nothing was hashed: {what}");
+        for fused in [false, true] {
+            for max_lag in [3u32, 7, 9, 13] {
+                let pair = autocorrelation_kernels(max_lag, fused).1;
+                for (len_a, len_b) in [(4096usize, 4096usize), (4096, 1365), (700, 2048), (40, 40), (16, 300)] {
+                    let (a, b) = (windowed(len_a, len_a % 3, &mut rng), windowed(len_b, len_b % 3, &mut rng));
+                    for twin in [false, true] {
+                        let (a, b) = (held(&a, twin), held(&b, twin));
+                        let mut want = ([0f64; 36], [0f64; 36]);
+                        pair(&a, &b, max_lag, &mut want.0, &mut want.1, None);
+                        // Few blocks, as many as the kernel can take, and more than that; with
+                        // and without a block already begun.
+                        for (before, len) in [(0usize, 0usize), (0, 64), (5, 1000), (0, 4096), (64, 16_384), (33, 39_000)] {
+                            let mut md5 = md5::Md5::new();
+                            md5.update(&bytes[..before]);
+                            let mut deferred = md5.defer(&bytes[before..before + len]);
+                            let waiting = deferred.blocks();
+                            let mut got = ([0f64; 36], [0f64; 36]);
+                            pair(&a, &b, max_lag, &mut got.0, &mut got.1, Some(&mut deferred));
+                            let left = deferred.blocks();
+                            drop(deferred);
+                            let what = format!("lag {max_lag}, lengths {len_a} and {len_b}, twins {twin}, {len} bytes after {before}");
+                            assert_eq!(got.0[..max_lag as usize], want.0[..max_lag as usize], "first signal: {what}");
+                            assert_eq!(got.1[..max_lag as usize], want.1[..max_lag as usize], "second signal: {what}");
+                            assert_eq!(md5.finalize(), hash(&bytes[..before + len]), "hash: {what}");
+                            // Signals this long have room for at least a block's worth of steps.
+                            if len_a.min(len_b) >= 700 && waiting > 0 {
+                                assert!(left < waiting, "nothing was hashed: {what}");
+                            }
                         }
                     }
                 }
@@ -2215,44 +2184,46 @@ mod tests {
         }
         let mut rng = Rng(23);
         let bytes: Vec<u8> = (0..40_000).map(|_| rng.next() as u8).collect();
-        for max_lag in 1u32..=13 {
-            let four = autocorrelation_four(max_lag).unwrap();
-            let portable = lpc::autocorrelation_kernel(max_lag);
-            for (case, n) in [1usize, 2, 15, 16, 17, 192, 255, 256, 257, 700, 1365, 4096, 4608].into_iter().enumerate() {
-                for parts in [1usize, 2, 3] {
-                    let bits = [16, 24, 32][(case + parts) % 3];
-                    let data: [Vec<i32>; 4] = std::array::from_fn(|i| signal(n, bits, i, &mut rng));
-                    let window: Vec<f32> = (0..n).map(|_| (rng.next() % 1000) as f32 / 999.0).collect();
-                    let half = n / parts / 2;
-                    let (len, pieces) = match parts {
-                        1 => (n, [&window[..], &[][..]]),
-                        _ => (2 * half, [&window[..half], &window[n - half..]]),
-                    };
-                    let job = lpc::Four { signals: std::array::from_fn(|i| &data[i][n - len..]), two: false, window: pieces };
-                    let want: Vec<[f64; 36]> = job
-                        .signals
-                        .iter()
-                        .map(|signal| {
-                            let whole = pieces.concat();
-                            let windowed: Vec<f64> = signal.iter().zip(&whole).map(|(&x, &w)| f64::from(x as f32 * w)).collect();
-                            let mut autoc = [0.0; 36];
-                            portable(&windowed, max_lag.min(len as u32), &mut autoc);
-                            autoc
-                        })
-                        .collect();
-                    for (before, hashed, ahead) in [(0usize, 0usize, 0usize), (5, 1000, n), (0, 16_384, n), (64, 24_576, 3 * n), (33, 39_000, 0)] {
-                        let mut md5 = md5::Md5::new();
-                        md5.update(&bytes[..before]);
-                        let mut deferred = md5.defer(&bytes[before..before + hashed]);
-                        let mut got = [[0.0; MAX_LPC_ORDER + 1]; 4];
-                        four(&job, &mut got, ahead, if hashed == 0 { None } else { Some(&mut deferred) });
-                        drop(deferred);
-                        let mut whole = md5::Md5::new();
-                        whole.update(&bytes[..before + hashed]);
-                        assert_eq!(md5.finalize(), whole.finalize(), "hash: lag {max_lag} length {n} parts {parts}");
-                        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
-                            for lag in 0..(max_lag as usize).min(len) {
-                                assert_eq!(got[lag].to_bits(), want[lag].to_bits(), "signal {i} length {n} parts {parts} lag {lag} of {max_lag}");
+        for fused in [false, true] {
+            for max_lag in 1u32..=13 {
+                let four = autocorrelation_four(max_lag, fused);
+                let portable = lpc::autocorrelation_kernel(max_lag);
+                for (case, n) in [1usize, 2, 15, 16, 17, 192, 255, 256, 257, 700, 1365, 4096, 4608].into_iter().enumerate() {
+                    for parts in [1usize, 2, 3] {
+                        let bits = [16, 24, 32][(case + parts) % 3];
+                        let data: [Vec<i32>; 4] = std::array::from_fn(|i| signal(n, bits, i, &mut rng));
+                        let window: Vec<f32> = (0..n).map(|_| (rng.next() % 1000) as f32 / 999.0).collect();
+                        let half = n / parts / 2;
+                        let (len, pieces) = match parts {
+                            1 => (n, [&window[..], &[][..]]),
+                            _ => (2 * half, [&window[..half], &window[n - half..]]),
+                        };
+                        let job = lpc::Four { signals: std::array::from_fn(|i| &data[i][n - len..]), two: false, window: pieces };
+                        let want: Vec<[f64; 36]> = job
+                            .signals
+                            .iter()
+                            .map(|signal| {
+                                let whole = pieces.concat();
+                                let windowed: Vec<f64> = signal.iter().zip(&whole).map(|(&x, &w)| f64::from(x as f32 * w)).collect();
+                                let mut autoc = [0.0; 36];
+                                portable(&windowed, max_lag.min(len as u32), &mut autoc);
+                                autoc
+                            })
+                            .collect();
+                        for (before, hashed, ahead) in [(0usize, 0usize, 0usize), (5, 1000, n), (0, 16_384, n), (64, 24_576, 3 * n), (33, 39_000, 0)] {
+                            let mut md5 = md5::Md5::new();
+                            md5.update(&bytes[..before]);
+                            let mut deferred = md5.defer(&bytes[before..before + hashed]);
+                            let mut got = [[0.0; MAX_LPC_ORDER + 1]; 4];
+                            four(&job, &mut got, ahead, if hashed == 0 { None } else { Some(&mut deferred) });
+                            drop(deferred);
+                            let mut whole = md5::Md5::new();
+                            whole.update(&bytes[..before + hashed]);
+                            assert_eq!(md5.finalize(), whole.finalize(), "hash: lag {max_lag} length {n} parts {parts}");
+                            for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+                                for lag in 0..(max_lag as usize).min(len) {
+                                    assert_eq!(got[lag].to_bits(), want[lag].to_bits(), "signal {i} length {n} parts {parts} lag {lag} of {max_lag}");
+                                }
                             }
                         }
                     }
@@ -2268,11 +2239,11 @@ mod tests {
         }
         let mut rng = Rng(41);
         for case in 0..60 {
-            for max_order in [1usize, 2, 6, 8, 12, 32] {
+            for max_order in [1usize, 2, 6, 8, 12] {
                 let mut autoc = [[0.0; MAX_LPC_ORDER + 1]; 4];
                 for (i, autoc) in autoc.iter_mut().enumerate() {
                     let data = windowed(500, (case + i) % 9, &mut rng);
-                    lpc::autocorrelation_kernel(33)(&data, 33, autoc);
+                    lpc::autocorrelation_kernel(13)(&data, 13, autoc);
                 }
                 match case {
                     0 => autoc[2] = [0.0; MAX_LPC_ORDER + 1],
@@ -2335,8 +2306,7 @@ mod tests {
         });
         println!("MD5 of {} bytes alone: {:.0} ns", bytes.len(), hash_alone);
         for max_lag in [7u32, 9, 13] {
-            let (_, pair) = autocorrelation_kernels(max_lag);
-            let pair = pair.unwrap();
+            let (_, pair) = autocorrelation_kernels(max_lag, slow_vpmulld());
             for twin in [false, true] {
                 let (a, b) = (held(&a, twin), held(&b, twin));
                 let mut out = ([0f64; 36], [0f64; 36]);
@@ -2369,24 +2339,23 @@ mod tests {
         }
         // the port of the C function works on the f32 values themselves
         let mut rng = Rng(77);
-        for len in [33usize, 64, 500, 4096] {
-            for kind in 0..9 {
-                let wide = windowed(len, kind, &mut rng);
-                let narrow: Vec<f32> = wide.iter().map(|&v| v as f32).collect();
-                for max_lag in [1u32, 7, 9, 13, 16, 17, 33] {
-                    let mut want = [f64::NAN; 36];
-                    lpc::compute_autocorrelation(&narrow, max_lag, &mut want);
-                    let (single, pair) = autocorrelation_kernels(max_lag);
-                    let mut got = [f64::NAN; 36];
-                    let mut twin = [f64::NAN; 36];
-                    match pair {
-                        Some(pair) => pair(&held(&wide, true), &held(&wide, true), max_lag, &mut got, &mut twin, None),
-                        None => single(&wide, max_lag, &mut got),
-                    }
-                    for k in 0..max_lag as usize {
-                        assert_eq!(got[k].to_bits(), want[k].to_bits(), "len {len} kind {kind} lag {max_lag} at {k}");
-                        if pair.is_some() {
-                            assert_eq!(twin[k].to_bits(), want[k].to_bits());
+        for fused in [false, true] {
+            for len in [33usize, 64, 500, 4096] {
+                for kind in 0..9 {
+                    let wide = windowed(len, kind, &mut rng);
+                    let narrow: Vec<f32> = wide.iter().map(|&v| v as f32).collect();
+                    for max_lag in [1u32, 7, 9, 13, 16] {
+                        let mut want = [f64::NAN; 36];
+                        lpc::compute_autocorrelation(&narrow, max_lag, &mut want);
+                        let (single, pair) = autocorrelation_kernels(max_lag, fused);
+                        let mut got = [[f64::NAN; 36]; 3];
+                        let [one, first, second] = &mut got;
+                        single(&wide, max_lag, one);
+                        pair(&held(&wide, true), &held(&wide, true), max_lag, first, second, None);
+                        for got in got {
+                            for k in 0..max_lag as usize {
+                                assert_eq!(got[k].to_bits(), want[k].to_bits(), "len {len} kind {kind} lag {max_lag} at {k}");
+                            }
                         }
                     }
                 }
@@ -2445,7 +2414,7 @@ mod tests {
         let mut forms = SignalForms::default();
         let mut pair_kernel_used = 0;
         let mut split_kernel_used = 0;
-        for order in 1..=32usize {
+        for order in 1..=lpc::MOST_ORDER {
             for bits in [8u32, 16, 17, 20, 24, 25, 28, 29, 32] {
                 for case in 0..24 {
                     let prefix = [0usize, 1, 4][case % 3];
@@ -2466,7 +2435,7 @@ mod tests {
                     // the 32-bit routine
                     let mut want = vec![7i32; n + 3];
                     let mut got = vec![7i32; n + 3];
-                    lpc::compute_residual_from_qlp_coefficients_inline(&data, at, n32, &qlp, order32, shift, &mut want);
+                    lpc::compute_residual_from_qlp_coefficients(&data, at, n32, &qlp, order32, shift, &mut want);
                     forms.reset();
                     for _ in 0..2 {
                         // twice: the second call finds the forms made
@@ -2476,7 +2445,7 @@ mod tests {
                     pair_kernel_used += usize::from(forms.narrow == lpc::FormState::Made);
 
                     // the 64-bit routine
-                    lpc::compute_residual_from_qlp_coefficients_wide_inline(&data, at, n32, &qlp, order32, shift, &mut want);
+                    lpc::compute_residual_from_qlp_coefficients_wide(&data, at, n32, &qlp, order32, shift, &mut want);
                     forms.reset();
                     for _ in 0..2 {
                         residual_wide(&data, at, n32, &qlp, order32, shift, &mut got, &mut forms);
@@ -2485,7 +2454,7 @@ mod tests {
                     split_kernel_used += usize::from(forms.split == lpc::FormState::Made && split_is_exact(&forms, &qlp, order));
 
                     // the 64-bit routine that checks the range
-                    let fits = lpc::compute_residual_from_qlp_coefficients_limit_residual_inline(
+                    let fits = lpc::compute_residual_from_qlp_coefficients_limit_residual(
                         &data, at, n32, &qlp, order32, shift, &mut want,
                     );
                     forms.reset();
@@ -2546,7 +2515,7 @@ mod tests {
                         let what = format!("order {order} shift {shift} residual {} lane {lane}", end + offset);
                         let mut want = vec![0i32; n as usize];
                         let mut got = vec![0i32; n as usize];
-                        let expect = lpc::compute_residual_from_qlp_coefficients_limit_residual_inline(
+                        let expect = lpc::compute_residual_from_qlp_coefficients_limit_residual(
                             &data, 2, n, &qlp, order as u32, shift, &mut want,
                         );
                         assert_eq!(expect, fits, "{what}");
@@ -2596,13 +2565,13 @@ mod tests {
                 }
                 let mut want = vec![0i32; 38];
                 let mut got = vec![0i32; 38];
-                lpc::compute_residual_from_qlp_coefficients_wide_inline(&data, 2, 38, &qlp, 2, shift, &mut want);
+                lpc::compute_residual_from_qlp_coefficients_wide(&data, 2, 38, &qlp, 2, shift, &mut want);
                 forms.reset();
                 residual_wide(&data, 2, 38, &qlp, 2, shift, &mut got, &mut forms);
                 assert!(forms.split == lpc::FormState::Made && split_is_exact(&forms, &qlp, 2));
                 assert_eq!(got, want, "shift {shift}");
                 let expect =
-                    lpc::compute_residual_from_qlp_coefficients_limit_residual_inline(&data, 2, 38, &qlp, 2, shift, &mut want);
+                    lpc::compute_residual_from_qlp_coefficients_limit_residual(&data, 2, 38, &qlp, 2, shift, &mut want);
                 forms.reset();
                 assert_eq!(residual_limit(&data, 2, 38, &qlp, 2, shift, &mut got, &mut forms), expect, "shift {shift}");
                 if expect {
@@ -2750,6 +2719,17 @@ mod tests {
                     assert_eq!((got_l, got_r), (want_l, want_r), "bits {bits} case {case} shift {shift}");
                 }
 
+                // and into more
+                for channels in 1..=8usize {
+                    let frames = &data[..data.len() / channels * channels];
+                    let mut want = vec![vec![7i32; data.len() + 3]; channels];
+                    let mut got = want.clone();
+                    let shift = [0u32, 1, 8, 31][channels % 4];
+                    frame::deinterleave(frames, shift, &mut want, 2);
+                    assert_eq!(deinterleave(frames, shift, &mut got, 2), frame::sample_range(frames, shift), "{channels} channels");
+                    assert_eq!(got, want, "bits {bits} case {case} channels {channels}");
+                }
+
                 // the window
                 let window: Vec<f32> = (0..n).map(|i| (rng.next() % 1001) as f32 / 1000.0 * (i % 3) as f32).collect();
                 let mut want = vec![0f64; n];
@@ -2776,24 +2756,22 @@ mod tests {
                         blocksize,
                         predictor_order,
                     );
-                    for min_order in [0, max_order] {
-                        let mut want = vec![0u64; 2 * blocksize as usize];
-                        let mut got = vec![1u64; 2 * blocksize as usize];
-                        let len = (1usize << (max_order + 1)) - (1usize << min_order);
-                        frame::precompute_partition_info_sums(&residual, &mut want, residual_samples, predictor_order, min_order, max_order, bps);
-                        precompute_partition_info_sums(&residual, &mut got, residual_samples, predictor_order, min_order, max_order, bps);
-                        assert_eq!(got[..len], want[..len], "blocksize {blocksize} order {predictor_order} bps {bps}");
-                        // and the parameters picked from them
-                        let mut from = 0;
-                        for order in (min_order..=max_order).rev() {
-                            for limit in [15, 31] {
-                                let (mut a, mut b) = (([0u32; 256], 7), ([0u32; 256], 7));
-                                let ok = frame::set_partitioned_rice(&want[from..], residual_samples, predictor_order, limit, order, &mut a.0, &mut a.1);
-                                assert_eq!(set_partitioned_rice(&want[from..], residual_samples, predictor_order, limit, order, &mut b.0, &mut b.1), ok);
-                                assert!(!ok || a == b, "blocksize {blocksize} order {predictor_order} bps {bps} partition order {order}");
-                            }
-                            from += 1 << order;
+                    let mut want = vec![0u64; 2 * blocksize as usize];
+                    let mut got = vec![1u64; 2 * blocksize as usize];
+                    let len = (2usize << max_order) - 1;
+                    frame::precompute_partition_info_sums(&residual, &mut want, residual_samples, predictor_order, max_order, bps);
+                    precompute_partition_info_sums(&residual, &mut got, residual_samples, predictor_order, max_order, bps);
+                    assert_eq!(got[..len], want[..len], "blocksize {blocksize} order {predictor_order} bps {bps}");
+                    // and the parameters picked from them
+                    let mut from = 0;
+                    for order in (0..=max_order).rev() {
+                        for limit in [15, 31] {
+                            let (mut a, mut b) = (([0u32; 256], 7), ([0u32; 256], 7));
+                            let ok = frame::set_partitioned_rice(&want[from..], residual_samples, predictor_order, limit, order, &mut a.0, &mut a.1);
+                            assert_eq!(set_partitioned_rice(&want[from..], residual_samples, predictor_order, limit, order, &mut b.0, &mut b.1), ok);
+                            assert!(!ok || a == b, "blocksize {blocksize} order {predictor_order} bps {bps} partition order {order}");
                         }
+                        from += 1 << order;
                     }
                 }
             }
@@ -2807,7 +2785,7 @@ mod tests {
         }
         let mut rng = Rng(0x5a5a_1234_9876);
         for (blocksize, partition_order) in [(4096usize, 6u32), (4096, 3), (4608, 5), (192, 0), (1152, 4)] {
-            for order in 1..=32usize {
+            for order in 1..=lpc::MOST_ORDER {
                 for bps in [8u32, 16, 17] {
                     let data = signal(blocksize + 2, bps.min(16), rng.below(3), &mut rng);
                     let mut coeff = [0i32; MAX_LPC_ORDER];
@@ -2816,14 +2794,13 @@ mod tests {
                     let (mut want, mut got) = (vec![0i32; n], vec![1i32; n]);
                     let (mut want_sums, mut got_sums) = (vec![0u64; 128], vec![0u64; 128]);
                     let mut forms = SignalForms::default();
-                    let (from, to) = (partition_order / 2, partition_order);
                     let did = residual_and_sums(
-                        &data, at, n as u32, &coeff, order as u32, 10, &mut got, &mut forms, bps, from..=to, &mut got_sums,
+                        &data, at, n as u32, &coeff, order as u32, 10, &mut got, &mut forms, bps, partition_order, &mut got_sums,
                     );
-                    assert_eq!(did, (blocksize >> to) >= order + 8, "block {blocksize} order {order} bits {bps}");
+                    assert_eq!(did, (blocksize >> partition_order) >= order + 8, "block {blocksize} order {order} bits {bps}");
                     if did {
-                        lpc::compute_residual_from_qlp_coefficients(&data, at, n as u32, &coeff, order as u32, 10, &mut want, &mut SignalForms::default());
-                        frame::precompute_partition_info_sums(&want, &mut want_sums, n as u32, order as u32, from, to, bps);
+                        lpc::compute_residual_from_qlp_coefficients(&data, at, n as u32, &coeff, order as u32, 10, &mut want);
+                        frame::precompute_partition_info_sums(&want, &mut want_sums, n as u32, order as u32, partition_order, bps);
                         assert_eq!(got, want, "block {blocksize} order {order} bits {bps}");
                         assert_eq!(got_sums, want_sums, "block {blocksize} order {order} bits {bps}");
                     }
@@ -2861,8 +2838,8 @@ mod tests {
                         };
                         let magnitude = (r >> 20) as u32 & ((1u32 << spread.min(31)) - 1);
                         let v = if r & 1 == 1 { -(i64::from(magnitude)) - 1 } else { i64::from(magnitude) };
-                        // a parameter of 0 and the largest values would write gigabits of zeros
-                        let most = (1i64 << (parameter + 20).min(31)) - 1;
+                        // a parameter of 0 and the largest values would write gigabytes of zeros
+                        let most = (1i64 << (parameter + 14).min(31)) - 1;
                         v.clamp(-most, most) as i32
                     })
                     .collect();

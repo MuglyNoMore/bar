@@ -28,9 +28,12 @@ mod dialogs;
 mod isoload;
 mod settings;
 mod lookup;
+mod parts;
 mod profiler;
 mod problems;
 mod versions;
+
+use parts::{label, margins, name_row, plural, window};
 
 /// Called on a right-click in a playlist row: row, widget clicked, position within it.
 type MenuFn = Rc<dyn Fn(u32, &gtk::Widget, f64, f64)>;
@@ -72,6 +75,10 @@ struct Ui {
     progress: gtk::Label,
     /// Files are being read for a window about to open (`actions::read_first`).
     reading: Cell<bool>,
+    /// Work on files under way (`begin_job`): alive as long as it isn't finished, with its Cancel.
+    jobs: RefCell<Vec<(std::rc::Weak<()>, Arc<std::sync::atomic::AtomicBool>)>>,
+    /// The window was asked to close while there was such work (`may_close`).
+    closing: Cell<Closing>,
     /// Decode problems: a warning in the status bar while there are new ones.
     problems: problems::Indicator,
     /// What the playlist refresh says in the progress label (adds report beside it).
@@ -140,8 +147,47 @@ struct Ui {
     read_only: Cell<bool>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Closing {
+    No,
+    /// The user is being asked what to do.
+    Asked,
+    /// The window closes as soon as the files under way are finished.
+    Stopping,
+}
+
+/// barfoo.xml of files with cue-sheet tracks, read once per file.
+type Sidecars = std::collections::HashMap<String, Option<crate::metabase::Metabase>>;
+
+/// `db::renewed`, with what a file's barfoo.xml says of its cue-sheet tracks on top (the file read alone is one track).
+fn renewed(t: &Track, batch: &std::collections::HashMap<String, Vec<Track>>, xml: &mut Sidecars) -> Option<Track> {
+    let mut new = crate::db::renewed(t, batch)?;
+    if t.subtrack > 0 && crate::metabase::sidecar(&t.path) && !batch[&t.path].iter().any(|n| n.subtrack == t.subtrack) {
+        if let Some(mb) = xml.entry(t.path.clone()).or_insert_with(|| crate::metabase::load(&t.path)) {
+            mb.apply(&mut new);
+        }
+    }
+    Some(new)
+}
+
 fn track_of(obj: &glib::Object) -> Arc<Track> {
     obj.downcast_ref::<glib::BoxedAnyObject>().unwrap().borrow::<Arc<Track>>().clone()
+}
+
+/// The tracks of a playlist, from the top.
+fn tracks_of(store: &gio::ListStore) -> impl Iterator<Item = Arc<Track>> + '_ {
+    (0..store.n_items()).filter_map(|i| store.item(i)).map(|o| track_of(&o))
+}
+
+/// The rows of a playlist whose tracks are so.
+fn rows_where(store: &gio::ListStore, is: impl Fn(&Track) -> bool) -> Vec<u32> {
+    (0..store.n_items()).filter(|&r| store.item(r).is_some_and(|o| is(&track_of(&o)))).collect()
+}
+
+/// How fast files are read, for the progress label.
+fn pace(at_once: usize, rate: f64) -> String {
+    let speed = if rate > 0.0 { format!(" · {rate:.0} files/s") } else { String::new() };
+    format!("{at_once} file{} at a time{speed}", plural(at_once))
 }
 
 fn column(title: &str, width: i32, expand: bool, right: bool, menu: &MenuFn, text: impl Fn(&Track) -> String + 'static) -> gtk::ColumnViewColumn {
@@ -223,8 +269,7 @@ impl Choice {
 }
 
 fn output_model(all: &[Choice]) -> gtk::StringList {
-    let labels: Vec<String> = all.iter().map(Choice::label).collect();
-    gtk::StringList::new(&labels.iter().map(String::as_str).collect::<Vec<_>>())
+    all.iter().map(Choice::label).collect()
 }
 
 impl Ui {
@@ -273,22 +318,26 @@ impl Ui {
         }
     }
 
+    /// Only the controls that do something at this output can be used.
+    fn offer_controls(&self, out: Out) {
+        self.gain.set_sensitive(out == Out::PipeWire);
+        self.volume.set_sensitive(out == Out::Dlna);
+        self.mute.set_sensitive(out == Out::Dlna);
+        self.channels.set_available(matches!(out, Out::Hdmi | Out::PipeWire));
+    }
+
     fn output_changed(&self) {
         if self.refilling.get() {
             return;
         }
         let c = self.choice();
-        self.gain.set_sensitive(c.out == Out::PipeWire);
-        self.volume.set_sensitive(c.out == Out::Dlna);
-        self.mute.set_sensitive(c.out == Out::Dlna);
-        self.channels.set_available(matches!(c.out, Out::Hdmi | Out::PipeWire));
+        self.offer_controls(c.out);
         if let Some(d) = &c.device {
             self.player.send(Cmd::Renderer(d.clone()));
             self.db.borrow().set_setting("ui.output.device", &d.id);
             // Also for runs without a window, and for the companion app's "DLNA amp".
-            let s = crate::config::settings();
-            if s.dlna_renderer != d.name {
-                let _ = crate::config::save(&crate::config::Settings { dlna_renderer: d.name.clone(), ..s });
+            if crate::config::settings().dlna_renderer != d.name {
+                let _ = crate::config::change(|s| s.dlna_renderer = d.name.clone());
             }
         }
         self.player.send(Cmd::Output(c.out));
@@ -342,7 +391,7 @@ impl Ui {
                 if y > header_h {
                     return;
                 }
-                for (i, (left, width)) in titles.iter().enumerate() {
+                for (i, (_, left, width)) in titles.iter().enumerate() {
                     if x >= *left && x < left + width {
                         // Near either edge is a resize handle: leave that to GTK. Anywhere
                         // else the press is barfoo's from the start (GTK's heading would take
@@ -367,7 +416,7 @@ impl Ui {
                 }
                 // Show where the column will land: a line on the edge of the heading it will
                 // sit beside, and the dragged heading dimmed.
-                let Some(titles) = header_title_widgets(&v) else { return };
+                let Some((titles, _)) = header_titles(&v) else { return };
                 let x = x0 + dx;
                 let to = titles.iter().position(|(_, l, w)| x < l + w).unwrap_or(titles.len().saturating_sub(1));
                 for (i, (t, _, _)) in titles.iter().enumerate() {
@@ -386,7 +435,7 @@ impl Ui {
                 if let Some(w) = g.widget() {
                     w.set_cursor_from_name(None);
                 }
-                for (t, _, _) in header_title_widgets(&v).unwrap_or_default() {
+                for (t, _, _) in header_titles(&v).into_iter().flat_map(|(titles, _)| titles) {
                     for c in ["drop-left", "drop-right", "dragging"] {
                         t.remove_css_class(c);
                     }
@@ -405,10 +454,7 @@ impl Ui {
                 }
                 let Some((titles, _)) = header_titles(&v) else { return };
                 let x = x0 + dx;
-                let to = titles
-                    .iter()
-                    .position(|(left, width)| x < left + width)
-                    .unwrap_or(titles.len().saturating_sub(1));
+                let to = titles.iter().position(|(_, l, w)| x < l + w).unwrap_or(titles.len().saturating_sub(1));
                 if to == from {
                     return;
                 }
@@ -602,8 +648,7 @@ impl Ui {
         let mut seen = std::collections::HashSet::new();
         let (playlist, paths): (i64, Vec<String>) = {
             let tabs = self.tabs.borrow();
-            let store = &tabs[i].store;
-            let paths = (0..store.n_items()).filter_map(|r| store.item(r)).map(|o| track_of(&o).path.clone()).filter(|p| seen.insert(p.clone())).collect();
+            let paths = tracks_of(&tabs[i].store).map(|t| t.path.clone()).filter(|p| seen.insert(p.clone())).collect();
             (tabs[i].id, paths)
         };
         self.refresh_paths(paths, "Refreshing playlist", Some(playlist));
@@ -619,7 +664,7 @@ impl Ui {
         }
         let total = paths.len();
         let queue = Arc::new(std::sync::Mutex::new(paths));
-        let (tx, rx) = channel::<(String, Vec<Track>, Fate)>();
+        let (tx, rx) = channel::<(String, Option<Vec<Track>>, Fate)>();
         // Up to MAX readers; only the first `active` work. The number is tuned as it goes.
         use crate::readers::MAX;
         let begin = crate::readers::start(queue.lock().unwrap().iter().map(String::as_str));
@@ -638,10 +683,12 @@ impl Ui {
                 // A fault in barfoo's own reading of one file mustn't end this reader: the
                 // others may be waiting their turn behind it.
                 let fresh = match std::panic::catch_unwind(|| crate::decode::probe_every(&p)) {
-                    Ok(r) => r.unwrap_or_default(),
+                    Ok(Ok(tracks)) => Some(tracks),
+                    // Nothing that can be played, or only out of reach at the moment?
+                    Ok(Err(_)) => crate::vfs::File::open(&p).is_ok().then(Vec::new),
                     Err(e) => {
                         crate::errlog::report(&p, &format!("not read again: barfoo failed reading it ({})", crate::errlog::panic_text(&*e)));
-                        Vec::new()
+                        Some(Vec::new())
                     }
                 };
                 let fate = if prune.is_some() { crate::vfs::fate(&p) } else { Fate::There };
@@ -670,7 +717,9 @@ impl Ui {
                         } else if fate == Fate::OutOfReach {
                             out_of_reach.insert(p.clone());
                         }
-                        batch.insert(p, fresh);
+                        if let Some(fresh) = fresh {
+                            batch.insert(p, fresh);
+                        }
                         if batch.len() >= 5000 {
                             break;
                         }
@@ -701,7 +750,7 @@ impl Ui {
                 for tab in ui.tabs.borrow().iter() {
                     let n = tab.store.n_items();
                     tab.store.items_changed(0, n, n);
-                    if ui.playing.get().is_some_and(|(p, _)| p == tab.id) {
+                    if ui.plays(tab.id) {
                         ui.sync_queue(tab);
                     }
                 }
@@ -711,12 +760,7 @@ impl Ui {
                 rate_shown = rate;
             }
             let n = active.load(std::sync::atomic::Ordering::Relaxed);
-            let speed = if rate_shown > 0.0 { format!(" · {rate_shown:.0} files/s") } else { String::new() };
-            *ui.refresh_text.borrow_mut() = format!(
-                "{what}: {} of {total} left · {n} file{} at a time{speed}",
-                total - done,
-                if n == 1 { "" } else { "s" }
-            );
+            *ui.refresh_text.borrow_mut() = format!("{what}: {} of {total} left · {}", total - done, pace(n, rate_shown));
             ui.show_progress();
             glib::ControlFlow::Continue
         });
@@ -726,10 +770,7 @@ impl Ui {
     /// those kept that are out of reach.
     fn prune(&self, playlist: i64, gone: &std::collections::HashSet<String>, out_of_reach: &std::collections::HashSet<String>) -> String {
         let Ok(i) = self.tab_index(playlist) else { return String::new() };
-        let rows = |of: &std::collections::HashSet<String>| -> Vec<u32> {
-            let store = &self.tabs.borrow()[i].store;
-            (0..store.n_items()).filter(|&r| store.item(r).is_some_and(|o| of.contains(&track_of(&o).path))).collect()
-        };
+        let rows = |of: &std::collections::HashSet<String>| rows_where(&self.tabs.borrow()[i].store, |t| of.contains(&t.path));
         let (dead, kept) = (rows(gone), rows(out_of_reach).len());
         let entries = |n: usize| if n == 1 { "1 entry".to_string() } else { format!("{n} entries") };
         let mut said = Vec::new();
@@ -750,66 +791,15 @@ impl Ui {
         if batch.is_empty() {
             return;
         }
-        let fresh = |t: &Track| -> Track {
-            let found = batch.get(&t.path).map(Vec::as_slice).unwrap_or_default();
-            // A bitrate of at least 1 marks the entry as done, so it isn't read again next start.
-            match found.iter().find(|n| n.subtrack == t.subtrack) {
-                Some(new) => Track {
-                    title: new.title.clone(),
-                    artist: new.artist.clone(),
-                    album: new.album.clone(),
-                    track_no: new.track_no.clone(),
-                    year: new.year.clone(),
-                    disc: new.disc.clone(),
-                    album_artist: new.album_artist.clone(),
-                    genre: new.genre.clone(),
-                    composer: new.composer.clone(),
-                    comment: new.comment.clone(),
-                    track_gain: new.track_gain.clone(),
-                    track_peak: new.track_peak.clone(),
-                    album_gain: new.album_gain.clone(),
-                    album_peak: new.album_peak.clone(),
-                    bitrate: new.bitrate.max(1),
-                    size: new.size,
-                    ..t.clone()
-                },
-                // A cue-sheet track (its audio file read alone is one whole-file track): the
-                // file's details, its share of the size, and its own titles kept.
-                None => match found.iter().find(|n| n.subtrack == 0) {
-                    Some(file) => Track {
-                        album_artist: if t.album_artist.is_empty() { file.album_artist.clone() } else { t.album_artist.clone() },
-                        genre: file.genre.clone(),
-                        composer: file.composer.clone(),
-                        comment: file.comment.clone(),
-                        album_gain: file.album_gain.clone(),
-                        album_peak: file.album_peak.clone(),
-                        bitrate: file.bitrate.max(1),
-                        size: if file.duration > 0.0 { (file.size as f64 * t.duration / file.duration) as u64 } else { 0 },
-                        ..t.clone()
-                    },
-                    // The file couldn't be read (gone, or not audio): marked done as it is.
-                    None => Track { bitrate: t.bitrate.max(1), ..t.clone() },
-                },
-            }
-        };
         // barfoo.xml of files with cue-sheet tracks, read once per file.
-        let mut xml: std::collections::HashMap<String, Option<crate::metabase::Metabase>> = std::collections::HashMap::new();
+        let mut xml = Sidecars::new();
         let mut save: Vec<Track> = Vec::new();
         let mut saved = std::collections::HashSet::new();
         for tab in self.tabs.borrow().iter() {
             for i in 0..tab.store.n_items() {
                 let Some(obj) = tab.store.item(i) else { continue };
                 let Some(boxed) = obj.downcast_ref::<glib::BoxedAnyObject>() else { continue };
-                if !batch.contains_key(&boxed.borrow::<Arc<Track>>().path) {
-                    continue;
-                }
-                let mut t = fresh(&boxed.borrow::<Arc<Track>>());
-                if t.subtrack > 0 && crate::metabase::sidecar(&t.path) && !batch[&t.path].iter().any(|n| n.subtrack == t.subtrack) {
-                    let mb = xml.entry(t.path.clone()).or_insert_with(|| crate::metabase::load(&t.path));
-                    if let Some(mb) = mb {
-                        mb.apply(&mut t);
-                    }
-                }
+                let Some(t) = renewed(&boxed.borrow::<Arc<Track>>(), batch, &mut xml) else { continue };
                 if saved.insert((t.path.clone(), t.subtrack)) {
                     save.push(t.clone());
                 }
@@ -818,6 +808,67 @@ impl Ui {
         }
         let _ = self.db.borrow_mut().update_meta_many(&save);
         self.changed();
+    }
+
+    /// Work on files begins: keep what is returned until it is over, so that barfoo doesn't close in the middle of a file. `cancel` stops it.
+    fn begin_job(&self, cancel: &Arc<std::sync::atomic::AtomicBool>) -> Rc<()> {
+        let job = Rc::new(());
+        self.jobs.borrow_mut().push((Rc::downgrade(&job), cancel.clone()));
+        job
+    }
+
+    fn jobs_running(&self) -> bool {
+        self.jobs.borrow_mut().retain(|(job, _)| job.strong_count() > 0);
+        !self.jobs.borrow().is_empty()
+    }
+
+    /// May the window close now? While files are worked on the user is asked first, and the window closes once the one under way is finished. As
+    /// that may never be where a share doesn't answer, closing the window again offers not to wait.
+    fn may_close(self: &Rc<Self>) -> bool {
+        if !self.jobs_running() {
+            return true;
+        }
+        let stopping = match self.closing.replace(Closing::Asked) {
+            Closing::Asked => return false,
+            before => before == Closing::Stopping,
+        };
+        let (message, detail, buttons) = if stopping {
+            ("barfoo is still finishing a file.", "If it closes now, that file may be left unfinished.", ["Wait", "Close now"])
+        } else {
+            let detail = "Closing it stops that, once the file under way is finished. The other files stay as they are.";
+            ("barfoo is still working on files.", detail, ["Keep working", "Stop and close"])
+        };
+        let d = gtk::AlertDialog::builder()
+            .message(message)
+            .detail(detail)
+            .buttons(buttons)
+            .cancel_button(0)
+            .default_button(0)
+            .modal(true)
+            .build();
+        let ui = self.clone();
+        d.choose(Some(&self.win), gio::Cancellable::NONE, move |answer| {
+            if answer != Ok(1) {
+                return ui.closing.set(if stopping { Closing::Stopping } else { Closing::No });
+            }
+            if stopping {
+                ui.jobs.borrow_mut().clear();
+                return ui.win.close();
+            }
+            ui.closing.set(Closing::Stopping);
+            for (_, cancel) in ui.jobs.borrow().iter() {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            *ui.refresh_text.borrow_mut() = "Finishing the file under way, then barfoo closes".to_string();
+            glib::timeout_add_local(Duration::from_millis(100), move || {
+                if ui.jobs_running() {
+                    return glib::ControlFlow::Continue;
+                }
+                ui.win.close();
+                glib::ControlFlow::Break
+            });
+        });
+        false
     }
 
     /// Carry on with the track that was playing when barfoo last closed, from where it was
@@ -844,7 +895,7 @@ impl Ui {
         self.reveal(playlist, &[row]);
         self.play_row(playlist, row);
         if pos > 1.0 {
-            self.player.send(Cmd::Seek(pos));
+            self.player.send(Cmd::Seek(id, pos));
         }
         if paused == "1" {
             self.player.send(Cmd::TogglePause);
@@ -867,8 +918,8 @@ impl Ui {
         if db.setting("ui.resume").as_deref() != Some(resume.as_str()) {
             db.set_setting("ui.resume", &resume);
         }
-        if let Some(i) = self.current_tab() {
-            let id = self.tabs.borrow()[i].id.to_string();
+        if let Some(id) = self.current_id() {
+            let id = id.to_string();
             if db.setting("ui.page").as_deref() != Some(id.as_str()) {
                 db.set_setting("ui.page", &id);
             }
@@ -892,8 +943,7 @@ impl Ui {
     fn restore_scroll(self: &Rc<Self>) {
         let ids: Vec<i64> = self.tabs.borrow().iter().map(|t| t.id).collect();
         self.unscrolled.borrow_mut().extend(ids);
-        if let Some(i) = self.current_tab() {
-            let id = self.tabs.borrow()[i].id;
+        if let Some(id) = self.current_id() {
             self.restore_tab_scroll(id);
         }
         let weak = Rc::downgrade(self);
@@ -910,30 +960,49 @@ impl Ui {
         if !self.unscrolled.borrow_mut().remove(&id) {
             return;
         }
-        {
-            let tabs = self.tabs.borrow();
-            let Some(tab) = tabs.iter().find(|t| t.id == id) else { return };
-            let Some(target) = self.db.borrow().setting(&format!("ui.scroll.{}", tab.id)).and_then(|v| v.parse::<f64>().ok()) else { return };
-            let Some(adj) = Self::scroller(tab) else { return };
-            if target <= 0.0 {
-                return;
-            }
-            let tries = Rc::new(Cell::new(0));
-            glib::timeout_add_local(Duration::from_millis(100), move || {
-                tries.set(tries.get() + 1);
-                if adj.upper() - adj.page_size() >= target || tries.get() > 50 {
-                    adj.set_value(target.min(adj.upper() - adj.page_size()));
-                    return glib::ControlFlow::Break;
-                }
-                // Asking for the position makes the list lay out further down.
-                adj.set_value(target.min(adj.upper() - adj.page_size()));
-                glib::ControlFlow::Continue
-            });
+        let tabs = self.tabs.borrow();
+        let Some(adj) = tabs.iter().find(|t| t.id == id).and_then(Self::scroller) else { return };
+        let Some(target) = self.db.borrow().setting(&format!("ui.scroll.{id}")).and_then(|v| v.parse::<f64>().ok()).filter(|t| *t > 0.0) else { return };
+        let mut tries = 0;
+        glib::timeout_add_local(Duration::from_millis(100), move || {
+            tries += 1;
+            // Asking for the position makes the list lay out further down.
+            let end = adj.upper() - adj.page_size();
+            adj.set_value(target.min(end));
+            if end >= target || tries > 50 { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+        });
+    }
+
+    /// A command of the menus and keyboard shortcuts.
+    fn action(&self, name: &str) -> Option<gio::SimpleAction> {
+        self.win.application().and_then(|app| app.lookup_action(name)).and_downcast()
+    }
+
+    fn enable(&self, name: &str, on: bool) {
+        if let Some(a) = self.action(name) {
+            a.set_enabled(on);
         }
     }
 
+    /// Open a menu at a place in a widget. It is anchored to the whole playlist area, so it has the
+    /// window's room to open in and isn't squeezed by a small tab label.
+    fn popup_at(&self, pop: &impl IsA<gtk::Popover>, widget: &gtk::Widget, x: f64, y: f64) {
+        let pop: &gtk::Popover = pop.upcast_ref();
+        let at = gtk::graphene::Point::new(x as f32, y as f32);
+        let at = widget.compute_point(&self.notebook, &at).unwrap_or(at);
+        pop.set_parent(&self.notebook);
+        pop.set_has_arrow(false);
+        pop.set_position(gtk::PositionType::Bottom);
+        pop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
+        pop.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        pop.popup();
+    }
+
     /// Right-click on a row: make sure it is part of the selection, then offer the actions.
-    fn context_menu(&self, playlist: i64, pos: u32, widget: &gtk::Widget, x: f64, y: f64) {
+    fn context_menu(self: &Rc<Self>, playlist: i64, pos: u32, widget: &gtk::Widget, x: f64, y: f64) {
         if let Some(tab) = self.tabs.borrow().iter().find(|t| t.id == playlist) {
             if !tab.sel.is_selected(pos) {
                 tab.sel.select_item(pos, true);
@@ -945,25 +1014,20 @@ impl Ui {
         let writable = sel.iter().filter(|t| crate::tags::writable(t)).count();
         let taggable = sel.iter().filter(|t| crate::tags::taggable(t)).count();
         let plain = sel.iter().filter(|t| t.subtrack == 0 && !t.path.to_lowercase().ends_with(".cue")).count();
-        let enable = |name: &str, on: bool| {
-            if let Some(a) = self.win.application().and_then(|app| app.lookup_action(name)).and_downcast::<gio::SimpleAction>() {
-                a.set_enabled(on);
-            }
-        };
         let has_ext = |e: &[&str]| sel.iter().any(|t| crate::tags::writable(t) && e.contains(&crate::tags::ext(&t.path).as_str()));
-        enable("optimize-mp4", has_ext(&["m4a", "mp4"]));
-        enable("rebuild-mp3", has_ext(&["mp3"]));
+        self.enable("optimize-mp4", has_ext(&["m4a", "mp4"]));
+        self.enable("rebuild-mp3", has_ext(&["mp3"]));
         // Changing the file itself needs a file; tags and ReplayGain also work for disc-image
         // tracks, through the XML beside the image.
         for a in ["optimize", "minimize", "rewrite-tags", "remove-tags", "sanitize", "remove-pictures"] {
-            enable(a, writable > 0);
+            self.enable(a, writable > 0);
         }
         for a in ["rg-remove", "auto-track", "format-fields", "fill-values", "mb-lookup", "properties", "rg-tracks", "rg-tags", "rg-folders"] {
-            enable(a, taggable > 0);
+            self.enable(a, taggable > 0);
         }
-        enable("rg-album", taggable > 1);
+        self.enable("rg-album", taggable > 1);
         for a in ["fo-move", "fo-copy", "fo-rename", "file-ops"] {
-            enable(a, plain > 0);
+            self.enable(a, plain > 0);
         }
         if self.read_only.get() {
             self.apply_mode();
@@ -971,40 +1035,27 @@ impl Ui {
         // Nested: submenus open beside the menu, as on the desktop, and each is sized to its own
         // items (the default sliding style squeezes the top level into a scrolled box).
         let pop = gtk::PopoverMenu::from_model_full(&menu, gtk::PopoverMenuFlags::NESTED);
-        // Anchored to the whole playlist area, so the menu has the window's room to open in.
-        let anchor: gtk::Widget = self.notebook.clone().upcast();
-        let at = widget.compute_point(&anchor, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(x as f32, y as f32));
-        pop.set_parent(&anchor);
-        pop.set_has_arrow(false);
-        pop.set_position(gtk::PositionType::Bottom);
-        pop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
-        let (app, read_only) = (self.win.application(), self.read_only.get());
-        pop.connect_closed(move |p| {
+        let (weak, read_only) = (Rc::downgrade(self), self.read_only.get());
+        pop.connect_closed(move |_| {
             // The greying out was for this selection: the keyboard shortcuts work on whatever
             // is selected next, within what the playlist's mode allows.
+            let Some(ui) = weak.upgrade() else { return };
             for name in BY_SELECTION {
-                if let Some(a) = app.as_ref().and_then(|app| app.lookup_action(name)).and_downcast::<gio::SimpleAction>() {
-                    a.set_enabled(!(read_only && WRITE_ACTIONS.contains(name)));
-                }
+                ui.enable(name, !(read_only && WRITE_ACTIONS.contains(name)));
             }
-            let p = p.clone();
-            glib::idle_add_local_once(move || p.unparent());
         });
-        pop.popup();
+        self.popup_at(&pop, widget, x, y);
     }
 
     /// Playlist entries for files that are gone.
     fn remove_paths(&self, paths: &std::collections::HashSet<String>) {
         let tabs = self.tabs.borrow();
         for tab in tabs.iter() {
-            let mut changed = false;
-            for i in (0..tab.store.n_items()).rev() {
-                if tab.store.item(i).is_some_and(|o| paths.contains(&track_of(&o).path)) {
-                    tab.store.remove(i);
-                    changed = true;
-                }
+            let gone = rows_where(&tab.store, |t| paths.contains(&t.path));
+            for &r in gone.iter().rev() {
+                tab.store.remove(r);
             }
-            if changed && self.playing.get().is_some_and(|(p, _)| p == tab.id) {
+            if !gone.is_empty() && self.plays(tab.id) {
                 self.sync_queue(tab);
             }
         }
@@ -1017,54 +1068,26 @@ impl Ui {
             return;
         }
         // Saved playlists too, each row by its track (disc images have one per track).
-        let mut save: Vec<Track> = fresh.values().flatten().cloned().collect();
-        // Cue-sheet tracks of a file tagged in barfoo.xml (the file read alone is one
-        // whole-file track): their rows with the XML on top, read once per file.
-        let cue = RefCell::new((std::collections::HashMap::new(), std::collections::HashMap::new()));
+        let (xml, save) = (RefCell::new(Sidecars::new()), RefCell::new(std::collections::HashMap::new()));
         self.update_tracks(|t| {
-            let Some(new) = fresh.get(&t.path)?.iter().find(|n| n.subtrack == t.subtrack) else {
-                if t.subtrack == 0 || !crate::metabase::sidecar(&t.path) {
-                    return None;
-                }
-                let (xml, saved) = &mut *cue.borrow_mut();
-                let mb = xml.entry(t.path.clone()).or_insert_with(|| crate::metabase::load(&t.path)).as_ref()?;
-                let mut n = t.clone();
-                mb.apply(&mut n);
-                saved.entry((n.path.clone(), n.subtrack)).or_insert_with(|| n.clone());
-                return Some(n);
-            };
-            Some(Track {
-                title: new.title.clone(),
-                artist: new.artist.clone(),
-                album: new.album.clone(),
-                track_no: new.track_no.clone(),
-                year: new.year.clone(),
-                disc: new.disc.clone(),
-                album_artist: new.album_artist.clone(),
-                genre: new.genre.clone(),
-                composer: new.composer.clone(),
-                comment: new.comment.clone(),
-                track_gain: new.track_gain.clone(),
-                track_peak: new.track_peak.clone(),
-                album_gain: new.album_gain.clone(),
-                album_peak: new.album_peak.clone(),
-                bitrate: new.bitrate,
-                size: new.size,
-                ..t.clone()
-            })
+            let new = renewed(t, fresh, &mut xml.borrow_mut())?;
+            save.borrow_mut().entry((new.path.clone(), new.subtrack)).or_insert_with(|| new.clone());
+            Some(new)
         });
-        save.extend(cue.into_inner().1.into_values());
+        let mut save = save.into_inner();
+        // Rows that aren't in a tab, as while the playlists are still being read.
+        for t in fresh.values().flatten().filter(|t| t.duration > 0.0) {
+            save.entry((t.path.clone(), t.subtrack)).or_insert_with(|| Track { bitrate: t.bitrate.max(1), ..t.clone() });
+        }
+        let save: Vec<Track> = save.into_values().collect();
         let _ = self.db.borrow_mut().update_meta_many(&save);
     }
 
     /// Enable or disable the commands that change existing files, by the playlist mode (so
     /// their keyboard shortcuts follow it too).
     fn apply_mode(&self) {
-        let Some(app) = self.win.application() else { return };
         for name in WRITE_ACTIONS {
-            if let Some(a) = app.lookup_action(name).and_downcast::<gio::SimpleAction>() {
-                a.set_enabled(!self.read_only.get());
-            }
+            self.enable(name, !self.read_only.get());
         }
     }
 
@@ -1090,7 +1113,7 @@ impl Ui {
         add.append(Some("Open playlist file (.m3u, .xml)…"), Some("app.open-m3u"));
         add.append(Some("Clear playlist"), Some("app.clear"));
         add.append(Some("Clear playlist on close"), Some("app.clear-on-close"));
-        if let Some(a) = self.win.application().and_then(|app| app.lookup_action("clear-on-close")).and_downcast::<gio::SimpleAction>() {
+        if let Some(a) = self.action("clear-on-close") {
             a.set_state(&self.db.borrow().clears_on_close(playlist).to_variant());
         }
         menu.append_section(None, &add);
@@ -1098,18 +1121,7 @@ impl Ui {
         settings.append(Some("Settings…"), Some("app.settings"));
         menu.append_section(None, &settings);
         let pop = gtk::PopoverMenu::from_model_full(&menu, gtk::PopoverMenuFlags::NESTED);
-        // Anchored to the playlist area, not the small tab label, so it isn't squeezed.
-        let anchor: gtk::Widget = self.notebook.clone().upcast();
-        let at = widget.compute_point(&anchor, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(x as f32, y as f32));
-        pop.set_parent(&anchor);
-        pop.set_has_arrow(false);
-        pop.set_position(gtk::PositionType::Bottom);
-        pop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
-        pop.connect_closed(|p| {
-            let p = p.clone();
-            glib::idle_add_local_once(move || p.unparent());
-        });
-        pop.popup();
+        self.popup_at(&pop, widget, x, y);
     }
 
     /// Show a playlist with these rows selected, the first scrolled into view.
@@ -1149,28 +1161,19 @@ impl Ui {
             }
         }
         pop.set_child(Some(&grid));
-        let anchor: gtk::Widget = self.notebook.clone().upcast();
-        let at = widget.compute_point(&anchor, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(x as f32, y as f32));
-        pop.set_parent(&anchor);
-        pop.set_has_arrow(false);
-        pop.set_position(gtk::PositionType::Bottom);
-        pop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
         let weak = Rc::downgrade(self);
-        pop.connect_closed(move |p| {
-            if let Some(ui) = weak.upgrade() {
-                let wanted = pending.borrow().clone();
-                // Show the new ones first, so hiding can't leave no column at all.
-                for (id, on) in wanted.iter().filter(|(_, on)| *on).chain(wanted.iter().filter(|(_, on)| !*on)) {
-                    let now = ui.visible_columns.borrow().iter().any(|v| v == id);
-                    if now != *on {
-                        ui.set_column_visible(id, *on);
-                    }
+        pop.connect_closed(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            let wanted = pending.borrow().clone();
+            // Show the new ones first, so hiding can't leave no column at all.
+            for (id, on) in wanted.iter().filter(|(_, on)| *on).chain(wanted.iter().filter(|(_, on)| !*on)) {
+                let now = ui.visible_columns.borrow().iter().any(|v| v == id);
+                if now != *on {
+                    ui.set_column_visible(id, *on);
                 }
             }
-            let p = p.clone();
-            glib::idle_add_local_once(move || p.unparent());
         });
-        pop.popup();
+        self.popup_at(&pop, widget, x, y);
     }
 
     /// The columns in the order they were last arranged (new ones at the end).
@@ -1204,10 +1207,10 @@ impl Ui {
     }
 
     /// Show or hide a column in every playlist, and remember the choice. One column always stays.
-    fn set_column_visible(&self, id: &str, on: bool) -> bool {
+    fn set_column_visible(&self, id: &str, on: bool) {
         let mut visible = self.visible_columns.borrow_mut();
         if !on && visible.len() <= 1 {
-            return false;
+            return;
         }
         visible.retain(|v| v != id);
         if on {
@@ -1223,7 +1226,6 @@ impl Ui {
                 }
             }
         }
-        true
     }
 
     /// Change a tab's title in place (replacing the label would lose its right-click menu).
@@ -1272,7 +1274,7 @@ impl Ui {
                     }
                 }
             }
-            if changed && self.playing.get().is_some_and(|(p, _)| p == tab.id) {
+            if changed && self.plays(tab.id) {
                 self.sync_queue(tab);
             }
         }
@@ -1284,13 +1286,20 @@ impl Ui {
         self.tabs.borrow().iter().position(|t| t.page == page)
     }
 
+    /// The current playlist.
+    fn current_id(&self) -> Option<i64> {
+        self.current_tab().map(|i| self.tabs.borrow()[i].id)
+    }
+
+    /// Is the engine's queue this playlist's? It follows the rows also while nothing plays: a track may be on its way.
+    fn plays(&self, playlist: i64) -> bool {
+        self.queue_list.get() == Some(playlist)
+    }
+
     fn sync_queue(&self, tab: &Tab) {
-        let q: Vec<Arc<Track>> = (0..tab.store.n_items()).filter_map(|i| tab.store.item(i)).map(|o| track_of(&o)).collect();
-        // The player is told where the playing track is now (rows removed above it, a sort),
-        // or where the track after it is when it was removed, so "next" carries on from there.
-        let here = self.playing.get().is_some_and(|(p, _)| p == tab.id);
-        let playing = if here { self.playing_track.get() } else { 0 };
-        if let Some(i) = self.player.requeue(q, playing) {
+        self.player.requeue(tracks_of(&tab.store).collect());
+        // The playing track may be in another row now (rows removed above it, a sort).
+        if let (Some(_), Some(i)) = (self.playing.get(), self.player.row(self.playing_track.get())) {
             self.playing.set(Some((tab.id, i as u32)));
         }
     }
@@ -1302,7 +1311,7 @@ impl Ui {
         let tabs = self.tabs.borrow();
         let Some(tab) = tabs.iter().find(|t| t.id == playlist) else { return };
         let n = tab.store.n_items();
-        let mut rows: Vec<Arc<Track>> = (0..n).filter_map(|i| tab.store.item(i)).map(|o| track_of(&o)).collect();
+        let mut rows: Vec<Arc<Track>> = tracks_of(&tab.store).collect();
         let sel = tab.sel.selection();
         let places: Vec<usize> = if only_selection && sel.size() > 1 {
             (0..sel.size() as u32).map(|k| sel.nth(k) as usize).collect()
@@ -1321,7 +1330,7 @@ impl Ui {
         let items: Vec<glib::BoxedAnyObject> = rows.iter().cloned().map(glib::BoxedAnyObject::new).collect();
         tab.store.splice(0, n, &items);
         self.order.save(playlist, rows.iter().map(|t| t.id).collect());
-        if self.playing.get().is_some_and(|(p, _)| p == playlist) {
+        if self.plays(playlist) {
             self.sync_queue(tab);
         }
         self.changed();
@@ -1330,15 +1339,14 @@ impl Ui {
     fn play_row(&self, playlist: i64, pos: u32) {
         let tabs = self.tabs.borrow();
         let Some(tab) = tabs.iter().find(|t| t.id == playlist) else { return };
-        self.sync_queue(tab);
         self.queue_list.set(Some(playlist));
         self.playing.set(Some((playlist, pos)));
-        self.player.send(Cmd::Play(pos as usize));
+        self.player.play(tracks_of(&tab.store).collect(), pos as usize);
     }
 
     fn play(&self) {
         if self.paused.get() {
-            return self.player.send(Cmd::TogglePause);
+            return self.player.send(Cmd::Pause(false));
         }
         let Some(i) = self.current_tab() else { return };
         let (id, pos) = {
@@ -1350,8 +1358,7 @@ impl Ui {
     }
 
     fn add_paths(&self, paths: Vec<PathBuf>) {
-        let Some(i) = self.current_tab() else { return };
-        let id = self.tabs.borrow()[i].id;
+        let Some(id) = self.current_id() else { return };
         self.scans.borrow_mut().push(crate::scan::spawn(paths, id, self.scan_tx.clone(), Some(self.offer_tx.clone())));
     }
 
@@ -1391,10 +1398,16 @@ impl Ui {
         });
     }
 
+    /// A new playlist, in a tab behind the others.
+    fn add_playlist(self: &Rc<Self>, name: &str) -> anyhow::Result<i64> {
+        let id = self.db.borrow().create_playlist(name)?;
+        self.add_tab(id, name);
+        Ok(id)
+    }
+
     fn new_playlist(self: &Rc<Self>) {
         let name = format!("Playlist {}", self.tabs.borrow().len() + 1);
-        if let Ok(id) = self.db.borrow().create_playlist(&name) {
-            self.add_tab(id, &name);
+        if self.add_playlist(&name).is_ok() {
             self.changed();
             self.notebook.set_current_page(Some(self.notebook.n_pages() - 1));
         }
@@ -1408,22 +1421,10 @@ impl Ui {
             (tabs[i].id, tabs[i].page.clone())
         };
         let current = self.notebook.tab_label_text(&page).map(|s| s.to_string()).unwrap_or_default();
-        let dialog = gtk::Window::builder()
-            .title("Rename playlist")
-            .transient_for(&self.win)
-            .modal(true)
-            .resizable(false)
-            .default_width(360)
-            .build();
-        let entry = gtk::Entry::builder().text(current.as_str()).activates_default(true).hexpand(true).build();
-        let ok = gtk::Button::with_label("Rename");
-        ok.add_css_class("suggested-action");
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        for m in [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end] {
-            m(&row, 12);
-        }
-        row.append(&entry);
-        row.append(&ok);
+        let dialog = window(&self.win, "Rename playlist", 360, -1);
+        dialog.set_resizable(false);
+        let (row, entry, ok) = name_row(&current);
+        margins(&row, 12);
         dialog.set_child(Some(&row));
         dialog.set_default_widget(Some(&ok));
         let (ui, d, e) = (self.clone(), dialog.clone(), entry.clone());
@@ -1448,7 +1449,7 @@ impl Ui {
     fn remove_playlist_at(self: &Rc<Self>, i: usize) {
         self.changed();
         let tab = self.tabs.borrow_mut().remove(i);
-        if self.playing.get().is_some_and(|(p, _)| p == tab.id) {
+        if self.plays(tab.id) {
             self.player.send(Cmd::Stop);
         }
         let _ = self.db.borrow().delete_playlist(tab.id);
@@ -1475,14 +1476,15 @@ impl Ui {
         if let Some(rows) = rows {
             let ids: Vec<i64> = rows.iter().filter_map(|r| tab.store.item(*r)).map(|o| track_of(&o).id).collect();
             let _ = self.db.borrow_mut().remove_tracks(&ids);
-            for r in rows.iter().rev() {
-                tab.store.remove(*r);
+            // From the end, rows that follow each other together: the list tells of each change by itself.
+            for run in rows.chunk_by(|a, b| a + 1 == *b).rev() {
+                tab.store.splice(run[0], run.len() as u32, &[] as &[glib::Object]);
             }
         } else {
             let _ = self.db.borrow().clear_playlist(tab.id);
             tab.store.remove_all();
         }
-        if self.playing.get().is_some_and(|(p, _)| p == tab.id) {
+        if self.plays(tab.id) {
             // Keep the engine's queue matching the rows; the current track plays on.
             self.sync_queue(tab);
         }
@@ -1540,11 +1542,10 @@ impl Ui {
             Call::Tracks(id) => {
                 let tabs = self.tabs.borrow();
                 let store = &tabs[self.tab_index(id)?].store;
-                Ok((0..store.n_items()).filter_map(|i| store.item(i)).map(|o| remote::track_json(&track_of(&o))).collect())
+                Ok(tracks_of(store).map(|t| remote::track_json(&t)).collect())
             }
             Call::Create(name) => {
-                let id = self.db.borrow().create_playlist(&name).map_err(|e| e.to_string())?;
-                self.add_tab(id, &name);
+                let id = self.add_playlist(&name).map_err(|e| e.to_string())?;
                 self.changed();
                 Ok(json!({ "id": id }))
             }
@@ -1566,11 +1567,8 @@ impl Ui {
             }
             Call::Remove(id, ids) => {
                 let i = self.tab_index(id)?;
-                let rows: Vec<u32> = {
-                    let tabs = self.tabs.borrow();
-                    let store = &tabs[i].store;
-                    (0..store.n_items()).filter(|r| store.item(*r).is_some_and(|o| ids.contains(&track_of(&o).id))).collect()
-                };
+                let ids: std::collections::HashSet<i64> = ids.into_iter().collect();
+                let rows = rows_where(&self.tabs.borrow()[i].store, |t| ids.contains(&t.id));
                 self.remove_rows(i, Some(rows));
                 ok
             }
@@ -1584,11 +1582,11 @@ impl Ui {
                 self.play_row(id, index as u32);
                 ok
             }
-            Call::Pause => { self.player.send(Cmd::TogglePause); ok }
+            Call::Pause(want) => { self.player.send(want.map_or(Cmd::TogglePause, Cmd::Pause)); ok }
             Call::Stop => { self.player.send(Cmd::Stop); ok }
             Call::Next => { self.player.send(Cmd::Next); ok }
             Call::Prev => { self.player.send(Cmd::Prev); ok }
-            Call::Seek(p) => { self.player.send(Cmd::Seek(p.clamp(0.0, self.duration.get()))); ok }
+            Call::Seek(p) => { self.player.send(Cmd::Seek(self.playing_track.get(), remote::inside(p, self.duration.get()))); ok }
             Call::Output(o, phone, device) => {
                 if let Some((client, quality)) = phone {
                     self.player.send(Cmd::PhoneTarget { client, quality });
@@ -1622,11 +1620,11 @@ impl Ui {
                 ok
             }
             Call::Search(query, only) => {
-                let mut hits = remote::Hits::default();
+                let mut hits = remote::Hits::new(&query);
                 for tab in self.tabs.borrow().iter().filter(|t| only.is_none_or(|o| o == t.id)) {
                     for row in 0..tab.store.n_items() {
                         if let Some(o) = tab.store.item(row) {
-                            hits.check(&query, tab.id, row as usize, &track_of(&o));
+                            hits.check(tab.id, row as usize, &track_of(&o));
                         }
                     }
                 }
@@ -1659,12 +1657,7 @@ impl Ui {
                 let read: usize = scans.iter().map(|s| s.read.load(Relaxed)).sum();
                 let n: usize = scans.iter().map(|s| s.active.load(Relaxed)).sum();
                 let rate: f64 = scans.iter().map(|s| f64::from_bits(s.rate.load(Relaxed))).sum();
-                let speed = if rate > 0.0 { format!(" · {rate:.0} files/s") } else { String::new() };
-                parts.push(format!(
-                    "Adding: {} of {total} files left · {n} file{} at a time{speed}",
-                    total.saturating_sub(read),
-                    if n == 1 { "" } else { "s" }
-                ));
+                parts.push(format!("Adding: {} of {total} files left · {}", total.saturating_sub(read), pace(n, rate)));
             } else {
                 let found: usize = scans.iter().map(|s| s.found.load(Relaxed)).sum();
                 parts.push(format!("Adding: looking for files, {found} found"));
@@ -1697,12 +1690,12 @@ impl Ui {
             self.changed();
             let tabs = self.tabs.borrow();
             let Some(tab) = tabs.iter().find(|t| t.id == playlist) else { continue };
-            if self.db.borrow_mut().add_tracks(playlist, &mut tracks).is_err() {
+            if !self.db.borrow_mut().add_or_report(playlist, &mut tracks) {
                 continue;
             }
             let arcs: Vec<Arc<Track>> = tracks.into_iter().map(Arc::new).collect();
-            if self.playing.get().is_some_and(|(p, _)| p == playlist) {
-                self.player.queue.lock().unwrap().extend(arcs.iter().cloned());
+            if self.plays(playlist) {
+                self.player.add(arcs.clone());
             }
             let items: Vec<glib::BoxedAnyObject> = arcs.into_iter().map(glib::BoxedAnyObject::new).collect();
             tab.store.extend_from_slice(&items);
@@ -1713,17 +1706,15 @@ impl Ui {
         let mut last_pos = None;
         while let Ok(ev) = self.player.events.try_recv() {
             match ev {
-                Event::TrackStarted(idx, info) => {
-                    let track = self.player.queue.lock().unwrap().get(idx).cloned();
+                Event::TrackStarted(t, info) => {
                     let playlist = self.queue_list.get().unwrap_or(0);
-                    self.playing.set(Some((playlist, idx as u32)));
-                    if let Some(t) = &track {
-                        self.playing_track.set(t.id);
-                        self.duration.set(t.duration);
-                        self.seek.set_range(0.0, t.duration.max(1.0));
-                        self.win.set_title(Some(&format!("{} - {} - barfoo", t.artist, t.display_title())));
-                    }
-                    *self.now.borrow_mut() = track;
+                    // No row when it was taken out meanwhile.
+                    self.playing.set(Some((playlist, self.player.row(t.id).map_or(u32::MAX, |i| i as u32))));
+                    self.playing_track.set(t.id);
+                    self.duration.set(t.duration);
+                    self.seek.set_range(0.0, t.duration.max(1.0));
+                    self.win.set_title(Some(&format!("{} - {} - barfoo", t.artist, t.display_title())));
+                    *self.now.borrow_mut() = Some(t);
                     *self.info.borrow_mut() = info;
                     self.error.borrow_mut().clear();
                     self.paused.set(false);
@@ -1770,8 +1761,9 @@ impl Ui {
     }
 }
 
-/// The visible column heading widgets with their left edge and width, in view order.
-fn header_title_widgets(view: &gtk::ColumnView) -> Option<Vec<(gtk::Widget, f64, f64)>> {
+/// The visible column headings with their left edge and width, in view order, and the header's
+/// height.
+fn header_titles(view: &gtk::ColumnView) -> Option<(Vec<(gtk::Widget, f64, f64)>, f64)> {
     let mut child = view.first_child();
     while let Some(c) = child {
         if c.css_name() == "header" {
@@ -1781,29 +1773,6 @@ fn header_title_widgets(view: &gtk::ColumnView) -> Option<Vec<(gtk::Widget, f64,
                 if title.is_visible() {
                     if let Some(b) = title.compute_bounds(view) {
                         out.push((title.clone(), b.x() as f64, b.width() as f64));
-                    }
-                }
-                t = title.next_sibling();
-            }
-            return Some(out);
-        }
-        child = c.next_sibling();
-    }
-    None
-}
-
-/// The column headings' places along the header (left edge and width, view order, visible
-/// columns only) and the header's height.
-fn header_titles(view: &gtk::ColumnView) -> Option<(Vec<(f64, f64)>, f64)> {
-    let mut child = view.first_child();
-    while let Some(c) = child {
-        if c.css_name() == "header" {
-            let mut out = Vec::new();
-            let mut t = c.first_child();
-            while let Some(title) = t {
-                if title.is_visible() {
-                    if let Some(b) = title.compute_bounds(view) {
-                        out.push((b.x() as f64, b.width() as f64));
                     }
                 }
                 t = title.next_sibling();
@@ -2055,18 +2024,11 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
     mode.set_tooltip_text(Some("Read only hides every command that changes existing files (tags, ReplayGain, moving, renaming, deleting). Converting still works."));
     mode_box.append(&mode);
     notebook.set_action_widget(&mode_box, gtk::PackType::Start);
-    // Right-clicks nothing else took (the empty part of the tab bar, say) get the playlist
-    // menu too; rows, tabs and list space claim theirs first.
-    let panel_click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
-    notebook.add_controller(panel_click.clone());
-    // The toolbar and status bar give the same menu (anywhere but a track).
-    let bar_clicks: Vec<gtk::GestureClick> = (0..2).map(|_| gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build()).collect();
     // Breathing room between the playback bar and the tabs.
     notebook.set_margin_top(8);
     notebook.set_vexpand(true);
 
-    let status = gtk::Label::new(Some("Stopped"));
-    status.set_xalign(0.0);
+    let status = label("Stopped");
     status.set_margin_start(6);
     status.set_margin_top(2);
     status.set_margin_bottom(2);
@@ -2088,8 +2050,6 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
     root.append(&notebook);
     root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     root.append(&status_row);
-    toolbar.add_controller(bar_clicks[0].clone());
-    status_row.add_controller(bar_clicks[1].clone());
     win.set_child(Some(&root));
 
     let (scan_tx, scan_rx) = channel();
@@ -2107,6 +2067,8 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
         problems,
         refresh_text: RefCell::new(String::new()),
         reading: Cell::new(false),
+        jobs: RefCell::default(),
+        closing: Cell::new(Closing::No),
         scans: RefCell::new(Vec::new()),
         seek: seek.clone(),
         tabs: RefCell::new(Vec::new()),
@@ -2137,7 +2099,7 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
         volume_touched: Cell::new(None),
         shuffle: shuffle.clone(),
         calls: remote::start(),
-        rev: Cell::new(1),
+        rev: Cell::new(remote::first_rev()),
         error: RefCell::new(String::new()),
         phone: RefCell::new(None),
         unscrolled: RefCell::new(Default::default()),
@@ -2149,25 +2111,19 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
         ),
     });
 
-    for g in &bar_clicks {
+    // Right-clicks nothing else took (the empty part of the tab bar, say) get the playlist
+    // menu too; rows, tabs and list space claim theirs first. The toolbar and status bar give
+    // the same menu.
+    for w in [ui.notebook.upcast_ref::<gtk::Widget>(), toolbar.upcast_ref(), status_row.upcast_ref()] {
+        let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
         let weak = Rc::downgrade(&ui);
-        g.connect_pressed(move |g, _, x, y| {
+        click.connect_pressed(move |g, _, x, y| {
             let (Some(ui), Some(w)) = (weak.upgrade(), g.widget()) else { return };
-            let Some(i) = ui.current_tab() else { return };
-            let id = ui.tabs.borrow()[i].id;
+            let Some(id) = ui.current_id() else { return };
             g.set_state(gtk::EventSequenceState::Claimed);
             ui.playlist_menu(id, &w, x, y);
         });
-    }
-    {
-        let weak = Rc::downgrade(&ui);
-        panel_click.connect_pressed(move |g, _, x, y| {
-            let (Some(ui), Some(w)) = (weak.upgrade(), g.widget()) else { return };
-            let Some(i) = ui.current_tab() else { return };
-            let id = ui.tabs.borrow()[i].id;
-            g.set_state(gtk::EventSequenceState::Claimed);
-            ui.playlist_menu(id, &w, x, y);
-        });
+        w.add_controller(click);
     }
     let mut lists = ui.db.borrow().playlists().unwrap_or_default();
     if lists.is_empty() {
@@ -2195,7 +2151,7 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
         let a = gio::SimpleAction::new_stateful("clear-on-close", None, &false.to_variant());
         let u = ui.clone();
         a.connect_activate(move |a, _| {
-            let Some(id) = u.current_tab().map(|i| u.tabs.borrow()[i].id) else { return };
+            let Some(id) = u.current_id() else { return };
             let on = !u.db.borrow().clears_on_close(id);
             let saved = u.db.borrow().set_clears_on_close(id, on);
             match saved {
@@ -2228,8 +2184,7 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
             ("sort-reverse", Sorting::Reverse),
         ] {
             action(name, &[], Box::new(move |ui| {
-                if let Some(i) = ui.current_tab() {
-                    let id = ui.tabs.borrow()[i].id;
+                if let Some(id) = ui.current_id() {
                     ui.sort_playlist(id, how, true);
                 }
             }));
@@ -2269,7 +2224,7 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
     action("reload-info", &[], Box::new(|ui| actions::reload_info(ui)));
     action("sanitize", &[], Box::new(|ui| actions::sanitize(ui)));
     action("copy-names", &["<Ctrl>c"], Box::new(|ui| actions::copy_names(ui)));
-    action("optimize-mp4", &[], Box::new(|ui| actions::format_tidy(ui, &["m4a", "mp4"], "Optimizing MP4 layout")));
+    action("optimize-mp4", &[], Box::new(|ui| actions::optimize_mp4(ui)));
     action("rebuild-mp3", &[], Box::new(|ui| actions::rebuild_mp3(ui)));
     action("remove-pictures", &[], Box::new(|ui| actions::remove_pictures(ui)));
     action("play", &[], Box::new(|ui| ui.play()));
@@ -2332,11 +2287,7 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
                 p.connect_closed(move |_| u.db.borrow().set_setting(channels::SETTING, &u.channels.saved()));
             }
         }
-        gain.set_sensitive(ui.choice().out == Out::PipeWire);
-        let dlna = ui.choice().out == Out::Dlna;
-        ui.volume.set_sensitive(dlna);
-        ui.mute.set_sensitive(dlna);
-        ui.channels.set_available(matches!(ui.choice().out, Out::Hdmi | Out::PipeWire));
+        ui.offer_controls(ui.choice().out);
         // Slider moves are gathered for 150 ms, so a drag sends a few changes, not dozens.
         let pending: Rc<Cell<Option<u32>>> = Rc::default();
         let u = ui.clone();
@@ -2377,6 +2328,9 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
     {
         let u = ui.clone();
         win.connect_close_request(move |w| {
+            if !u.may_close() {
+                return glib::Propagation::Stop;
+            }
             // Silence first, then tidy up.
             u.player.quit();
             if u.playlists_ready.get() {
@@ -2417,8 +2371,9 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
 
     let u = ui.clone();
     seek.connect_change_value(move |_, _, v| {
-        if u.playing.get().is_some() {
-            u.player.send(Cmd::Seek(v.clamp(0.0, u.duration.get())));
+        // Where the length isn't known the bar says nothing of where to go.
+        if u.playing.get().is_some() && u.duration.get() > 0.0 {
+            u.player.send(Cmd::Seek(u.playing_track.get(), v.clamp(0.0, u.duration.get())));
         }
         glib::Propagation::Proceed
     });

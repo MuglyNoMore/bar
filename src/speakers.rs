@@ -1,6 +1,6 @@
 //! Speaker IDs are mask bit positions, in stream order. WAV defines the first
 //! 18. Keep -1 for channels with no speaker and preserve non-mask orders.
-use ffmpeg_next::ffi::{self, AVChannelLayout, AVChannelOrder::*};
+use ffmpeg_sys_next::{self as ffi, AVChannelLayout, AVChannelOrder::*};
 
 /// The first layout for a count is the codec default. Formats such as FLAC
 /// and DVD-Audio carry their own assignments, which take precedence.
@@ -58,6 +58,15 @@ pub fn order(mask: u64, channels: usize) -> Vec<i32> {
     positions(mask).chain(std::iter::repeat(-1)).take(channels).collect()
 }
 
+/// The speakers to mix a source by: where none of its channels names one, as in a plain WAV, those that FLAC has for so many.
+pub fn named(ids: &[i32]) -> Vec<i32> {
+    const MASKS: [u64; 8] = [0x4, 0x3, 0x7, 0x33, 0x37, 0x3f, 0x70f, 0x63f];
+    match MASKS.get(ids.len().wrapping_sub(1)) {
+        Some(&mask) if ids.iter().all(|&id| id < 0) => positions(mask).collect(),
+        _ => ids.to_vec(),
+    }
+}
+
 /// At the codec boundary, create a mask layout with no owned channel map.
 pub fn codec_layout(channels: usize, mask: u32) -> AVChannelLayout {
     let mask = if mask.count_ones() as usize == channels { mask as u64 } else { default_mask(channels) };
@@ -69,49 +78,33 @@ pub fn codec_layout(channels: usize, mask: u32) -> AVChannelLayout {
     }
 }
 
-/// Same lifetime requirements as codec_order. A channel count alone cannot
-/// tell whether a Blu-ray track has an LFE.
-pub unsafe fn has_lfe(layout: &AVChannelLayout) -> Option<bool> {
-    match layout.order {
-        AV_CHANNEL_ORDER_UNSPEC => None,
-        AV_CHANNEL_ORDER_NATIVE | AV_CHANNEL_ORDER_AMBISONIC => Some(layout.u.mask & (1 << 3) != 0),
-        _ => Some(codec_order(layout).contains(&3)),
-    }
-}
-
 /// The caller must keep the FFmpeg layout and its custom map live throughout.
 pub unsafe fn codec_order(layout: &AVChannelLayout) -> Vec<i32> {
     let n = layout.nb_channels.max(0) as usize;
     match layout.order {
         AV_CHANNEL_ORDER_NATIVE => order(layout.u.mask, n),
         AV_CHANNEL_ORDER_CUSTOM => {
-            // An ambisonic ID can be between the enum's named endpoints.
-            // Read the integer representation without creating a Rust enum.
+            // An ID can be one that the enum doesn't name: read the number without creating a Rust enum.
             let map = layout.u.map;
             (0..n).map(|i| std::ptr::addr_of!((*map.add(i)).id).cast::<i32>().read()).collect()
         }
-        AV_CHANNEL_ORDER_AMBISONIC => {
-            let mask = layout.u.mask;
-            let ambi = n.saturating_sub(mask.count_ones() as usize);
-            let base = ffi::AVChannel::AV_CHAN_AMBISONIC_BASE as i32;
-            (base..).take(ambi).chain(positions(mask)).take(n).collect()
-        }
+        // No speakers are named, or it is ambisonic sound, which has none.
         _ => vec![-1; n],
     }
 }
 
-#[cfg(any(windows, test))]
-/// A channel layout to offer the device: its WASAPI mask, and for each device channel the
+#[cfg(any(windows, target_os = "linux", test))]
+/// A channel layout to offer the device: the mask of its speakers, and for each device channel the
 /// source channel feeding it (None: silence).
 type Layout = (u32, Vec<Option<usize>>);
 
-#[cfg(any(windows, test))]
-/// The layouts that carry `chmap` without changing a sample, best first. WASAPI wants channels
-/// in ascending mask order; speaker IDs are the bit numbers of the same mask.
+#[cfg(any(windows, target_os = "linux", test))]
+/// The layouts that carry `chmap` without changing a sample, best first, their channels in
+/// ascending mask order, as WASAPI wants them; speaker IDs are the bit numbers of the same mask.
 /// After the source's own layout come the standard ones, as HDMI devices often take only
 /// those: side and back surrounds stand in for each other, channels the source lacks are
 /// silent, and mono goes to both fronts.
-pub fn wasapi_layouts(chmap: &[i32], channels: usize) -> Vec<Layout> {
+pub fn device_layouts(chmap: &[i32], channels: usize) -> Vec<Layout> {
     let own = wav_mask(chmap);
     if own == 0 || chmap.len() != channels {
         return vec![(0, (0..channels).map(Some).collect())];
@@ -139,28 +132,76 @@ pub fn wasapi_layouts(chmap: &[i32], channels: usize) -> Vec<Layout> {
     all
 }
 
+/// For a device that doesn't take `channels`, as HDMI on Linux takes even numbers only: the speakers of the first
+/// layout whose number of channels `takes` agrees to, and for each the source channel feeding it. The speaker is -1
+/// where there is none.
+#[cfg(any(target_os = "linux", test))]
+pub fn padded(chmap: &[i32], channels: usize, mut takes: impl FnMut(usize) -> bool) -> Option<(Vec<i32>, Vec<Option<usize>>)> {
+    for (mask, map) in device_layouts(chmap, channels) {
+        if map.len() > channels && takes(map.len()) {
+            return Some((positions(mask.into()).collect(), map));
+        }
+    }
+    // Speakers that no such layout has, or unknown ones: one silent channel more.
+    takes(channels + 1).then(|| {
+        let ids = if chmap.len() == channels { chmap.to_vec() } else { vec![-1; channels] };
+        (ids.into_iter().chain([-1]).collect(), (0..channels).map(Some).chain([None]).collect())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn unnamed_channels_get_speakers() {
+        for n in 1..=8 {
+            let ids = named(&vec![-1; n]);
+            assert_eq!((ids.len(), wav_mask(&ids).count_ones() as usize), (n, n));
+        }
+        assert_eq!((named(&[-1, -1]), named(&[-1; 4])), (vec![0, 1], vec![0, 1, 4, 5]));
+        for as_it_is in [&[1, 0][..], &[0, 1, -1], &[-1; 9], &[]] {
+            assert_eq!(named(as_it_is), as_it_is);
+        }
+    }
+
+    #[test]
     fn layouts_keep_every_channel() {
         let some = |v: &[usize]| v.iter().map(|i| Some(*i)).collect::<Vec<_>>();
-        let masks = |m: &[i32]| wasapi_layouts(m, m.len()).iter().map(|l| l.0).collect::<Vec<_>>();
-        assert_eq!(wasapi_layouts(&[0, 1], 2)[0], (0x3, some(&[0, 1])));
+        let masks = |m: &[i32]| device_layouts(m, m.len()).iter().map(|l| l.0).collect::<Vec<_>>();
+        assert_eq!(device_layouts(&[0, 1], 2)[0], (0x3, some(&[0, 1])));
         assert_eq!(masks(&[0, 1]), [0x3, 0x3f, 0x60f, 0x63f]);
         // Centre first, as AAC orders 5.0; then 5.1 with a silent LFE.
-        let l = wasapi_layouts(&[2, 0, 1, 4, 5], 5);
+        let l = device_layouts(&[2, 0, 1, 4, 5], 5);
         assert_eq!(l[0], (0x37, some(&[1, 2, 0, 3, 4])));
         assert_eq!(l[1], (0x3f, vec![Some(1), Some(2), Some(0), None, Some(3), Some(4)]));
         // Side surrounds on a device that calls them back.
-        assert_eq!(wasapi_layouts(&[0, 1, 2, 3, 9, 10], 6)[1], (0x3f, some(&[0, 1, 2, 3, 4, 5])));
+        assert_eq!(device_layouts(&[0, 1, 2, 3, 9, 10], 6)[1], (0x3f, some(&[0, 1, 2, 3, 4, 5])));
         // 7.1 fits nothing smaller, and mono goes to both fronts.
         assert_eq!(masks(&[0, 1, 2, 3, 4, 5, 9, 10]), [0x63f]);
-        assert_eq!(wasapi_layouts(&[2], 1)[1], (0x3, vec![Some(0), Some(0)]));
+        assert_eq!(device_layouts(&[2], 1)[1], (0x3, vec![Some(0), Some(0)]));
         // Layouts the mask can't describe stay as they are.
-        assert_eq!(wasapi_layouts(&[0, 40], 2), [(0, some(&[0, 1]))]);
-        assert_eq!(wasapi_layouts(&[], 2), [(0, some(&[0, 1]))]);
+        assert_eq!(device_layouts(&[0, 40], 2), [(0, some(&[0, 1]))]);
+        assert_eq!(device_layouts(&[], 2), [(0, some(&[0, 1]))]);
+    }
+
+    /// A device that takes only 2, 4, 6 and 8 channels.
+    #[test]
+    fn odd_numbers_of_channels_are_padded() {
+        let even = |m: &[i32], n: usize| padded(m, n, |n| [2, 4, 6, 8].contains(&n));
+        let some = |v: &[i32]| v.iter().map(|i| usize::try_from(*i).ok()).collect::<Vec<_>>();
+        // Mono on both sides, 3.0 and 5.0 as 5.1, 2.1 too.
+        assert_eq!(even(&[2], 1), Some((vec![0, 1], some(&[0, 0]))));
+        assert_eq!(even(&[0, 1, 2], 3), Some((vec![0, 1, 2, 3, 4, 5], some(&[0, 1, 2, -1, -1, -1]))));
+        assert_eq!(even(&[0, 1, 3], 3), Some((vec![0, 1, 2, 3, 4, 5], some(&[0, 1, -1, 2, -1, -1]))));
+        assert_eq!(even(&[0, 1, 2, 4, 5], 5), Some((vec![0, 1, 2, 3, 4, 5], some(&[0, 1, 2, -1, 3, 4]))));
+        assert_eq!(even(&[0, 1, 2, 9, 10], 5), Some((vec![0, 1, 2, 3, 4, 5], some(&[0, 1, 2, -1, 3, 4]))));
+        // 6.1 has a speaker of its own behind, and unknown ones stay in their order.
+        assert_eq!(even(&[0, 1, 2, 3, 8, 9, 10], 7), Some((vec![0, 1, 2, 3, 8, 9, 10, -1], some(&[0, 1, 2, 3, 4, 5, 6, -1]))));
+        assert_eq!(even(&[], 3), Some((vec![-1; 4], some(&[0, 1, 2, -1]))));
+        // Nothing holds nine, and stereo only is no place for five.
+        assert_eq!(even(&[-1; 9], 9), None);
+        assert_eq!(padded(&[0, 1, 2, 4, 5], 5, |n| n == 2), None);
     }
 
     #[test]
@@ -176,7 +217,6 @@ mod tests {
                     .map(|i| ffi::av_channel_layout_channel_from_index(layout, i) as i32).collect();
                 assert_eq!(ids, reference);
                 assert_eq!(mask(&ids), Some(layout.u.mask));
-                assert_eq!(has_lfe(layout), Some(reference.contains(&3)));
                 let mut buf = [0; 128];
                 let len = ffi::av_channel_layout_describe(layout, buf.as_mut_ptr(), buf.len());
                 assert!(len > 0 && (len as usize) < buf.len());
@@ -187,9 +227,10 @@ mod tests {
             }
             assert_eq!(count, LAYOUTS.len());
             for n in 1..=64 {
-                let expected = ffmpeg_next::ChannelLayout::default(n);
+                let mut expected = std::mem::zeroed();
+                ffi::av_channel_layout_default(&mut expected, n);
                 let actual = codec_layout(n as usize, 0);
-                assert_eq!(ffi::av_channel_layout_compare(&actual, &expected.0), 0, "{n} channels");
+                assert_eq!(ffi::av_channel_layout_compare(&actual, &expected), 0, "{n} channels");
             }
         }
     }
@@ -204,13 +245,12 @@ mod tests {
         unsafe {
             for (description, expected) in [
                 (c"FC+FL+FR+LFE", vec![2, 0, 1, 3]),
-                (c"ambisonic 1+stereo", vec![1024, 1025, 1026, 1027, 0, 1]),
+                (c"ambisonic 1", vec![-1; 4]),
                 (c"3C", vec![-1; 3]),
             ] {
                 let mut layout = std::mem::zeroed();
                 assert_eq!(ffi::av_channel_layout_from_string(&mut layout, description.as_ptr()), 0);
                 assert_eq!(codec_order(&layout), expected);
-                assert_eq!(has_lfe(&layout), (expected[0] != -1).then(|| expected.contains(&3)));
                 ffi::av_channel_layout_uninit(&mut layout);
             }
         }

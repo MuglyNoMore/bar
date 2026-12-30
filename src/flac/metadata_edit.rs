@@ -18,12 +18,12 @@
 //!
 //! ```no_run
 //! use crate::flac::metadata_edit::{fits_in_place, write_copy, write_in_place, Metadata, Padding};
-//! # fn main() -> crate::flac::Result<()> {
+//! # fn main() -> Result<(), crate::flac::Error> {
 //! let mut file = std::fs::OpenOptions::new().read(true).write(true).open("a.flac")?;
 //! let mut meta = Metadata::read(&mut file)?;
 //! meta.replace_tags(&["TITLE"], &[("TITLE", "A new title")])?;
 //! if fits_in_place(&meta, Padding::Use) {
-//!     write_in_place(&mut file, &meta, Padding::Use)?;
+//!     write_in_place(&mut file, &meta, Padding::Use, |f| f.sync_all())?;
 //! } else {
 //!     let mut out = std::io::BufWriter::new(std::fs::File::create("a.flac.tmp")?);
 //!     write_copy(&mut file, &meta, Padding::Use, &mut out)?;
@@ -60,9 +60,9 @@
 //! [`write_copy`] only reads the original, so a failure costs nothing but the partial copy.
 //! Prefer it, with a rename at the end, where a file must never be seen half-edited.
 //!
-//! [`write_in_place`] cannot be undone by this module, so it says what it knows:
-//! [`InPlaceError::file_modified`] is false when the failure came before the first write (the
-//! file is as it was) and true otherwise. In the second case:
+//! [`write_in_place`] puts back what was there, and says whether that worked:
+//! [`InPlaceError::file_modified`] is false when the file is as it was. Where it is true, or
+//! the program was ended in the middle:
 //!
 //! - Only bytes between the end of the `fLaC` marker and the first frame can have changed.
 //!   The audio, anything in front of the marker and anything behind the audio were not
@@ -79,12 +79,12 @@
 //!   in the same place (blocks other than padding that had to move by one to three bytes) is
 //!   there a short time in which the chain itself is broken: such headers are written straight
 //!   after the switch, before any body.
-//! - To repair such a file, read the frames from the offset [`Metadata::audio_offset`] gave
-//!   (it has not moved) or rewrite the metadata from what the caller knows. The stream info
+//! - To repair such a file, read the frames from where they were
+//!   (they have not moved) or rewrite the metadata from what the caller knows. The stream info
 //!   block is at the front and is not rewritten unless the caller replaced it.
 //!
-//! This module calls `flush` on the writer at the end but cannot sync a file to the disk; that
-//! is for the caller.
+//! This module cannot sync a file to the disk; that is for the caller, for [`write_in_place`]
+//! by what it is given to do at the end.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
@@ -99,8 +99,8 @@ use super::metadata_write::vorbiscomment_entry_is_legal;
 const HEADER_LENGTH: u64 = 4;
 /// Block type 127 is forbidden: its header would look like the start of a frame.
 const BLOCK_TYPE_INVALID: u8 = 127;
-/// How much is copied at a time.
-const CHUNK: usize = 64 * 1024;
+/// How much is copied at a time. Network shares give more at a time much faster.
+const CHUNK: usize = 1024 * 1024;
 
 const TRUNCATED: Error = Error::Metadata("the file ends inside the metadata");
 const CHANGED: Error = Error::Metadata("the file is not as it was when its metadata was read");
@@ -144,46 +144,12 @@ impl RawBlock {
         RawBlock { block_type: BLOCK_PADDING, length, body: None, origin: None }
     }
 
-    /// The block type code, 0 to 126.
-    pub fn block_type(&self) -> u8 {
-        self.block_type
-    }
-
     /// Length of the body in bytes.
     pub fn len(&self) -> u64 {
         match &self.body {
             Some(body) => body.len() as u64,
             None => u64::from(self.length),
         }
-    }
-
-    /// True if the body is empty.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// The body, if it is in memory: always for stream info blocks, comment blocks and blocks
-    /// made with [`RawBlock::new`]; never for padding. For the others see [`Self::read_body`].
-    pub fn body(&self) -> Option<&[u8]> {
-        self.body.as_deref()
-    }
-
-    /// The body, read from the file the block came from if it is not in memory. `file` must
-    /// be the file that was given to [`Metadata::read`], unchanged since.
-    pub fn read_body<R: Read + Seek>(&self, file: &mut R) -> Result<Vec<u8>> {
-        if let Some(body) = &self.body {
-            return Ok(body.clone());
-        }
-        let Some(offset) = self.origin else {
-            return Ok(vec![0; self.length as usize]);
-        };
-        // The header in front of the body says whether this is still the same block.
-        file.seek(SeekFrom::Start(offset - HEADER_LENGTH))?;
-        let header = read_array::<4, _>(file).map_err(|e| eof_is(e, CHANGED))?;
-        if header[0] & 0x7f != self.block_type || header_length(&header) != self.length {
-            return Err(CHANGED);
-        }
-        read_body(file, self.length).map_err(|e| eof_is(e, CHANGED))
     }
 
     fn is_padding(&self) -> bool {
@@ -234,13 +200,12 @@ pub enum Padding {
     Exact(u32),
 }
 
-/// Why [`write_in_place`] failed, and whether it had started to write.
+/// Why [`write_in_place`] failed, and whether the file is still as it was.
 #[derive(Debug)]
 pub struct InPlaceError {
     pub error: Error,
-    /// False: the failure came before anything was written, and the file is as it was.
-    /// True: at least one write was attempted. See the [module documentation](self) for what
-    /// the file can look like then.
+    /// False: nothing was written, or what was there has been put back. True: putting it back
+    /// failed too. See the [module documentation](self) for what the file can look like then.
     pub file_modified: bool,
 }
 
@@ -249,7 +214,7 @@ impl std::fmt::Display for InPlaceError {
         if self.file_modified {
             write!(f, "{} (the metadata was partly written)", self.error)
         } else {
-            write!(f, "{} (nothing was written)", self.error)
+            write!(f, "{} (the file is as it was)", self.error)
         }
     }
 }
@@ -320,17 +285,14 @@ impl Metadata {
         Ok(Metadata { blocks, marker_offset, audio_offset: position, original })
     }
 
-    /// Offset in the file of the `fLaC` marker: 0 unless ID3v2 tags come first.
-    pub fn marker_offset(&self) -> u64 {
-        self.marker_offset
-    }
-
     /// Offset in the file, as it was read, of the first audio frame: the end of the metadata.
+    #[cfg(test)]
     pub fn audio_offset(&self) -> u64 {
         self.audio_offset
     }
 
     /// Total length of the bodies of the padding blocks.
+    #[cfg(test)]
     pub fn padding(&self) -> u64 {
         self.blocks.iter().filter(|b| b.is_padding()).map(RawBlock::len).sum()
     }
@@ -341,14 +303,6 @@ impl Metadata {
         match self.comment_block()? {
             Some((_, body)) => Ok(parse_comments(body)?.1.into_iter().map(<[u8]>::to_vec).collect()),
             None => Ok(Vec::new()),
-        }
-    }
-
-    /// The vendor string of the first comment block, if there is one.
-    pub fn vendor(&self) -> Result<Option<Vec<u8>>> {
-        match self.comment_block()? {
-            Some((_, body)) => Ok(Some(parse_comments(body)?.0.to_vec())),
-            None => Ok(None),
         }
     }
 
@@ -617,17 +571,24 @@ pub fn fits_in_place(meta: &Metadata, padding: Padding) -> bool {
 ///
 /// Fails, before writing, if the metadata does not fit ([`fits_in_place`]), cannot be written
 /// at all, or the file is not as it was when read. Everything that has to be read is read
-/// before the first write. See the [module documentation](self) for what a failure during the
-/// writing leaves.
+/// before the first write. At the end `settle` has the file written to the disk. When that or
+/// a write fails, what was there is put back.
 pub fn write_in_place<F: Read + Write + Seek>(
     file: &mut F,
     meta: &Metadata,
     padding: Padding,
+    settle: impl Fn(&mut F) -> io::Result<()>,
 ) -> std::result::Result<(), InPlaceError> {
     let untouched = |error| InPlaceError { error, file_modified: false };
     let writes = plan_in_place(file, meta, padding).map_err(untouched)?;
     if writes.is_empty() {
         return Ok(());
+    }
+    let mut old = Vec::with_capacity(writes.len());
+    for write in &writes {
+        let mut there = vec![0; write.data.len()];
+        file.seek(SeekFrom::Start(write.offset)).and_then(|_| file.read_exact(&mut there)).map_err(|e| untouched(eof_is(e, CHANGED)))?;
+        old.push((write.offset, there));
     }
     let run = |file: &mut F| -> io::Result<()> {
         for write in &writes {
@@ -639,9 +600,16 @@ pub fn write_in_place<F: Read + Write + Seek>(
                 Data::Zeros(length) => write_zeros(file, *length)?,
             }
         }
-        file.flush()
+        settle(file)
     };
-    run(file).map_err(|e| InPlaceError { error: Error::Io(e), file_modified: true })
+    run(file).map_err(|e| {
+        // The last one first, so that the old chain of blocks is whole again as soon as can be.
+        let back = old.iter().rev().try_for_each(|(at, there)| {
+            file.seek(SeekFrom::Start(*at))?;
+            file.write_all(there)
+        });
+        InPlaceError { error: Error::Io(e), file_modified: back.and_then(|_| settle(file)).is_err() }
+    })
 }
 
 /// One piece of an in-place write.
@@ -655,6 +623,17 @@ enum Data<'a> {
     Borrowed(&'a [u8]),
     Owned(Vec<u8>),
     Zeros(u64),
+}
+
+impl Data<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Data::Header(bytes) => bytes.len(),
+            Data::Borrowed(bytes) => bytes.len(),
+            Data::Owned(bytes) => bytes.len(),
+            Data::Zeros(length) => *length as usize,
+        }
+    }
 }
 
 /// Everything [`write_in_place`] does short of writing: the list of writes, in the order they

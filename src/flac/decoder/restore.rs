@@ -430,22 +430,68 @@ pub fn lpc_restore_33bit(residual: &[i32], data: &mut [i64], coefficients: &[i32
     }
 }
 
+/// Whether samples of 33 bits that were made in 32, by wrapping arithmetic, are what they should be: each of them, before it was
+/// cut to 32 bits, was the sum of its residual and what is predicted from those before it. So all are right if every sample less its
+/// prediction is within the 32 bits that a residual has; the first that is wrong is 2^32 or more away from there.
+///
+/// This is looked at in floating point. It says no more often than need be, but not for any residual an encoder would keep.
+#[inline(always)]
+pub fn was_right_in_32_bits(samples: &[i32], coefficients: &[i32], shift: u32) -> bool {
+    const BLOCK: usize = 128;
+    if coefficients.is_empty() {
+        return true;
+    }
+    let order = coefficients.len().min(32);
+    let sum: u64 = coefficients.iter().map(|c| u64::from(c.unsigned_abs())).sum();
+    // The error is at most 34 roundings, each of a part in 2^24 of what is added up: less than 2^30 with this, and less than 2^31
+    // together with the 2^30 below.
+    if sum >> (shift & 63) >= 1 << 17 {
+        return false;
+    }
+    let scale = 1.0 / (1u64 << (shift & 63)) as f32;
+    let mut at = order;
+    let mut largest = 0i32;
+    while at < samples.len() {
+        // The samples from `order` before on. Those of a last short block are followed by noughts.
+        let count = BLOCK.min(samples.len() - at);
+        let mut values = [0f32; 32 + BLOCK];
+        for (value, &sample) in values.iter_mut().zip(&samples[at - order..at + count]) {
+            *value = sample as f32;
+        }
+        let mut rest = [0f32; BLOCK];
+        rest.copy_from_slice(&values[order..order + BLOCK]);
+        for (j, &c) in coefficients.iter().take(order).enumerate() {
+            let c = c as f32 * scale;
+            let earlier = &values[order - 1 - j..][..BLOCK];
+            for (rest, &value) in rest.iter_mut().zip(earlier) {
+                *rest -= c * value;
+            }
+        }
+        for rest in &rest[..count] {
+            // As bits, positive numbers are in the same order.
+            largest = largest.max((rest.to_bits() & 0x7fff_ffff) as i32);
+        }
+        at += count;
+    }
+    f32::from_bits(largest as u32) < (1u32 << 30) as f32
+}
+
+/// The residual again, in place, from samples that a linear predictor made of it in 32 bits.
+pub fn residual_again(samples: &mut [i32], coefficients: &[i32], shift: u32) {
+    for at in (coefficients.len()..samples.len()).rev() {
+        let (before, rest) = samples.split_at_mut(at);
+        let mut sum = 0i64;
+        for (&c, &sample) in coefficients.iter().zip(before.iter().rev()) {
+            sum = sum.wrapping_add(i64::from(c).wrapping_mul(i64::from(sample)));
+        }
+        rest[0] = rest[0].wrapping_sub((sum >> (shift & 63)) as i32);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::super::made::Lcg;
     use super::*;
-
-    struct Lcg(u64);
-
-    impl Lcg {
-        fn next(&mut self) -> u32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (self.0 >> 33) as u32
-        }
-
-        fn signed(&mut self, bits: u32) -> i32 {
-            ((self.next() << 1) as i32) >> (32 - bits)
-        }
-    }
 
     /// The C code's fixed predictors, written the way fixed.c writes them.
     fn fixed_reference(data: &mut [i32], order: usize) {

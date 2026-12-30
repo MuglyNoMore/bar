@@ -169,6 +169,7 @@ version!(avx512, "avx2,avx512f,avx512vl", f5 g5 h5 i5 rotate5);
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::made::Rng;
     use super::*;
 
     #[test]
@@ -176,17 +177,8 @@ mod tests {
         if !available() {
             return;
         }
-        let mut x = 0x2545_f491_4f6c_dd1du64;
-        let data: Vec<[u8; 64]> = (0..LANES * 9)
-            .map(|_| {
-                std::array::from_fn(|_| {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    x as u8
-                })
-            })
-            .collect();
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let data: Vec<[u8; 64]> = (0..LANES * 9).map(|_| std::array::from_fn(|_| rng.next() as u8)).collect();
         let blocks: [&[[u8; 64]]; LANES] = std::array::from_fn(|l| &data[l * 9..(l + 1) * 9]);
         let start: [[u32; 4]; LANES] = std::array::from_fn(|l| [l as u32, 0xefcdab89, 0x98badcfe, !(l as u32)]);
         for count in [0, 1, 9] {

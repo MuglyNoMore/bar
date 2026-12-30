@@ -102,7 +102,7 @@ pub fn text(id: &str, t: &Track) -> String {
         "track_peak" => t.track_peak.clone(),
         "album_gain" => t.album_gain.clone(),
         "album_peak" => t.album_peak.clone(),
-        "filename" => std::path::Path::new(&t.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        "filename" => crate::track::file_name(&t.path),
         "path" => t.path.clone(),
         "size" => size_text(t.size),
         _ => String::new(),
@@ -111,7 +111,6 @@ pub fn text(id: &str, t: &Track) -> String {
 
 /// A column's value as a number, for sorting the numeric columns by value.
 pub fn number(id: &str, t: &Track) -> Option<f64> {
-    let parse = |s: &str| s.trim().trim_end_matches("dB").trim().parse::<f64>().ok();
     Some(match id {
         "duration" => t.duration,
         "bitrate" => t.bitrate as f64,
@@ -119,10 +118,10 @@ pub fn number(id: &str, t: &Track) -> Option<f64> {
         "rate" => t.rate as f64,
         "channels" => t.channels as f64,
         "size" => t.size as f64,
-        "track_gain" => parse(&t.track_gain)?,
-        "track_peak" => parse(&t.track_peak)?,
-        "album_gain" => parse(&t.album_gain)?,
-        "album_peak" => parse(&t.album_peak)?,
+        "track_gain" => crate::rg::number(&t.track_gain)?,
+        "track_peak" => crate::rg::number(&t.track_peak)?,
+        "album_gain" => crate::rg::number(&t.album_gain)?,
+        "album_peak" => crate::rg::number(&t.album_peak)?,
         _ => return None,
     })
 }

@@ -12,24 +12,32 @@
 use super::predict::Pass;
 
 /// Vectors of 32-bit lanes; two neighbours, a pair, are the channels of one predictor.
-pub(super) trait Vector: Copy {
+///
+/// # Safety
+/// For all of them, and those of [`Vector`]: the processor must have what they are made with.
+pub(super) trait Pairs: Copy {
     const PAIRS: usize;
-    /// Weights, and what is added to them, are kept shifted up by this much.
-    const SCALE: u32 = 0;
+    /// `PAIRS` pairs.
     unsafe fn load(p: *const i32) -> Self;
     unsafe fn store(self, p: *mut i32);
     unsafe fn add(self, o: Self) -> Self;
     unsafe fn sub(self, o: Self) -> Self;
     unsafe fn and(self, o: Self) -> Self;
     unsafe fn or(self, o: Self) -> Self;
-    /// `(self * w + 512) >> 10` as if in 64 bits, for weights under 2^20.
+    /// `predict::apply`, `(self * w + 512) >> 10` as if in 64 bits, for weights under 2^20.
     unsafe fn apply(self, w: Self) -> Self;
+    /// `self` with the sign of `a * b`, or 0 where either is 0.
+    unsafe fn signed(self, a: Self, b: Self) -> Self;
+}
+
+/// What the loops here need besides.
+pub(super) trait Vector: Pairs {
+    /// Weights, and what is added to them, are kept shifted up by this much.
+    const SCALE: u32 = 0;
     /// `self << n`, lane by lane, for `n` of 0 or 1.
     unsafe fn double(self, n: Self) -> Self;
     /// `self >> n`, lane by lane, for `n` of 0 or 1.
     unsafe fn halve(self, n: Self) -> Self;
-    /// `self` with the sign of `a * b`, or 0 where either is 0.
-    unsafe fn signed(self, a: Self, b: Self) -> Self;
     unsafe fn clamp(self, low: Self, high: Self) -> Self;
     /// The two channels of each pair exchanged.
     unsafe fn swap(self) -> Self;
@@ -90,11 +98,9 @@ pub(super) type Row = [i32; LANES];
 /// Rows of history kept in one piece before the last eight move to the front again.
 pub(super) const ROWS: usize = 128;
 
+/// What each lane's predictor does.
 #[repr(C, align(64))]
-pub(super) struct State {
-    /// The last result of each predictor, which is the next one's input.
-    pub out: Row,
-    pub weight: Row,
+pub(super) struct Terms {
     pub delta: Row,
     /// Lanes that predict from the last sample: terms 1, 17 and 18.
     pub near: Row,
@@ -112,8 +118,144 @@ pub(super) struct State {
     /// The weights' limits.
     pub limit: Row,
     pub floor: Row,
-    /// Lanes that predict from further back, and where from: pairs from the row being made.
+    /// Lanes that predict from further back.
     pub distant: Row,
+}
+
+/// What `passes` do, and their weights.
+fn terms<V: Vector>(passes: &[Pass], n: usize) -> (Row, Terms) {
+    let zero = [0; LANES];
+    let mut weight = zero;
+    let mut t = Terms {
+        delta: zero,
+        near: zero,
+        slope: zero,
+        half: zero,
+        #[cfg(target_arch = "x86_64")]
+        twice: zero,
+        cross: zero,
+        same: zero,
+        limit: [i32::MAX; LANES],
+        floor: [i32::MIN; LANES],
+        distant: zero,
+    };
+    for (p, pass) in passes.iter().enumerate() {
+        let term = pass.term();
+        for c in 0..n {
+            let i = 2 * p + c;
+            weight[i] = pass.weights()[c] << V::SCALE;
+            t.delta[i] = pass.delta() << V::SCALE;
+            t.near[i] = -((term == 1 || term > 8) as i32);
+            t.slope[i] = -((term > 8) as i32);
+            t.half[i] = (term == 18) as i32;
+            #[cfg(target_arch = "x86_64")]
+            {
+                t.twice[i] = -t.half[i];
+            }
+            if term < 0 {
+                let same = (term == -1 && c == 1) || (term == -2 && c == 0);
+                t.same[i] = -(same as i32);
+                t.cross[i] = -(!same as i32);
+                (t.floor[i], t.limit[i]) = (-1024 << V::SCALE, 1024 << V::SCALE);
+            }
+        }
+        if far(term) {
+            t.distant[2 * p..2 * p + 2].fill(-1);
+        }
+    }
+    (weight, t)
+}
+
+/// Whether a term is that of a sample further back than the last.
+fn far(term: i32) -> bool {
+    (2..=8).contains(&term)
+}
+
+/// Where the lanes that predict from further back find their samples: `away` is from a frame to the one before it, and
+/// `apart` from one predictor's to the next one's. The others read their own last sample, and drop it.
+fn places<const N: usize>(passes: &[Pass], away: isize, apart: isize) -> [isize; N] {
+    std::array::from_fn(|p| {
+        let term = passes.get(p).map_or(1, |p| p.term());
+        p as isize * apart + if far(term) { term as isize } else { 1 } * away
+    })
+}
+
+/// `Terms` in `G` vectors.
+struct Held<V, const G: usize> {
+    delta: [V; G],
+    near: [V; G],
+    slope: [V; G],
+    half: [V; G],
+    cross: [V; G],
+    same: [V; G],
+    limit: [V; G],
+    floor: [V; G],
+    distant: [V; G],
+    /// Vectors with terms across the channels, and with those that go further back.
+    across: [bool; G],
+    old: [bool; G],
+}
+
+#[inline(always)]
+unsafe fn get<V: Vector, const G: usize>(r: &Row) -> [V; G] {
+    std::array::from_fn(|g| V::load(r.as_ptr().add(2 * g * V::PAIRS)))
+}
+
+impl<V: Vector, const G: usize> Held<V, G> {
+    #[inline(always)]
+    unsafe fn new(t: &Terms) -> Self {
+        let any = |r: &Row| -> [bool; G] { std::array::from_fn(|g| r[2 * g * V::PAIRS..2 * (g + 1) * V::PAIRS].iter().any(|&m| m != 0)) };
+        Self {
+            delta: get(&t.delta),
+            near: get(&t.near),
+            slope: get(&t.slope),
+            half: get(&t.half),
+            cross: get(&t.cross),
+            same: get(&t.same),
+            limit: get(&t.limit),
+            floor: get(&t.floor),
+            distant: get(&t.distant),
+            across: any(&std::array::from_fn(|i| t.cross[i] | t.same[i])),
+            old: any(&t.distant),
+        }
+    }
+
+    /// Vector `g`'s predictions from the samples before: `h` are the last ones, which rose by `rise`, and `far` says
+    /// where from `row` those further back are.
+    #[inline(always)]
+    unsafe fn before(&self, g: usize, h: V, rise: V, across: bool, row: *const [i32; 2], far: &[isize]) -> V {
+        let mut pred = h.near(rise, self.near[g], self.slope[g], self.half[g]);
+        if self.old[g] {
+            pred = pred.or(V::gather(row, &far[g * V::PAIRS..(g + 1) * V::PAIRS]).and(self.distant[g]));
+        }
+        if across {
+            pred = pred.or(h.swap().and(self.cross[g]));
+        }
+        pred
+    }
+
+    /// The residuals of `x`, with those predictions. The weights `w` move on.
+    #[inline(always)]
+    unsafe fn residual(&self, g: usize, x: V, mut pred: V, across: bool, w: &mut V) -> V {
+        if across {
+            pred = pred.or(x.swap().and(self.same[g]));
+        }
+        let y = x.minus(pred, *w);
+        *w = w.moved(self.delta[g], y, pred);
+        if across {
+            *w = w.clamp(self.floor[g], self.limit[g]);
+        }
+        y
+    }
+}
+
+#[repr(C, align(64))]
+pub(super) struct State {
+    /// The last result of each predictor, which is the next one's input.
+    pub out: Row,
+    pub weight: Row,
+    pub terms: Terms,
+    /// Pairs from the row being made.
     pub far: [isize; LANES / 2],
     pub rows: [Row; ROWS + 8],
     /// What the processor's own `steps` does on the way, if it does something.
@@ -133,13 +275,8 @@ pub(super) fn reach(term: i32) -> usize {
 #[inline(always)]
 pub(super) unsafe fn steps<V: Vector, const G: usize, const ENCODE: bool, const CROSS: bool>(s: &mut State, mut frame: *mut [i32; 2], count: usize) {
     let lanes = 2 * V::PAIRS;
-    let get = |r: &Row| -> [V; G] { std::array::from_fn(|g| V::load(r.as_ptr().add(g * lanes))) };
-    let (mut out, mut weight) = (get(&s.out), get(&s.weight));
-    let (delta, near, slope, half) = (get(&s.delta), get(&s.near), get(&s.slope), get(&s.half));
-    let (cross, same, distant) = (get(&s.cross), get(&s.same), get(&s.distant));
-    let (floor, limit) = (get(&s.floor), get(&s.limit));
-    let any = |r: &Row| -> [bool; G] { std::array::from_fn(|g| r[g * lanes..(g + 1) * lanes].iter().any(|&m| m != 0)) };
-    let (across, old) = (any(&std::array::from_fn(|i| s.cross[i] | s.same[i])), any(&s.distant));
+    let (mut out, mut weight) = (get::<V, G>(&s.out), get::<V, G>(&s.weight));
+    let held = Held::<V, G>::new(&s.terms);
     for row in 8..8 + count {
         let row = s.rows.as_mut_ptr().add(row).cast::<i32>();
         let entering = V::enter(frame);
@@ -147,34 +284,24 @@ pub(super) unsafe fn steps<V: Vector, const G: usize, const ENCODE: bool, const 
             let x = out[g].slide(if g == 0 { entering } else { out[g - 1] });
             let back = |n: usize| V::load(row.sub(n * LANES).add(g * lanes));
             let h = if ENCODE { back(1) } else { out[g] };
-            let mut pred = h.near(h.sub(back(2)), near[g], slope[g], half[g]);
-            if old[g] {
-                pred = pred.or(V::gather(row.cast(), &s.far[g * V::PAIRS..(g + 1) * V::PAIRS]).and(distant[g]));
-            }
-            let across = CROSS && across[g];
-            if across {
-                pred = pred.or(h.swap().and(cross[g]));
-            }
+            let across = CROSS && held.across[g];
+            let mut pred = held.before(g, h, h.sub(back(2)), across, row.cast(), &s.far);
             let mut y;
             if ENCODE {
-                if across {
-                    pred = pred.or(x.swap().and(same[g]));
-                }
-                y = x.minus(pred, weight[g]);
-                weight[g] = weight[g].moved(delta[g], y, pred);
+                y = held.residual(g, x, pred, across, &mut weight[g]);
                 x.store(row.add(g * lanes));
             } else {
                 y = x.plus(pred, weight[g]);
                 if across {
                     // The channel that follows the other's sample of the same frame.
-                    pred = pred.or(y.swap().and(same[g]));
-                    y = y.blend(x.plus(pred, weight[g]), same[g]);
+                    pred = pred.or(y.swap().and(held.same[g]));
+                    y = y.blend(x.plus(pred, weight[g]), held.same[g]);
                 }
-                weight[g] = weight[g].moved(delta[g], x, pred);
+                weight[g] = weight[g].moved(held.delta[g], x, pred);
                 y.store(row.add(g * lanes));
-            }
-            if across {
-                weight[g] = weight[g].clamp(floor[g], limit[g]);
+                if across {
+                    weight[g] = weight[g].clamp(held.floor[g], held.limit[g]);
+                }
             }
             out[g] = y;
         }
@@ -205,60 +332,24 @@ pub(super) unsafe fn run<V: Vector, const G: usize, const ENCODE: bool, const CR
     for (p, pass) in passes.iter_mut().enumerate() {
         pass.process::<ENCODE>(&mut frames[..count - 1 - p], n, 0);
     }
-    let mut s = State {
-        out: [0; LANES],
-        weight: [0; LANES],
-        delta: [0; LANES],
-        near: [0; LANES],
-        slope: [0; LANES],
-        half: [0; LANES],
-        #[cfg(target_arch = "x86_64")]
-        twice: [0; LANES],
-        cross: [0; LANES],
-        same: [0; LANES],
-        limit: [i32::MAX; LANES],
-        floor: [i32::MIN; LANES],
-        distant: [0; LANES],
-        // Predictors with no far term read their own last sample, and drop it.
-        far: std::array::from_fn(|p| p as isize - LANES as isize / 2),
-        rows: [[0; LANES]; ROWS + 8],
-        work,
-    };
+    let (weight, terms) = terms::<V>(passes, n);
+    let far = places(passes, -(LANES as isize / 2), 1);
+    let mut s = State { out: [0; LANES], weight, terms, far, rows: [[0; LANES]; ROWS + 8], work };
     for p in 0..count {
         if p + 1 < count {
             [s.out[2 * p], s.out[2 * p + 1]] = frames[count - 2 - p];
         }
         let Some(pass) = passes.get(p) else { continue };
-        let term = pass.term();
         // The number of the next frame this one does.
         let next = count - 1 - p;
         for c in 0..n {
             let i = 2 * p + c;
-            s.weight[i] = pass.weights()[c] << V::SCALE;
-            s.delta[i] = pass.delta() << V::SCALE;
-            s.near[i] = -((term == 1 || term > 8) as i32);
-            s.slope[i] = -((term > 8) as i32);
-            s.half[i] = (term == 18) as i32;
-            #[cfg(target_arch = "x86_64")]
-            {
-                s.twice[i] = -s.half[i];
-            }
-            if term < 0 {
-                let same = (term == -1 && c == 1) || (term == -2 && c == 0);
-                s.same[i] = -(same as i32);
-                s.cross[i] = -(!same as i32);
-                (s.floor[i], s.limit[i]) = (-1024 << V::SCALE, 1024 << V::SCALE);
-            }
             if !ENCODE && p + 1 == count {
                 s.out[i] = pass.sample(c, next, 1);
             }
-            for back in 1..=reach(term) {
+            for back in 1..=reach(pass.term()) {
                 s.rows[8 - back][i] = pass.sample(c, next, back);
             }
-        }
-        if (2..=8).contains(&term) {
-            s.far[p] = p as isize - term as isize * (LANES as isize / 2);
-            s.distant[2 * p..2 * p + 2].fill(-1);
         }
     }
     let base = frames.as_mut_ptr();
@@ -361,10 +452,6 @@ pub(super) unsafe fn fan<V: Vector, const G: usize, const COST: bool, const SUM:
     debug_assert!(passes.len() <= G * V::PAIRS && G * lanes <= LANES && total >= 8);
     let begun = 8 + total % 2;
     let Fan { mut costs, mut sums } = Fan::default();
-    let [mut weight, mut delta, mut near, mut slope, mut half] = [[0i32; LANES]; 5];
-    let [mut cross, mut same, mut distant] = [[0i32; LANES]; 3];
-    let (mut floor, mut most) = ([i32::MIN; LANES], [i32::MAX; LANES]);
-    let mut far = [-1isize; FAN];
     for (p, pass) in passes.iter_mut().enumerate() {
         // After eight frames whatever a predictor needs is in `frames`.
         let mut head = [[0; 2]; 9];
@@ -378,34 +465,12 @@ pub(super) unsafe fn fan<V: Vector, const G: usize, const COST: bool, const SUM:
         if COST {
             costs[p] = super::search::cost(head, n, limit);
         }
-        let term = pass.term();
-        for c in 0..n {
-            let i = 2 * p + c;
-            weight[i] = pass.weights()[c] << V::SCALE;
-            delta[i] = pass.delta() << V::SCALE;
-            near[i] = -((term == 1 || term > 8) as i32);
-            slope[i] = -((term > 8) as i32);
-            half[i] = (term == 18) as i32;
-            if term < 0 {
-                let now = (term == -1 && c == 1) || (term == -2 && c == 0);
-                same[i] = -(now as i32);
-                cross[i] = -(!now as i32);
-                (floor[i], most[i]) = (-1024 << V::SCALE, 1024 << V::SCALE);
-            }
-        }
-        if (2..=8).contains(&term) {
-            far[p] = -term as isize;
-            distant[2 * p..2 * p + 2].fill(-1);
-        }
     }
-    let get = |r: &Row| -> [V; G] { std::array::from_fn(|g| V::load(r.as_ptr().add(g * lanes))) };
-    let any = |r: &Row| -> [bool; G] { std::array::from_fn(|g| r[g * lanes..(g + 1) * lanes].iter().any(|&m| m != 0)) };
-    let (across, back) = (any(&std::array::from_fn(|i| cross[i] | same[i])), any(&distant));
-    let mut w = get(&weight);
-    let (delta, near, slope, half) = (get(&delta), get(&near), get(&slope), get(&half));
-    let (cross, same, distant) = (get(&cross), get(&same), get(&distant));
-    let (floor, most) = (get(&floor), get(&most));
-    let mut sum = get(&[0; LANES]);
+    let (weight, terms) = terms::<V>(passes, n);
+    let far: [isize; FAN] = places(passes, -1, 0);
+    let held = Held::<V, G>::new(&terms);
+    let mut w = get::<V, G>(&weight);
+    let mut sum = get::<V, G>(&[0; LANES]);
     let (mut top, zero) = (sum, sum);
     let mut heavy = zero;
     // Two at a time, for the sizes.
@@ -416,18 +481,8 @@ pub(super) unsafe fn fan<V: Vector, const G: usize, const COST: bool, const SUM:
             let (x, h) = (V::all(frame), V::all(frame.sub(1)));
             let rise = h.sub(V::all(frame.sub(2)));
             for g in 0..G {
-                let mut pred = h.near(rise, near[g], slope[g], half[g]);
-                if back[g] {
-                    pred = pred.or(V::gather(frame, &far[g * V::PAIRS..(g + 1) * V::PAIRS]).and(distant[g]));
-                }
-                if across[g] {
-                    pred = pred.or(h.swap().and(cross[g])).or(x.swap().and(same[g]));
-                }
-                let y = x.minus(pred, w[g]);
-                w[g] = w[g].moved(delta[g], y, pred);
-                if across[g] {
-                    w[g] = w[g].clamp(floor[g], most[g]);
-                }
+                let pred = held.before(g, h, rise, held.across[g], frame, &far);
+                let y = held.residual(g, x, pred, held.across[g], &mut w[g]);
                 if SUM {
                     heavy[g] = heavy[g].add(w[g].unscaled());
                 }
@@ -489,56 +544,18 @@ pub(super) unsafe fn train<V: Vector, const G: usize, const BACK: bool>(passes: 
     let lanes = 2 * V::PAIRS;
     debug_assert!(passes.len() <= G * V::PAIRS && G * V::PAIRS <= ABREAST);
     debug_assert!(first >= 8 && if BACK { first + 8 < rows.len() && first + 1 >= count } else { first + count <= rows.len() });
-    let [mut weight, mut delta, mut near, mut slope, mut half] = [[0i32; LANES]; 5];
-    let [mut cross, mut same, mut distant] = [[0i32; LANES]; 3];
-    let (mut floor, mut most) = ([i32::MIN; LANES], [i32::MAX; LANES]);
     let away = if BACK { ABREAST as isize } else { -(ABREAST as isize) };
-    let mut far: [isize; ABREAST] = std::array::from_fn(|p| away + p as isize);
-    for (p, pass) in passes.iter().enumerate() {
-        let term = pass.term();
-        for c in 0..n {
-            let i = 2 * p + c;
-            weight[i] = pass.weights()[c] << V::SCALE;
-            delta[i] = pass.delta() << V::SCALE;
-            near[i] = -((term == 1 || term > 8) as i32);
-            slope[i] = -((term > 8) as i32);
-            half[i] = (term == 18) as i32;
-            if term < 0 {
-                let now = (term == -1 && c == 1) || (term == -2 && c == 0);
-                same[i] = -(now as i32);
-                cross[i] = -(!now as i32);
-                (floor[i], most[i]) = (-1024 << V::SCALE, 1024 << V::SCALE);
-            }
-        }
-        if (2..=8).contains(&term) {
-            far[p] = away * term as isize + p as isize;
-            distant[2 * p..2 * p + 2].fill(-1);
-        }
-    }
-    let get = |r: &Row| -> [V; G] { std::array::from_fn(|g| V::load(r.as_ptr().add(g * lanes))) };
-    let any = |r: &Row| -> [bool; G] { std::array::from_fn(|g| r[g * lanes..(g + 1) * lanes].iter().any(|&m| m != 0)) };
-    let (across, back) = (any(&std::array::from_fn(|i| cross[i] | same[i])), any(&distant));
-    let mut w = get(&weight);
-    let (delta, near, slope, half) = (get(&delta), get(&near), get(&slope), get(&half));
-    let (cross, same, distant) = (get(&cross), get(&same), get(&distant));
-    let (floor, most) = (get(&floor), get(&most));
+    let far: [isize; ABREAST] = places(passes, away, 1);
+    let (mut weight, terms) = terms::<V>(passes, n);
+    let held = Held::<V, G>::new(&terms);
+    let mut w = get::<V, G>(&weight);
     let mut row = rows.as_mut_ptr().add(first).cast::<[i32; 2]>();
     for _ in 0..count {
         for g in 0..G {
             let at = row.add(g * V::PAIRS);
             let (x, h) = (V::load(at.cast()), V::load(at.offset(away).cast()));
-            let mut pred = h.near(h.sub(V::load(at.offset(2 * away).cast())), near[g], slope[g], half[g]);
-            if back[g] {
-                pred = pred.or(V::gather(row, &far[g * V::PAIRS..(g + 1) * V::PAIRS]).and(distant[g]));
-            }
-            if across[g] {
-                pred = pred.or(h.swap().and(cross[g])).or(x.swap().and(same[g]));
-            }
-            let y = x.minus(pred, w[g]);
-            w[g] = w[g].moved(delta[g], y, pred);
-            if across[g] {
-                w[g] = w[g].clamp(floor[g], most[g]);
-            }
+            let pred = held.before(g, h, h.sub(V::load(at.offset(2 * away).cast())), held.across[g], row, &far);
+            let y = held.residual(g, x, pred, held.across[g], &mut w[g]);
             if !BACK {
                 y.store(row.sub(8 * ABREAST).add(g * V::PAIRS).cast());
             }

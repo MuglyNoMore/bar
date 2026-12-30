@@ -17,10 +17,8 @@
 
 use super::super::bitwriter::{BitWriter, RiceKernel};
 use super::super::fixed;
-use super::super::format::{MAX_QLP_COEFF_PRECISION, MIN_QLP_COEFF_PRECISION};
 use super::super::lpc::{self, bitmath, MAX_LPC_ORDER};
 use super::super::md5::Deferred;
-use super::apodization::Apodization;
 use super::framing::{self, ChannelAssignment, FrameHeader};
 
 /// Zero samples in front of every signal buffer. The scalar code never reads them; SIMD
@@ -47,8 +45,7 @@ const SUBFRAME_WASTED_BITS_FLAG_LEN: u32 = 1;
 const SUBFRAME_LPC_QLP_COEFF_PRECISION_LEN: u32 = 4;
 const SUBFRAME_LPC_QLP_SHIFT_LEN: u32 = 5;
 
-/// The encoder's settings after `init` has resolved the defaults (the fields of
-/// `FLAC__StreamEncoderProtected` that the frame code reads).
+/// The encoder's settings (the fields of `FLAC__StreamEncoderProtected` that the frame code reads).
 pub struct Settings {
     pub channels: u32,
     pub bits_per_sample: u32,
@@ -60,12 +57,21 @@ pub struct Settings {
     pub loose_mid_side_stereo: bool,
     pub max_lpc_order: u32,
     pub qlp_coeff_precision: u32,
-    pub do_qlp_coeff_prec_search: bool,
-    pub do_exhaustive_model_search: bool,
-    pub min_residual_partition_order: u32,
     pub max_residual_partition_order: u32,
-    pub limit_min_bitrate: bool,
-    pub apodizations: Vec<Apodization>,
+    /// How many parts the block is divided into for the search over windows: see [`windows`].
+    pub window_parts: u32,
+}
+
+impl Settings {
+    /// The largest order of a linear predictor for a block of this size.
+    fn lpc_order_for(&self, blocksize: u32) -> u32 {
+        self.max_lpc_order.min(blocksize - 1)
+    }
+
+    /// Only streams of more than 16 bits use RICE2 partitions.
+    fn rice_parameter_limit(&self) -> u32 {
+        if self.bits_per_sample > 16 { PARTITIONED_RICE2_ESCAPE_PARAMETER } else { PARTITIONED_RICE_ESCAPE_PARAMETER }
+    }
 }
 
 /// `(signal, at, data_len, residual_bits_per_sample)`: see [`fixed::compute_best_predictor`].
@@ -75,8 +81,8 @@ pub type FixedResidualFn = fn(&[i32], usize, u32, u32, &mut [i32]);
 /// `(input, window, out, data_len)`: see [`lpc::window_data`].
 pub type WindowFn = fn(&[i32], &[f32], &mut [f64], usize);
 /// `(residual, abs_residual_partition_sums, residual_samples, predictor_order,
-/// min_partition_order, max_partition_order, bps)`: see [`precompute_partition_info_sums`].
-pub type PartitionSumsFn = fn(&[i32], &mut [u64], u32, u32, u32, u32, u32);
+/// max_partition_order, bps)`: see [`precompute_partition_info_sums`].
+pub type PartitionSumsFn = fn(&[i32], &mut [u64], u32, u32, u32, u32);
 /// `(samples, shift)`: see [`sample_range`].
 pub type SampleRangeFn = fn(&[i32], u32) -> (i32, i32);
 /// `(frames, shift, left, right)`: see [`deinterleave_stereo`].
@@ -94,7 +100,7 @@ pub type HashingEstimatorFn = fn(&[i32], usize, u32, &mut [f32; 5], u32, Option<
 pub type HashingResidualFn = fn(&[i32], usize, u32, u32, &mut [i32], &mut Deferred<'_>);
 
 /// As [`lpc::compute_residual_from_qlp_coefficients`], and also [`precompute_partition_info_sums`]
-/// of the result, for samples of so many bits, from the smallest partition order to the largest.
+/// of the result, for samples of so many bits, up to the largest partition order.
 /// False if it did neither.
 pub type ResidualAndSumsFn = fn(
     &[i32],
@@ -106,9 +112,43 @@ pub type ResidualAndSumsFn = fn(
     &mut [i32],
     &mut lpc::SignalForms,
     u32,
-    std::ops::RangeInclusive<u32>,
+    u32,
     &mut [u64],
 ) -> bool;
+
+/// A predictor as it is written.
+#[derive(Clone, Copy)]
+pub struct Quantized {
+    pub qlp_coeff: [i32; MAX_LPC_ORDER],
+    pub order: u32,
+    pub precision: u32,
+    pub shift: i32,
+}
+
+/// Room for the sums of a residual: of 64 partitions, and of all lower orders after them.
+pub const PARTITIONS: usize = 64;
+
+/// `(signal, blocksize, bps, predictors, max_partition_order, wrap, sums)`: for each predictor the sums of the magnitudes of its
+/// residual in the partitions of the largest order, as [`precompute_partition_info_sums`] makes them; modulo 2^32 if `wrap`. `signal` is
+/// the whole buffer. Gives a bit for each predictor it has done: the others' residuals may not fit, or it can't do them.
+pub type SumsFn = fn(&[i32], u32, u32, &[Quantized], u32, bool, &mut [[u64; PARTITIONS]]) -> u32;
+/// `(signal, blocksize, bps, predictor, residual)`: the residual of a predictor that [`SumsFn`] has done, each value where its sample is
+/// in the block. False if it did nothing.
+pub type LaterFn = fn(&[i32], u32, u32, &Quantized, &mut [i32]) -> bool;
+
+/// `(signal, blocksize, bps, max_partition_order, bits, sums, md5)`: as [`HashingEstimatorFn`] for a whole block, and the sums of the
+/// residual of the order it finds, as [`SumsFn`] gives them. None if it did nothing.
+pub type FixedFn = fn(&[i32], u32, u32, u32, &mut [f32; 5], &mut [u64], Option<&mut Deferred<'_>>) -> Option<u32>;
+
+/// For choosing a predictor by the sums alone, and making only the residual that is written.
+#[derive(Clone, Copy)]
+pub struct Later {
+    pub fixed: FixedFn,
+    pub sums: SumsFn,
+    /// [`merge_sums`]
+    pub merge: fn(&mut [u64], usize),
+    pub residual: LaterFn,
+}
 
 /// Which of the kernels to use for a frame's autocorrelations, where there is a choice.
 pub struct Arrangement {
@@ -127,6 +167,9 @@ pub struct Arrangement {
 pub struct Kernels {
     pub sample_range: SampleRangeFn,
     pub deinterleave_stereo: DeinterleaveStereoFn,
+    /// None for [`deinterleave`] and then `sample_range`.
+    pub deinterleave: Option<DeinterleaveFn>,
+    pub pack_frames: Option<PackFn>,
     pub lpc_window_data: WindowFn,
     pub lpc_compute_autocorrelation: lpc::AutocorrelationFn,
     /// Two autocorrelations at once, where that is faster than one after the other.
@@ -155,6 +198,8 @@ pub struct Kernels {
     pub precompute_partition_info_sums: PartitionSumsFn,
     /// None for [`set_partitioned_rice`], which is then compiled in line.
     pub set_partitioned_rice: Option<PartitionedRiceFn>,
+    /// None where each predictor's residual is made when it is tried.
+    pub later: Option<Later>,
     /// For the frame's bit writer: see [`RiceKernel`].
     pub write_rice: Option<RiceKernel>,
 }
@@ -162,9 +207,14 @@ pub struct Kernels {
 impl Kernels {
     /// The portable kernels. `max_lpc_order` picks the autocorrelation routine, as in C.
     pub fn scalar(max_lpc_order: u32) -> Kernels {
+        let residual: lpc::ResidualFn = |signal, at, n, c, order, shift, out, _| {
+            lpc::compute_residual_from_qlp_coefficients(signal, at, n, c, order, shift, out)
+        };
         Kernels {
             sample_range,
             deinterleave_stereo,
+            deinterleave: None,
+            pack_frames: None,
             lpc_window_data: lpc::window_data,
             lpc_compute_autocorrelation: lpc::autocorrelation_kernel(max_lpc_order + 1),
             lpc_compute_autocorrelation_pair: None,
@@ -179,14 +229,18 @@ impl Kernels {
             fixed_compute_residual_hashing: None,
             lpc_compute_residual_and_sums: None,
             fixed_compute_residual: fixed::compute_residual,
-            lpc_compute_residual_from_qlp_coefficients: lpc::compute_residual_from_qlp_coefficients,
-            lpc_compute_residual_from_qlp_coefficients_64bit: lpc::compute_residual_from_qlp_coefficients_wide,
+            lpc_compute_residual_from_qlp_coefficients: residual,
+            lpc_compute_residual_from_qlp_coefficients_64bit: |signal, at, n, c, order, shift, out, _| {
+                lpc::compute_residual_from_qlp_coefficients_wide(signal, at, n, c, order, shift, out)
+            },
             // libFLAC's scalar build has no separate routine for 16-bit samples either
-            lpc_compute_residual_from_qlp_coefficients_16bit: lpc::compute_residual_from_qlp_coefficients,
-            lpc_compute_residual_from_qlp_coefficients_limit_residual:
-                lpc::compute_residual_from_qlp_coefficients_limit_residual,
+            lpc_compute_residual_from_qlp_coefficients_16bit: residual,
+            lpc_compute_residual_from_qlp_coefficients_limit_residual: |signal, at, n, c, order, shift, out, _| {
+                lpc::compute_residual_from_qlp_coefficients_limit_residual(signal, at, n, c, order, shift, out)
+            },
             precompute_partition_info_sums,
             set_partitioned_rice: None,
+            later: None,
             write_rice: None,
         }
     }
@@ -211,13 +265,8 @@ impl Kernels {
 
 /// The smallest and the largest of the samples as they are after a shift right by `shift`
 /// (and of 0): for checking the input against the range of the configured sample size.
-pub fn sample_range(samples: &[i32], shift: u32) -> (i32, i32) {
-    sample_range_inline(samples, shift)
-}
-
-/// The body of [`sample_range`], for the copies compiled for newer processors.
 #[inline(always)]
-pub fn sample_range_inline(samples: &[i32], shift: u32) -> (i32, i32) {
+pub fn sample_range(samples: &[i32], shift: u32) -> (i32, i32) {
     let (mut smallest, mut largest) = (0i32, 0i32);
     for &v in samples {
         let v = v >> shift;
@@ -230,13 +279,8 @@ pub fn sample_range_inline(samples: &[i32], shift: u32) -> (i32, i32) {
 /// Interleaved stereo samples, each shifted right by `shift`, to a buffer for each channel. Gives
 /// their range as well, as [`sample_range`] does: a block is as large as the processor's nearest
 /// cache, so it is better gone through once.
-pub fn deinterleave_stereo(frames: &[i32], shift: u32, left: &mut [i32], right: &mut [i32]) -> (i32, i32) {
-    deinterleave_stereo_inline(frames, shift, left, right)
-}
-
-/// The body of [`deinterleave_stereo`], for the copies compiled for newer processors.
 #[inline(always)]
-pub fn deinterleave_stereo_inline(frames: &[i32], shift: u32, left: &mut [i32], right: &mut [i32]) -> (i32, i32) {
+pub fn deinterleave_stereo(frames: &[i32], shift: u32, left: &mut [i32], right: &mut [i32]) -> (i32, i32) {
     debug_assert!(frames.len() == 2 * left.len() && left.len() == right.len());
     let (mut smallest, mut largest) = (0i32, 0i32);
     for ((l, r), f) in left.iter_mut().zip(right.iter_mut()).zip(frames.chunks_exact(2)) {
@@ -247,6 +291,13 @@ pub fn deinterleave_stereo_inline(frames: &[i32], shift: u32, left: &mut [i32], 
     }
     (smallest, largest)
 }
+
+/// [`deinterleave`] that gives the samples' range as well, as [`sample_range`] does.
+pub type DeinterleaveFn = fn(frames: &[i32], shift: u32, signals: &mut [Vec<i32>], at: usize) -> (i32, i32);
+
+/// Samples of channels as the bytes the MD5 is of: interleaved, of each its low `bytes` ones, the least significant first. `out`
+/// must have room for sixteen bytes more. Gives how many frames it has done, from the first on; it may leave some at the end.
+pub type PackFn = fn(planes: &[&[i32]], bytes: usize, out: &mut [u8]) -> usize;
 
 /// Interleaved samples of `C` channels, each shifted right by `shift`, to the channels'
 /// buffers from index `at` on. Frame by frame, so that the input is read once.
@@ -288,26 +339,53 @@ pub fn deinterleave(frames: &[i32], shift: u32, signals: &mut [Vec<i32>], at: us
 }
 
 /// One autocorrelation that the search over windows calls for: that of the whole block under
-/// a window, or of one part of the block under the ends of the window.
+/// the window, or of one part of the block under the ends of the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AutocorrelationTask {
-    /// Index of the apodization whose window is used.
-    pub window: usize,
     /// 1 for the whole block, otherwise the number of parts the block is cut into.
     pub parts: u32,
     /// Which of the parts.
     pub part: u32,
 }
 
+/// One step of the search over windows, which tries a predictor: that of a task, or (`punchout`) of the whole
+/// block without its part, whose autocorrelation is the difference of two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// Index of the task.
+    task: usize,
+    punchout: bool,
+}
+
+/// The autocorrelations each subframe needs for a block of `blocksize`, and the steps of the search, in
+/// order: the block, then its halves, then thirds and so on up to `parts` parts, each of these followed by
+/// the block without it (which for halves would be almost the same as the other half). This is
+/// `subdivide_tukey`, and with one part `tukey`.
+pub fn windows(parts: u32, blocksize: u32) -> (Vec<AutocorrelationTask>, Vec<Step>) {
+    let mut tasks = vec![AutocorrelationTask { parts: 1, part: 0 }];
+    let mut steps = vec![Step { task: 0, punchout: false }];
+    // As little gain is expected from linear prediction on parts of 32 samples or fewer, there are none.
+    for parts in (2..=parts).filter(|parts| blocksize / parts > 32) {
+        for part in 0..parts {
+            steps.push(Step { task: tasks.len(), punchout: false });
+            if parts > 2 {
+                steps.push(Step { task: tasks.len(), punchout: true });
+            }
+            tasks.push(AutocorrelationTask { parts, part });
+        }
+    }
+    (tasks, steps)
+}
+
 /// What stays fixed while a frame is encoded.
 pub struct Shared {
     pub s: Settings,
     pub k: Kernels,
-    /// The window of each apodization, for the current block size.
-    pub window: Vec<Vec<f32>>,
-    /// The autocorrelations each subframe needs, in the order the search uses them, for the
-    /// current block size.
+    /// The window, for the current block size.
+    pub window: Vec<f32>,
+    /// See [`windows`], for the current block size. Empty without linear prediction.
     pub autocorrelation_tasks: Vec<AutocorrelationTask>,
+    pub steps: Vec<Step>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,6 +438,8 @@ pub struct SubframeWork {
     pub subframe: [Subframe; 2],
     pub residual: [Vec<i32>; 2],
     pub rice_parameters: [Vec<u32>; 2],
+    /// Whether `residual` is still to be made, by [`Later`].
+    pub without_residual: [bool; 2],
     /// Index (0 or 1) of the best candidate.
     pub best_subframe: usize,
     /// Size in bits of the best candidate.
@@ -376,6 +456,7 @@ impl SubframeWork {
             subframe: [Subframe::new(), Subframe::new()],
             residual: [vec![0; blocksize], vec![0; blocksize]],
             rice_parameters: [vec![0; parameters], vec![0; parameters]],
+            without_residual: [false; 2],
             best_subframe: 0,
             best_bits: 0,
             bps: 0,
@@ -390,7 +471,7 @@ pub struct Scratch {
     /// The autocorrelations of the (up to four) subframes being worked on: a row for each of
     /// [`Shared::autocorrelation_tasks`].
     pub autoc: [Vec<[f64; MAX_LPC_ORDER + 1]>; 4],
-    /// What [`predictors_of_four`] has found: for each step of the search over windows.
+    /// What [`predictors_of_four`] has found: for each of [`Shared::steps`].
     pub predictors: Vec<Option<[Predictor; 4]>>,
     /// Its workspace: kept, as clearing it for every frame takes longer than some levels gain.
     pub lpc_of_four: Box<[[[f64; 4]; MAX_LPC_ORDER]; MAX_LPC_ORDER]>,
@@ -403,6 +484,11 @@ pub struct Scratch {
     /// `partitioned_rice_contents_extra`: the Rice parameters of the best partition order so
     /// far and of the one being tried.
     pub rice_extra: [Vec<u32>; 2],
+    /// The predictors to try on the subframe being worked on, and what [`Later`] has found of them.
+    pub tries: Vec<Quantized>,
+    pub sums: Vec<[u64; PARTITIONS]>,
+    /// What [`Later`] makes at the end.
+    pub residual: Vec<i32>,
 }
 
 /// The predictor of the order guessed to be the best for one channel under one window.
@@ -457,6 +543,9 @@ impl Buffers {
                 abs_residual_partition_sums: vec![0; blocksize * 2],
                 lp_coeff: vec![[0.0; MAX_LPC_ORDER]; if s.max_lpc_order > 0 { MAX_LPC_ORDER } else { 0 }],
                 rice_extra: [vec![0; parameters], vec![0; parameters]],
+                tries: Vec::new(),
+                sums: Vec::new(),
+                residual: Vec::new(),
             },
         }
     }
@@ -513,13 +602,8 @@ pub fn process_subframes(
     let n = blocksize as usize;
     let Buffers { integer_signal, integer_signal_mid_side, integer_signal_33bit_side, work, work_mid_side, scratch } =
         bufs;
-    let mut all_subframes_constant = true;
-    let mut disable_constant_subframes = false;
 
-    // Calculate the min,max Rice partition orders
-    let mut max_partition_order = get_max_rice_partition_order_from_blocksize(blocksize);
-    max_partition_order = max_partition_order.min(s.max_residual_partition_order);
-    let min_partition_order = s.min_residual_partition_order.min(max_partition_order);
+    let max_partition_order = get_max_rice_partition_order_from_blocksize(blocksize).min(s.max_residual_partition_order);
 
     // Setup the frame
     let mut frame_header = FrameHeader {
@@ -645,45 +729,24 @@ pub fn process_subframes(
     //
     // (C does one channel after the other. Here they go two or four at a time where that changes
     // nothing, so that their autocorrelations can be computed together.)
-    //
-    // With limit_min_bitrate the last channel waits for the result of those before it.
-    let together = match shared.k.lpc_compute_autocorrelation_four {
-        _ if s.limit_min_bitrate => 1,
-        Some(_) => 4,
-        None => 2,
-    };
+    let together = if shared.k.lpc_compute_autocorrelation_four.is_some() { 4 } else { 2 };
     // left, right, mid and side in one go
     let all_four = together == 4 && do_independent && do_mid_side;
     if do_independent && !all_four {
-        let mut channel = 0usize;
-        for group in work.chunks_mut(together) {
-            if s.limit_min_bitrate && all_subframes_constant && channel + 1 == s.channels as usize {
-                // This frame contains only constant subframes at this point.
-                // To prevent the frame from becoming too small, make sure
-                // the last subframe isn't constant
-                disable_constant_subframes = true;
-            }
-            let mut signals = [Signal::Narrow(&integer_signal[channel]); 4];
-            for (signal, samples) in signals.iter_mut().zip(&integer_signal[channel..channel + group.len()]) {
+        for (group, samples) in work.chunks_mut(together).zip(integer_signal.chunks(together)) {
+            let mut signals = [Signal::Narrow(&samples[0]); 4];
+            for (signal, samples) in signals.iter_mut().zip(samples) {
                 *signal = Signal::Narrow(samples);
             }
             process_subframe_group(
                 shared,
                 scratch,
-                min_partition_order,
                 max_partition_order,
                 blocksize,
                 &signals[..group.len()],
                 &mut group.iter_mut().collect::<Vec<_>>(),
-                disable_constant_subframes,
                 md5.as_deref_mut(),
             );
-            for w in group.iter() {
-                if w.subframe[w.best_subframe].kind != SubframeType::Constant {
-                    all_subframes_constant = false;
-                }
-            }
-            channel += group.len();
         }
     }
 
@@ -701,12 +764,10 @@ pub fn process_subframes(
         process_subframe_group(
             shared,
             scratch,
-            min_partition_order,
             max_partition_order,
             blocksize,
             &signals[done..],
             &mut work[..2 - done].iter_mut().chain(work_mid_side.iter_mut()).collect::<Vec<_>>(),
-            disable_constant_subframes,
             md5.as_deref_mut(),
         );
     }
@@ -761,7 +822,7 @@ pub fn process_subframes(
         };
 
         for (w, signal) in [left, right] {
-            if !add_subframe(blocksize, w, signal, frame) {
+            if !add_subframe(shared, blocksize, w, signal, &mut scratch.residual, frame) {
                 return false;
             }
         }
@@ -770,7 +831,7 @@ pub fn process_subframes(
             return false;
         }
         for channel in 0..s.channels as usize {
-            if !add_subframe(blocksize, &work[channel], Signal::Narrow(&integer_signal[channel]), frame) {
+            if !add_subframe(shared, blocksize, &work[channel], Signal::Narrow(&integer_signal[channel]), &mut scratch.residual, frame) {
                 return false;
             }
         }
@@ -779,14 +840,30 @@ pub fn process_subframes(
     true
 }
 
-/// `add_subframe_` for the best candidate of a channel.
-fn add_subframe(blocksize: u32, work: &SubframeWork, signal: Signal<'_>, frame: &mut BitWriter) -> bool {
+/// `add_subframe_` for the best candidate of a channel. `made` is room for its residual, where that is yet to be made.
+fn add_subframe(shared: &Shared, blocksize: u32, work: &SubframeWork, signal: Signal<'_>, made: &mut Vec<i32>, frame: &mut BitWriter) -> bool {
     let best = work.best_subframe;
+    let subframe = &work.subframe[best];
+    let mut residual = &work.residual[best][..];
+    if let (true, SubframeType::Fixed | SubframeType::Lpc, Signal::Narrow(signal), Some(later)) = (work.without_residual[best], subframe.kind, signal, shared.k.later) {
+        let (n, order) = (blocksize - subframe.order, subframe.order as usize);
+        let at = SIGNAL_PREFIX + order;
+        made.resize(blocksize as usize, 0);
+        if subframe.kind == SubframeType::Fixed {
+            (shared.k.fixed_compute_residual)(signal, at, n, subframe.order, &mut made[order..]);
+        } else {
+            let q = Quantized { qlp_coeff: subframe.qlp_coeff, order: subframe.order, precision: subframe.qlp_coeff_precision, shift: subframe.quantization_level };
+            if !(later.residual)(signal, blocksize, work.bps, &q, made) {
+                lpc::compute_residual_from_qlp_coefficients_wide(signal, at, n, &q.qlp_coeff, q.order, q.shift, &mut made[order..]);
+            }
+        }
+        residual = &made[order..];
+    }
     framing::add_subframe(
         blocksize,
         work.bps,
-        &work.subframe[best],
-        &work.residual[best],
+        subframe,
+        residual,
         &work.rice_parameters[best],
         signal,
         frame,
@@ -802,16 +879,13 @@ fn add_subframe(blocksize: u32, work: &SubframeWork, signal: Signal<'_>, frame: 
 /// computed together (see [`lpc::AutocorrelationPairFn`]), then linear prediction is
 /// done for each. A channel's steps are the same and in the same order, and no step reads
 /// anything of another channel, so the result is the same.
-#[allow(clippy::too_many_arguments)]
 fn process_subframe_group(
     shared: &Shared,
     scratch: &mut Scratch,
-    min_partition_order: u32,
     max_partition_order: u32,
     blocksize: u32,
     signals: &[Signal<'_>],
     work: &mut [&mut SubframeWork],
-    disable_constant_subframes: bool,
     mut md5: Option<&mut Deferred<'_>>,
 ) {
     debug_assert!(signals.len() == work.len() && work.len() <= 4);
@@ -821,12 +895,10 @@ fn process_subframe_group(
         *try_lpc = process_subframe_fixed(
             shared,
             scratch,
-            min_partition_order,
             max_partition_order,
             blocksize,
             *signal,
             work,
-            disable_constant_subframes,
             // With many lags the autocorrelations have room for all of it.
             if s.max_lpc_order > 8 { None } else { md5.as_deref_mut() },
         );
@@ -842,15 +914,8 @@ fn process_subframe_group(
         }
         for (i, (signal, work)) in signals.iter().zip(work.iter_mut()).enumerate() {
             if try_lpc[i] {
-                process_subframe_lpc(shared, scratch, i, min_partition_order, max_partition_order, blocksize, *signal, work);
+                process_subframe_lpc(shared, scratch, i, max_partition_order, blocksize, *signal, work);
             }
-        }
-    }
-
-    for work in work.iter_mut() {
-        // under rare circumstances this can happen when all but lpc subframe types are disabled:
-        if work.best_bits == u32::MAX {
-            work.best_bits = evaluate_verbatim_subframe(blocksize, work.bps, &mut work.subframe[work.best_subframe]);
         }
     }
 }
@@ -861,12 +926,10 @@ fn process_subframe_group(
 fn process_subframe_fixed(
     shared: &Shared,
     scratch: &mut Scratch,
-    min_partition_order: u32,
     max_partition_order: u32,
     blocksize: u32,
     signal: Signal<'_>,
     work: &mut SubframeWork,
-    disable_constant_subframes: bool,
     mut md5: Option<&mut Deferred<'_>>,
 ) -> bool {
     let s = &shared.s;
@@ -874,9 +937,6 @@ fn process_subframe_fixed(
     let subframe_bps = work.bps;
     let mut try_lpc = false;
     let mut fixed_residual_bits_per_sample = [0.0f32; 5];
-    // only use RICE2 partitions if stream bps > 16
-    let rice_parameter_limit =
-        if s.bits_per_sample > 16 { PARTITIONED_RICE2_ESCAPE_PARAMETER } else { PARTITIONED_RICE_ESCAPE_PARAMETER };
 
     // verbatim subframe is the baseline against which we measure other compressed subframes
     let mut best_subframe = 0usize;
@@ -892,7 +952,16 @@ fn process_subframe_fixed(
         // calculates floor(2log(x)), the result must be 31 or lower
         let at = SIGNAL_PREFIX + MAX_FIXED_ORDER as usize;
         let data_len = blocksize - MAX_FIXED_ORDER;
+        // (With one window the MD5 has no better company than the residual's making.)
+        let with_sums = match (signal, k.later) {
+            (Signal::Narrow(signal), Some(later)) if shared.steps.len() > 1 => {
+                let (bits, sums) = (&mut fixed_residual_bits_per_sample, &mut scratch.abs_residual_partition_sums);
+                (later.fixed)(signal, blocksize, subframe_bps, max_partition_order, bits, sums, md5.as_deref_mut())
+            }
+            _ => None,
+        };
         let guess_fixed_order = match signal {
+            _ if with_sums.is_some() => with_sums.unwrap_or_default(),
             Signal::Narrow(signal) => {
                 if let (Some(kernel), ..=25) = (k.fixed_compute_best_predictor_hashing, subframe_bps) {
                     kernel(signal, at, data_len, &mut fixed_residual_bits_per_sample, subframe_bps, md5.as_deref_mut())
@@ -911,7 +980,7 @@ fn process_subframe_fixed(
                     )
                 }
             }
-            Signal::Wide(signal) => fixed::compute_best_predictor_limit_residual_33bit(
+            Signal::Wide(signal) => fixed::compute_best_predictor_limit_residual(
                 signal,
                 at,
                 data_len,
@@ -921,7 +990,7 @@ fn process_subframe_fixed(
 
         // check for constant subframe
         let mut signal_is_constant = false;
-        if !disable_constant_subframes && f64::from(fixed_residual_bits_per_sample[1]) == 0.0 {
+        if f64::from(fixed_residual_bits_per_sample[1]) == 0.0 {
             // the above means it's possible all samples are the same value; now double-check it:
             signal_is_constant = match signal {
                 Signal::Narrow(signal) => {
@@ -945,48 +1014,33 @@ fn process_subframe_fixed(
                 best_bits = candidate_bits;
             }
         } else {
-            // encode fixed
-            {
-                let (min_fixed_order, mut max_fixed_order) = if s.do_exhaustive_model_search {
-                    (0, MAX_FIXED_ORDER)
-                } else {
-                    (guess_fixed_order, guess_fixed_order)
-                };
-                if max_fixed_order >= blocksize {
-                    max_fixed_order = blocksize - 1;
-                }
-                for fixed_order in min_fixed_order..=max_fixed_order {
-                    if fixed_residual_bits_per_sample[fixed_order as usize] >= subframe_bps as f32 {
-                        continue; // don't even try
-                    }
-                    let candidate = 1 - best_subframe;
-                    let candidate_bits = evaluate_fixed_subframe(
-                        k,
-                        scratch,
-                        signal,
-                        &mut work.residual[candidate],
-                        blocksize,
-                        subframe_bps,
-                        fixed_order,
-                        rice_parameter_limit,
-                        min_partition_order,
-                        max_partition_order,
-                        &mut work.subframe[candidate],
-                        &mut work.rice_parameters[candidate],
-                        md5.as_deref_mut(),
-                    );
-                    if candidate_bits < best_bits {
-                        best_subframe = candidate;
-                        best_bits = candidate_bits;
-                    }
+            // encode fixed, if there is a point in trying
+            if fixed_residual_bits_per_sample[guess_fixed_order as usize] < subframe_bps as f32 {
+                let candidate = 1 - best_subframe;
+                work.without_residual[candidate] = with_sums.is_some();
+                let candidate_bits = evaluate_fixed_subframe(
+                    k,
+                    scratch,
+                    signal,
+                    &mut work.residual[candidate],
+                    blocksize,
+                    subframe_bps,
+                    guess_fixed_order,
+                    s.rice_parameter_limit(),
+                    max_partition_order,
+                    &mut work.subframe[candidate],
+                    &mut work.rice_parameters[candidate],
+                    md5,
+                    with_sums.is_some(),
+                );
+                if candidate_bits < best_bits {
+                    best_subframe = candidate;
+                    best_bits = candidate_bits;
                 }
             }
 
             // encode lpc: in process_subframe_lpc
-            if s.max_lpc_order > 0 {
-                let max_lpc_order = if s.max_lpc_order >= blocksize { blocksize - 1 } else { s.max_lpc_order };
-                try_lpc = max_lpc_order > 0;
-            }
+            try_lpc = s.max_lpc_order > 0;
         }
     }
 
@@ -1002,7 +1056,6 @@ fn process_subframe_lpc(
     shared: &Shared,
     scratch: &mut Scratch,
     slot: usize,
-    min_partition_order: u32,
     max_partition_order: u32,
     blocksize: u32,
     signal: Signal<'_>,
@@ -1011,213 +1064,94 @@ fn process_subframe_lpc(
     let s = &shared.s;
     let k = &shared.k;
     let subframe_bps = work.bps;
-    // only use RICE2 partitions if stream bps > 16
-    let rice_parameter_limit =
-        if s.bits_per_sample > 16 { PARTITIONED_RICE2_ESCAPE_PARAMETER } else { PARTITIONED_RICE_ESCAPE_PARAMETER };
     let mut best_subframe = work.best_subframe;
     let mut best_bits = work.best_bits;
     // the residual kernels are about to see new samples
     scratch.forms.reset();
 
-    let max_lpc_order = if s.max_lpc_order >= blocksize { blocksize - 1 } else { s.max_lpc_order };
-    debug_assert!(max_lpc_order > 0);
-    let mut lpc_error = [0.0f64; MAX_LPC_ORDER];
-    let mut apply_apodization_state = ApplyApodizationState {
-        a: 0,
-        b: 1,
-        c: 0,
-        next_task: 0,
-        step: 0,
-        autoc_root: [0.0; MAX_LPC_ORDER + 1],
-        autoc: [0.0; MAX_LPC_ORDER + 1],
-    };
-    while apply_apodization_state.a < s.apodizations.len() {
-        let mut max_lpc_order_this_apodization = max_lpc_order;
-        let mut guess_lpc_order = 0u32;
+    let mut tries = std::mem::take(&mut scratch.tries);
+    tries.clear();
+    for (i, &step) in shared.steps.iter().enumerate() {
+        let Predictor { order, error, lp_coeff } = match scratch.predictors.get(i) {
+            Some(Some(found)) => found[slot],
+            _ => {
+                let mut max_order = s.lpc_order_for(blocksize);
+                let autoc = autocorrelation_of(step, &scratch.autoc[slot], max_order as usize);
+                if autoc[0] == 0.0 {
+                    continue; // the signal seems to be constant, so we can't do lp
+                }
+                let mut lpc_error = [0.0f64; MAX_LPC_ORDER];
+                lpc::compute_lp_coefficients(&autoc, &mut max_order, &mut scratch.lp_coeff, &mut lpc_error);
+                let order = lpc::compute_best_order(&lpc_error, max_order, blocksize, subframe_bps + s.qlp_coeff_precision);
+                Predictor { order, error: lpc_error[order as usize - 1], lp_coeff: scratch.lp_coeff[order as usize - 1] }
+            }
+        };
+        if lpc::compute_expected_bits_per_residual_sample(error, blocksize - order) >= f64::from(subframe_bps) {
+            continue; // don't even try
+        }
+        // (If there was a problem quantizing the coefficients we can't do lp at this order on this subframe.)
+        tries.extend(quantize(&lp_coeff, order, s.qlp_coeff_precision, subframe_bps));
+    }
 
-        if !apply_apodization(
-            shared,
+    // The sums of all at once, where there is a kernel for that.
+    let mut done = 0u32;
+    let step = blocksize >> max_partition_order;
+    // (A single residual of 16 bits is quicker made at once: more than half of them are written.)
+    let gains = step > lpc::MOST_ORDER as u32 && (tries.len() > 1 || subframe_bps > 17);
+    if let (Some(later), Signal::Narrow(signal), true) = (k.later, signal, gains) {
+        if scratch.sums.len() < tries.len() {
+            scratch.sums.resize(tries.len(), [0; PARTITIONS]);
+        }
+        let wrap = sums_wrap(subframe_bps, step);
+        done = (later.sums)(signal, blocksize, subframe_bps, &tries, max_partition_order, wrap, &mut scratch.sums);
+    }
+
+    for (i, q) in tries.iter().enumerate() {
+        let candidate = 1 - best_subframe;
+        let have_sums = done >> i & 1 != 0;
+        if let (true, Some(later)) = (have_sums, k.later) {
+            let partitions = 1 << max_partition_order;
+            scratch.abs_residual_partition_sums[..partitions].copy_from_slice(&scratch.sums[i][..partitions]);
+            (later.merge)(&mut scratch.abs_residual_partition_sums, partitions);
+        }
+        work.without_residual[candidate] = have_sums;
+        let candidate_bits = evaluate_lpc_subframe(
+            k,
             scratch,
-            slot,
-            &mut apply_apodization_state,
+            signal,
+            &mut work.residual[candidate],
+            q,
             blocksize,
-            &mut lpc_error,
-            &mut max_lpc_order_this_apodization,
             subframe_bps,
-            &mut guess_lpc_order,
-        ) {
-            // If apply_apodization_ fails, try next apodization
-            continue;
-        }
-
-        let min_lpc_order;
-        if s.do_exhaustive_model_search {
-            min_lpc_order = 1;
-        } else {
-            min_lpc_order = guess_lpc_order;
-            max_lpc_order_this_apodization = guess_lpc_order;
-        }
-        for lpc_order in min_lpc_order..=max_lpc_order_this_apodization {
-            let lpc_residual_bits_per_sample =
-                lpc::compute_expected_bits_per_residual_sample(lpc_error[lpc_order as usize - 1], blocksize - lpc_order);
-            if lpc_residual_bits_per_sample >= f64::from(subframe_bps) {
-                continue; // don't even try
-            }
-            let (min_qlp_coeff_precision, max_qlp_coeff_precision);
-            if s.do_qlp_coeff_prec_search {
-                min_qlp_coeff_precision = MIN_QLP_COEFF_PRECISION;
-                // try to keep qlp coeff precision such that only 32-bit math is required for decode of <=16bps(+1bps for side channel) streams
-                if subframe_bps <= 17 {
-                    max_qlp_coeff_precision = (32 - subframe_bps - bitmath::ilog2(lpc_order))
-                        .min(MAX_QLP_COEFF_PRECISION)
-                        .max(min_qlp_coeff_precision);
-                } else {
-                    max_qlp_coeff_precision = MAX_QLP_COEFF_PRECISION;
-                }
-            } else {
-                min_qlp_coeff_precision = s.qlp_coeff_precision;
-                max_qlp_coeff_precision = s.qlp_coeff_precision;
-            }
-            for qlp_coeff_precision in min_qlp_coeff_precision..=max_qlp_coeff_precision {
-                let candidate = 1 - best_subframe;
-                let candidate_bits = evaluate_lpc_subframe(
-                    k,
-                    scratch,
-                    signal,
-                    &mut work.residual[candidate],
-                    lpc_order as usize - 1,
-                    blocksize,
-                    subframe_bps,
-                    lpc_order,
-                    qlp_coeff_precision,
-                    rice_parameter_limit,
-                    min_partition_order,
-                    max_partition_order,
-                    &mut work.subframe[candidate],
-                    &mut work.rice_parameters[candidate],
-                );
-                // if == 0, there was a problem quantizing the lpcoeffs
-                if candidate_bits > 0 && candidate_bits < best_bits {
-                    best_subframe = candidate;
-                    best_bits = candidate_bits;
-                }
-            }
+            s.rice_parameter_limit(),
+            max_partition_order,
+            &mut work.subframe[candidate],
+            &mut work.rice_parameters[candidate],
+            have_sums,
+        );
+        // if == 0, a residual doesn't fit
+        if candidate_bits > 0 && candidate_bits < best_bits {
+            best_subframe = candidate;
+            best_bits = candidate_bits;
         }
     }
 
+    scratch.tries = tries;
     work.best_subframe = best_subframe;
     work.best_bits = best_bits;
 }
 
-/// `apply_apodization_state_struct`: where the search over windows has got to in a subframe.
-struct ApplyApodizationState {
-    /// Index of the apodization.
-    a: usize,
-    /// For `subdivide_tukey`: the number of parts the block is divided into (1 for the whole).
-    b: u32,
-    /// For `subdivide_tukey`: twice the part number, plus one for the "everything but this
-    /// part" variant.
-    c: u32,
-    /// How many steps the search has made.
-    step: usize,
-    /// How many of the [`Shared::autocorrelation_tasks`] the search has used.
-    next_task: usize,
-    autoc_root: [f64; MAX_LPC_ORDER + 1],
-    autoc: [f64; MAX_LPC_ORDER + 1],
-}
-
-/// `set_next_subdivide_tukey`
-fn set_next_subdivide_tukey(parts: i32, apodizations: &mut usize, current_depth: &mut u32, current_part: &mut u32) {
-    // current_part is interleaved: even are partial, odd are punchout
-    if *current_depth == 2 {
-        // For depth 2, we only do partial, no punchout as that is almost redundant
-        if *current_part == 0 {
-            *current_part = 2;
-        } else {
-            // *current_path == 2
-            *current_part = 0;
-            *current_depth += 1;
-        }
-    } else if *current_part < (2 * *current_depth - 1) {
-        *current_part += 1;
-    } else {
-        // (*current_part) >= (2*(*current_depth)-1)
-        *current_part = 0;
-        *current_depth += 1;
-    }
-
-    // Now check if we are done with this SUBDIVIDE_TUKEY apodization
-    if *current_depth > parts as u32 {
-        *apodizations += 1;
-        *current_depth = 1;
-        *current_part = 0;
-    }
-}
-
-/// One step of the walk `apply_apodization_` makes through the windows: what the search does
-/// at a position, with the position moved on to the next.
-enum ApodizationStep {
-    /// The autocorrelation of this window (over the block or a part of it) is needed.
-    Autocorrelation(AutocorrelationTask),
-    /// The autocorrelation of the block less the part just done: the difference of two
-    /// already computed.
-    Punchout,
-    /// A part too small to window: nothing to try.
-    Skip,
-}
-
-/// The step at position (`a`, `b`, `c`) of the search for a block of `blocksize`, and the
-/// position after it. This is the control flow of `apply_apodization_`, shared by the search
-/// itself and by the list of the autocorrelations it will need.
-fn next_apodization_step(apodizations: &[Apodization], blocksize: u32, a: &mut usize, b: &mut u32, c: &mut u32) -> ApodizationStep {
-    let current_apodization = apodizations[*a];
-    if *b == 1 {
-        // window full subblock
-        let step = ApodizationStep::Autocorrelation(AutocorrelationTask { window: *a, parts: 1, part: 0 });
-        if let Apodization::SubdivideTukey { .. } = current_apodization {
-            *b += 1;
-        } else {
-            *a += 1;
-        }
-        step
-    } else {
-        let parts = match current_apodization {
-            Apodization::SubdivideTukey { parts, .. } => parts,
-            _ => 1,
-        };
-        // window part of subblock
-        let step = if blocksize / *b <= MAX_LPC_ORDER as u32 {
-            // intrinsics autocorrelation routines do not all handle cases in which lag might be
-            // larger than data_len, and some routines round lag up to the nearest multiple of 4
-            // As little gain is expected from using LPC on part of a signal as small as 32 samples
-            // and to enable widening this rounding up to larger values in the future, windowing
-            // parts smaller than or equal to FLAC__MAX_LPC_ORDER (which is 32) samples is not supported
-            ApodizationStep::Skip
-        } else if *c % 2 == 0 {
-            // on even c, evaluate the (c/2)th partial window of size blocksize/b
-            ApodizationStep::Autocorrelation(AutocorrelationTask { window: *a, parts: *b, part: *c / 2 })
-        } else {
-            // on uneven c, evaluate the root window (over the whole block) minus the previous partial window
-            // similar to tukey_punchout apodization but more efficient
-            ApodizationStep::Punchout
-        };
-        // Next function sets a, b and c appropriate for next iteration
-        set_next_subdivide_tukey(parts, a, b, c);
-        step
-    }
-}
-
-/// The autocorrelations the search over the windows needs for a block of `blocksize`, in the
-/// order it uses them. They depend on the settings and the block size only, not on the samples.
-pub fn autocorrelation_tasks(apodizations: &[Apodization], blocksize: u32) -> Vec<AutocorrelationTask> {
-    let mut tasks = Vec::new();
-    let (mut a, mut b, mut c) = (0usize, 1u32, 0u32);
-    while a < apodizations.len() {
-        if let ApodizationStep::Autocorrelation(task) = next_apodization_step(apodizations, blocksize, &mut a, &mut b, &mut c) {
-            tasks.push(task);
+/// The autocorrelation of a step, from those of the tasks: the first `max_order + 1` values count.
+fn autocorrelation_of(step: Step, tasks: &[[f64; MAX_LPC_ORDER + 1]], max_order: usize) -> [f64; MAX_LPC_ORDER + 1] {
+    let mut autoc = tasks[step.task];
+    if step.punchout {
+        // As in C, this stops one short: autoc[max_order] keeps the value of the part. That is what
+        // the reference encoder does, so it is what this does.
+        for (x, whole) in autoc[..max_order].iter_mut().zip(&tasks[0]) {
+            *x = whole - *x;
         }
     }
-    tasks
+    autoc
 }
 
 /// Windows the samples an autocorrelation task is about into `out` and returns how many
@@ -1230,12 +1164,12 @@ fn window_for_task(
     signal: Signal<'_>,
     out: &mut [f64],
 ) -> usize {
-    let window = &shared.window[task.window][..];
+    let window = &shared.window[..];
     let n = blocksize as usize;
     if task.parts == 1 {
         match signal {
             Signal::Narrow(signal) => (shared.k.lpc_window_data)(&signal[SIGNAL_PREFIX..], window, out, n),
-            Signal::Wide(signal) => lpc::window_data_wide(&signal[SIGNAL_PREFIX..], window, out, n),
+            Signal::Wide(signal) => lpc::window_data(&signal[SIGNAL_PREFIX..], window, out, n),
         }
         n
     } else {
@@ -1260,7 +1194,7 @@ fn window_for_task(
                 n,
                 part_size,
                 data_shift,
-                lpc::window_data_wide,
+                lpc::window_data,
             ),
         }
         (blocksize / task.parts) as usize
@@ -1283,8 +1217,7 @@ fn compute_autocorrelations(
     let s = &shared.s;
     let k = &shared.k;
     let tasks = &shared.autocorrelation_tasks[..];
-    let max_lpc_order = if s.max_lpc_order >= blocksize { blocksize - 1 } else { s.max_lpc_order };
-    let lag = max_lpc_order + 1;
+    let lag = s.lpc_order_for(blocksize) + 1;
     let Scratch { windowed_signal, autoc, .. } = scratch;
     for row in autoc.iter_mut() {
         if row.len() < tasks.len() {
@@ -1307,11 +1240,11 @@ fn compute_autocorrelations(
         let mut ahead: usize = tasks.iter().map(|&task| samples_of(task)).sum();
         let mut group = [(0usize, 0usize); 4];
         let mut from = 0;
-        while from < tasks.len().min(64) {
+        while from < tasks.len() {
             let like = tasks[from];
-            let same = tasks[from..].iter().take(64 - from).take_while(|t| (t.window, t.parts) == (like.window, like.parts)).count();
+            let same = tasks[from..].iter().take_while(|t| t.parts == like.parts).count();
             let len = samples_of(like);
-            let window = &shared.window[like.window][..n];
+            let window = &shared.window[..n];
             let window = if like.parts == 1 { [window, &[]] } else { [&window[..len / 2], &window[n - len / 2..]] };
             // The first `$count` of the group, 4 or 2.
             macro_rules! compute {
@@ -1365,7 +1298,7 @@ fn compute_autocorrelations(
     let mut waiting: Option<(usize, usize)> = None;
     for (t, &task) in tasks.iter().enumerate() {
         for (channel, &signal) in signals.iter().enumerate() {
-            if !wanted[channel] || (t < 64 && done[channel] >> t & 1 != 0) {
+            if !wanted[channel] || done[channel] >> t & 1 != 0 {
                 continue;
             }
             match (waiting.take(), k.lpc_compute_autocorrelation_pair) {
@@ -1393,9 +1326,8 @@ fn compute_autocorrelations(
     }
 }
 
-/// Goes through the windows as [`apply_apodization`] will for each of four channels, and leaves
-/// the predictors it will ask for in `scratch.predictors`. A step for which they can't be had
-/// this way is left as None.
+/// The predictors of all steps of the search over windows for four channels at once, into
+/// `scratch.predictors`. A step for which they can't be had this way is left as None.
 fn predictors_of_four(
     shared: &Shared,
     scratch: &mut Scratch,
@@ -1404,48 +1336,18 @@ fn predictors_of_four(
     four: lpc::CoefficientsFourFn,
 ) {
     let s = &shared.s;
-    if s.do_exhaustive_model_search {
-        return; // needs every order
-    }
-    let max_order = if s.max_lpc_order >= blocksize { blocksize - 1 } else { s.max_lpc_order } as usize;
-    let precision = if s.do_qlp_coeff_prec_search { MIN_QLP_COEFF_PRECISION } else { s.qlp_coeff_precision };
+    let max_order = s.lpc_order_for(blocksize) as usize;
     let lpc = &mut scratch.lpc_of_four;
     let mut errors = [[0.0; 4]; MAX_LPC_ORDER];
-    let mut root = [[0.0; MAX_LPC_ORDER + 1]; 4];
-    let mut autoc = root;
-    let (mut a, mut b, mut c, mut next_task) = (0, 1, 0, 0);
-    while a < s.apodizations.len() {
-        let whole_block = b == 1;
-        let is_subdivide_tukey = matches!(s.apodizations[a], Apodization::SubdivideTukey { .. });
-        match next_apodization_step(&s.apodizations, blocksize, &mut a, &mut b, &mut c) {
-            ApodizationStep::Autocorrelation(_) => {
-                for (autoc, rows) in autoc.iter_mut().zip(&scratch.autoc) {
-                    *autoc = rows[next_task];
-                }
-                next_task += 1;
-                if whole_block && is_subdivide_tukey {
-                    root = autoc;
-                }
-            }
-            ApodizationStep::Punchout => {
-                for (autoc, root) in autoc.iter_mut().zip(&root) {
-                    for (x, root) in autoc[..max_order].iter_mut().zip(root) {
-                        *x = root - *x;
-                    }
-                }
-            }
-            ApodizationStep::Skip => {
-                scratch.predictors.push(None);
-                continue;
-            }
-        }
+    for &step in &shared.steps {
+        let autoc = [0, 1, 2, 3].map(|channel| autocorrelation_of(step, &scratch.autoc[channel], max_order));
         let found = four(&autoc, max_order, lpc, &mut errors).then(|| {
             std::array::from_fn(|channel| {
                 let mut error = [0.0; MAX_LPC_ORDER];
                 for (error, errors) in error[..max_order].iter_mut().zip(&errors) {
                     *error = errors[channel];
                 }
-                let order = lpc::compute_best_order(&error, max_order as u32, blocksize, bps[channel] + precision);
+                let order = lpc::compute_best_order(&error, max_order as u32, blocksize, bps[channel] + s.qlp_coeff_precision);
                 let row = order as usize - 1;
                 let mut lp_coeff = [0.0; MAX_LPC_ORDER];
                 for (coefficient, x) in lp_coeff[..=row].iter_mut().zip(&lpc[row]) {
@@ -1458,81 +1360,6 @@ fn predictors_of_four(
     }
 }
 
-/// `apply_apodization_`: moves the search on to its next window, and computes the predictor
-/// coefficients of every order for it. False when this window gives nothing to try; the state
-/// has moved on to the next one either way.
-///
-/// C windows the block and computes the autocorrelation here. That has been done beforehand
-/// ([`compute_autocorrelations`]); this takes the result from row `slot` of the scratch.
-#[allow(clippy::too_many_arguments)]
-fn apply_apodization(
-    shared: &Shared,
-    scratch: &mut Scratch,
-    slot: usize,
-    state: &mut ApplyApodizationState,
-    blocksize: u32,
-    lpc_error: &mut [f64; MAX_LPC_ORDER],
-    max_lpc_order_this_apodization: &mut u32,
-    subframe_bps: u32,
-    guess_lpc_order: &mut u32,
-) -> bool {
-    let s = &shared.s;
-    let max_order = *max_lpc_order_this_apodization as usize;
-    let whole_block = state.b == 1;
-    let is_subdivide_tukey = matches!(s.apodizations[state.a], Apodization::SubdivideTukey { .. });
-
-    let step = state.step;
-    state.step += 1;
-    match next_apodization_step(&s.apodizations, blocksize, &mut state.a, &mut state.b, &mut state.c) {
-        ApodizationStep::Autocorrelation(task) => {
-            debug_assert_eq!(shared.autocorrelation_tasks[state.next_task], task);
-            // The kernel filled the first max_order + 1 values; nothing reads the others.
-            state.autoc = scratch.autoc[slot][state.next_task];
-            state.next_task += 1;
-            if whole_block && is_subdivide_tukey {
-                // C copies max_order values, not max_order + 1: autoc_root[max_order] is never set
-                // (and never read).
-                state.autoc_root[..max_order].copy_from_slice(&state.autoc[..max_order]);
-            }
-        }
-        ApodizationStep::Punchout => {
-            // As in C, this stops one short: autoc[max_order] keeps the value of the partial
-            // window. That is what the reference encoder does, so it is what this does.
-            for i in 0..max_order {
-                state.autoc[i] = state.autoc_root[i] - state.autoc[i];
-            }
-        }
-        ApodizationStep::Skip => return false,
-    }
-
-    if let Some(Some(found)) = scratch.predictors.get(step) {
-        let Predictor { order, error, lp_coeff } = found[slot];
-        // Nothing but the guessed order is asked for.
-        lpc_error[order as usize - 1] = error;
-        scratch.lp_coeff[order as usize - 1] = lp_coeff;
-        *guess_lpc_order = order;
-        return true;
-    }
-
-    if state.autoc[0] == 0.0 {
-        // Signal seems to be constant, so we can't do lp. Constant detection is probably disabled
-        return false;
-    }
-    lpc::compute_lp_coefficients(&state.autoc, max_lpc_order_this_apodization, &mut scratch.lp_coeff, lpc_error);
-    *guess_lpc_order = lpc::compute_best_order(
-        lpc_error,
-        *max_lpc_order_this_apodization,
-        blocksize,
-        subframe_bps
-            + if s.do_qlp_coeff_prec_search {
-                MIN_QLP_COEFF_PRECISION // have to guess; use the min possible size to avoid accidentally favoring lower orders
-            } else {
-                s.qlp_coeff_precision
-            },
-    );
-    true
-}
-
 /// `evaluate_constant_subframe_`
 fn evaluate_constant_subframe(signal: i64, subframe_bps: u32, subframe: &mut Subframe) -> u32 {
     subframe.kind = SubframeType::Constant;
@@ -1540,7 +1367,7 @@ fn evaluate_constant_subframe(signal: i64, subframe_bps: u32, subframe: &mut Sub
     SUBFRAME_ZERO_PAD_LEN + SUBFRAME_TYPE_LEN + SUBFRAME_WASTED_BITS_FLAG_LEN + subframe.wasted_bits + subframe_bps
 }
 
-/// `evaluate_fixed_subframe_`: computes the residual of a fixed predictor and the best Rice
+/// `evaluate_fixed_subframe_`: computes the residual of a fixed predictor, unless its sums are there already, and the best Rice
 /// partitioning for it, and returns the estimated size of the subframe in bits.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_fixed_subframe(
@@ -1552,26 +1379,29 @@ fn evaluate_fixed_subframe(
     subframe_bps: u32,
     order: u32,
     rice_parameter_limit: u32,
-    min_partition_order: u32,
     max_partition_order: u32,
     subframe: &mut Subframe,
     rice_parameters: &mut [u32],
     md5: Option<&mut Deferred<'_>>,
+    have_sums: bool,
 ) -> u32 {
     let residual_samples = blocksize - order;
     let at = SIGNAL_PREFIX + order as usize;
 
     match signal {
+        _ if have_sums => {
+            if let Some(later) = k.later {
+                (later.merge)(&mut scratch.abs_residual_partition_sums, 1 << max_partition_order);
+            }
+        }
         Signal::Narrow(signal) => {
             if let (Some(kernel), Some(md5), true) = (k.fixed_compute_residual_hashing, md5, subframe_bps + order <= 32) {
                 kernel(signal, at, residual_samples, order, residual, md5);
-            } else if subframe_bps + order <= 32 {
-                (k.fixed_compute_residual)(signal, at, residual_samples, order, residual);
             } else {
-                fixed::compute_residual_wide(signal, at, residual_samples, order, residual);
+                (k.fixed_compute_residual)(signal, at, residual_samples, order, residual);
             }
         }
-        Signal::Wide(signal) => fixed::compute_residual_wide_33bit(signal, at, residual_samples, order, residual),
+        Signal::Wide(signal) => fixed::compute_residual(signal, at, residual_samples, order, residual),
     }
 
     subframe.kind = SubframeType::Fixed;
@@ -1584,29 +1414,22 @@ fn evaluate_fixed_subframe(
         residual_samples,
         order,
         rice_parameter_limit,
-        min_partition_order,
         max_partition_order,
         subframe_bps,
         subframe,
         rice_parameters,
-        false,
+        have_sums,
     );
 
     subframe.order = order;
     set_warmup(subframe, signal, order);
 
-    let mut estimate = SUBFRAME_ZERO_PAD_LEN
+    let estimate = SUBFRAME_ZERO_PAD_LEN
         + SUBFRAME_TYPE_LEN
         + SUBFRAME_WASTED_BITS_FLAG_LEN
         + subframe.wasted_bits
         + (order * subframe_bps);
-    if residual_bits < u32::MAX - estimate {
-        // To make sure estimate doesn't overflow
-        estimate += residual_bits;
-    } else {
-        estimate = u32::MAX;
-    }
-    estimate
+    estimate.saturating_add(residual_bits)
 }
 
 fn set_warmup(subframe: &mut Subframe, signal: Signal<'_>, order: u32) {
@@ -1623,51 +1446,41 @@ fn set_warmup(subframe: &mut Subframe, signal: Signal<'_>, order: u32) {
     }
 }
 
-/// `evaluate_lpc_subframe_`: quantises the predictor of the given order (row `lp_coeff_row` of
-/// the scratch coefficients), computes its residual and the best Rice partitioning, and returns
-/// the estimated size of the subframe in bits, or 0 when this predictor cannot be used.
+/// The part of `evaluate_lpc_subframe_` that quantises a predictor of the given order. None if that can't be done.
+fn quantize(lp_coeff: &[f32; MAX_LPC_ORDER], order: u32, mut precision: u32, subframe_bps: u32) -> Option<Quantized> {
+    // try to keep qlp coeff precision such that only 32-bit math is required for decode of <=16bps(+1bps for side channel) streams
+    if subframe_bps <= 17 {
+        precision = precision.min(32 - subframe_bps - bitmath::ilog2(order));
+    }
+    // WATCHOUT: the size is important; some x86 intrinsic routines need more than lpc order elements
+    // (C leaves the unused entries uninitialised; they are never written to the stream.)
+    let mut q = Quantized { qlp_coeff: [0; MAX_LPC_ORDER], order, precision, shift: 0 };
+    (lpc::quantize_coefficients(lp_coeff, order, precision, &mut q.qlp_coeff, &mut q.shift) == 0).then_some(q)
+}
+
+/// `evaluate_lpc_subframe_` for a predictor that has been quantised: computes its residual, unless its sums are there already, and the best
+/// Rice partitioning, and returns the estimated size of the subframe in bits, or 0 when this predictor cannot be used.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_lpc_subframe(
     k: &Kernels,
     scratch: &mut Scratch,
     signal: Signal<'_>,
     residual: &mut [i32],
-    lp_coeff_row: usize,
+    q: &Quantized,
     blocksize: u32,
     subframe_bps: u32,
-    order: u32,
-    mut qlp_coeff_precision: u32,
     rice_parameter_limit: u32,
-    min_partition_order: u32,
     max_partition_order: u32,
     subframe: &mut Subframe,
     rice_parameters: &mut [u32],
+    mut have_sums: bool,
 ) -> u32 {
-    // WATCHOUT: the size is important; some x86 intrinsic routines need more than lpc order elements
-    // (C leaves the unused entries uninitialised; they are never written to the stream.)
-    let mut qlp_coeff = [0i32; MAX_LPC_ORDER];
-    let mut quantization = 0i32;
+    let Quantized { qlp_coeff, order, precision: qlp_coeff_precision, shift: quantization } = *q;
     let residual_samples = blocksize - order;
     let at = SIGNAL_PREFIX + order as usize;
 
-    // try to keep qlp coeff precision such that only 32-bit math is required for decode of <=16bps(+1bps for side channel) streams
-    if subframe_bps <= 17 {
-        qlp_coeff_precision = qlp_coeff_precision.min(32 - subframe_bps - bitmath::ilog2(order));
-    }
-
-    let ret = lpc::quantize_coefficients(
-        &scratch.lp_coeff[lp_coeff_row],
-        order,
-        qlp_coeff_precision,
-        &mut qlp_coeff,
-        &mut quantization,
-    );
-    if ret != 0 {
-        return 0; // this is a hack to indicate to the caller that we can't do lp at this order on this subframe
-    }
-
-    let mut have_sums = false;
     match signal {
+        _ if have_sums => {}
         Signal::Narrow(signal) => {
             let forms = &mut scratch.forms;
             if lpc::max_residual_bps(subframe_bps, &qlp_coeff, order, quantization) > 32 {
@@ -1700,7 +1513,7 @@ fn evaluate_lpc_subframe(
                         residual,
                         forms,
                         subframe_bps,
-                        min_partition_order.min(most)..=most,
+                        most,
                         &mut scratch.abs_residual_partition_sums,
                     );
                 }
@@ -1769,7 +1582,6 @@ fn evaluate_lpc_subframe(
         residual_samples,
         order,
         rice_parameter_limit,
-        min_partition_order,
         max_partition_order,
         subframe_bps,
         subframe,
@@ -1783,20 +1595,14 @@ fn evaluate_lpc_subframe(
     subframe.qlp_coeff = qlp_coeff;
     set_warmup(subframe, signal, order);
 
-    let mut estimate = SUBFRAME_ZERO_PAD_LEN
+    let estimate = SUBFRAME_ZERO_PAD_LEN
         + SUBFRAME_TYPE_LEN
         + SUBFRAME_WASTED_BITS_FLAG_LEN
         + subframe.wasted_bits
         + SUBFRAME_LPC_QLP_COEFF_PRECISION_LEN
         + SUBFRAME_LPC_QLP_SHIFT_LEN
         + (order * (qlp_coeff_precision + subframe_bps));
-    if residual_bits < u32::MAX - estimate {
-        // To make sure estimate doesn't overflow
-        estimate += residual_bits;
-    } else {
-        estimate = u32::MAX;
-    }
-    estimate
+    estimate.saturating_add(residual_bits)
 }
 
 /// `evaluate_verbatim_subframe_`
@@ -1821,7 +1627,6 @@ fn find_best_partition_order(
     residual_samples: u32,
     predictor_order: u32,
     rice_parameter_limit: u32,
-    mut min_partition_order: u32,
     mut max_partition_order: u32,
     bps: u32,
     subframe: &mut Subframe,
@@ -1836,7 +1641,6 @@ fn find_best_partition_order(
         blocksize,
         predictor_order,
     );
-    min_partition_order = min_partition_order.min(max_partition_order);
 
     if !have_sums {
         (k.precompute_partition_info_sums)(
@@ -1844,7 +1648,6 @@ fn find_best_partition_order(
             abs_residual_partition_sums,
             residual_samples,
             predictor_order,
-            min_partition_order,
             max_partition_order,
             bps,
         );
@@ -1853,10 +1656,9 @@ fn find_best_partition_order(
     let (best_residual_bits, best_parameters_index, best_partition_order) = {
         let (sums, parameters) = (abs_residual_partition_sums, &mut scratch.rice_extra);
         let (order, limit) = (predictor_order, rice_parameter_limit);
-        let (min, max) = (min_partition_order, max_partition_order);
         match k.set_partitioned_rice {
-            Some(kernel) => choose_partition_order(kernel, sums, residual_samples, order, limit, min, max, parameters),
-            None => choose_partition_order(set_partitioned_rice, sums, residual_samples, order, limit, min, max, parameters),
+            Some(kernel) => choose_partition_order(kernel, sums, residual_samples, order, limit, max_partition_order, parameters),
+            None => choose_partition_order(set_partitioned_rice, sums, residual_samples, order, limit, max_partition_order, parameters),
         }
     };
 
@@ -1880,7 +1682,7 @@ fn find_best_partition_order(
 
 /// The loop of `find_best_partition_order_`: from the sums of [`precompute_partition_info_sums`]
 /// it works out the Rice parameters and the estimated bits of every partition order from
-/// `max_partition_order` down to `min_partition_order`. Returns the fewest bits, which of the
+/// `max_partition_order` down to 0. Returns the fewest bits, which of the
 /// two `parameters` buffers holds the parameters that give them, and the partition order.
 ///
 /// `set_partitioned_rice` is the portable routine or a kernel in its place.
@@ -1891,7 +1693,6 @@ fn choose_partition_order(
     residual_samples: u32,
     predictor_order: u32,
     rice_parameter_limit: u32,
-    min_partition_order: u32,
     max_partition_order: u32,
     parameters: &mut [Vec<u32>; 2],
 ) -> (u32, usize, u32) {
@@ -1899,15 +1700,14 @@ fn choose_partition_order(
     let mut best_parameters_index = 0usize;
     let mut best_partition_order = 0u32;
     let mut sum = 0usize;
-    let mut partition_order = max_partition_order as i32;
-    while partition_order >= min_partition_order as i32 {
+    for partition_order in (0..=max_partition_order).rev() {
         let mut residual_bits = 0u32;
         if !set_partitioned_rice(
             &abs_residual_partition_sums[sum..],
             residual_samples,
             predictor_order,
             rice_parameter_limit,
-            partition_order as u32,
+            partition_order,
             &mut parameters[1 - best_parameters_index],
             &mut residual_bits,
         ) {
@@ -1917,61 +1717,41 @@ fn choose_partition_order(
         if best_residual_bits == 0 || residual_bits < best_residual_bits {
             best_residual_bits = residual_bits;
             best_parameters_index = 1 - best_parameters_index;
-            best_partition_order = partition_order as u32;
+            best_partition_order = partition_order;
         }
-        partition_order -= 1;
     }
     (best_residual_bits, best_parameters_index, best_partition_order)
 }
 
+/// Whether the sums over partitions of so many samples are made in 32 bits.
+/// WATCHOUT: "bps + FLAC__MAX_EXTRA_RESIDUAL_BPS" is the maximum assumed size of the average residual magnitude
+#[inline(always)]
+pub fn sums_wrap(bps: u32, partition_samples: u32) -> bool {
+    bps + MAX_EXTRA_RESIDUAL_BPS < 32 - bitmath::ilog2(partition_samples)
+}
+
 /// `precompute_partition_info_sums_`: the sum of the magnitudes of the residual in every
-/// partition, for each partition order from `max_partition_order` down to
-/// `min_partition_order`, laid out one order after the other. The sums of a lower order are
-/// built from pairs of the order above.
+/// partition, for each partition order from `max_partition_order` down to 0, laid out one order
+/// after the other. The sums of a lower order are built from pairs of the order above.
+#[inline(always)]
 pub fn precompute_partition_info_sums(
     residual: &[i32],
     abs_residual_partition_sums: &mut [u64],
     residual_samples: u32,
     predictor_order: u32,
-    min_partition_order: u32,
-    max_partition_order: u32,
-    bps: u32,
-) {
-    precompute_partition_info_sums_inline(
-        residual,
-        abs_residual_partition_sums,
-        residual_samples,
-        predictor_order,
-        min_partition_order,
-        max_partition_order,
-        bps,
-    )
-}
-
-/// The body of [`precompute_partition_info_sums`], for the copies compiled for newer
-/// processors.
-#[inline(always)]
-pub fn precompute_partition_info_sums_inline(
-    residual: &[i32],
-    abs_residual_partition_sums: &mut [u64],
-    residual_samples: u32,
-    predictor_order: u32,
-    min_partition_order: u32,
     max_partition_order: u32,
     bps: u32,
 ) {
     let default_partition_samples = (residual_samples + predictor_order) >> max_partition_order;
-    let mut partitions = 1usize << max_partition_order;
+    let partitions = 1usize << max_partition_order;
 
     // first do max_partition_order
     {
-        let threshold = 32 - bitmath::ilog2(default_partition_samples);
         let mut residual_sample = 0usize;
         // end = (uint32_t)(-(int)predictor_order), then += default_partition_samples
         let mut end = (default_partition_samples - predictor_order) as usize;
         let step = default_partition_samples as usize;
-        // WATCHOUT: "bps + FLAC__MAX_EXTRA_RESIDUAL_BPS" is the maximum assumed size of the average residual magnitude
-        if bps + MAX_EXTRA_RESIDUAL_BPS < threshold {
+        if sums_wrap(bps, default_partition_samples) {
             for sum in abs_residual_partition_sums[..partitions].iter_mut() {
                 let mut abs_residual_partition_sum = 0u32;
                 for &r in &residual[residual_sample..end] {
@@ -1998,21 +1778,19 @@ pub fn precompute_partition_info_sums_inline(
         }
     }
 
-    // now merge partitions for lower orders
-    {
-        let mut from_partition = 0usize;
-        let mut to_partition = partitions;
-        let mut partition_order = max_partition_order as i32 - 1;
-        while partition_order >= min_partition_order as i32 {
-            partitions >>= 1;
-            for _ in 0..partitions {
-                abs_residual_partition_sums[to_partition] = abs_residual_partition_sums[from_partition]
-                    .wrapping_add(abs_residual_partition_sums[from_partition + 1]);
-                to_partition += 1;
-                from_partition += 2;
-            }
-            partition_order -= 1;
+    merge_sums(abs_residual_partition_sums, partitions);
+}
+
+/// The sums of every lower partition order after those of the largest, which has `partitions`.
+#[inline(always)]
+pub fn merge_sums(mut sums: &mut [u64], mut partitions: usize) {
+    while partitions > 1 {
+        let (above, below) = sums.split_at_mut(partitions);
+        partitions /= 2;
+        for (sum, pair) in below[..partitions].iter_mut().zip(above.as_chunks::<2>().0) {
+            *sum = pair[0].wrapping_add(pair[1]);
         }
+        sums = below;
     }
 }
 
@@ -2185,23 +1963,17 @@ mod tests {
     }
 
     #[test]
-    fn autocorrelation_task_lists() {
-        use Apodization::{SubdivideTukey, Tukey};
-        let task = |window, parts, part| AutocorrelationTask { window, parts, part };
-        // one window over the block for each plain apodization
-        assert_eq!(autocorrelation_tasks(&[Tukey { p: 0.5 }, Apodization::Hann], 4096), [task(0, 1, 0), task(1, 1, 0)]);
-        // subdivide_tukey(3): the block, its halves, its thirds (the punchouts are differences)
-        let level8 = [SubdivideTukey { p: 0.5 / 3.0, parts: 3 }];
-        assert_eq!(
-            autocorrelation_tasks(&level8, 4096),
-            [task(0, 1, 0), task(0, 2, 0), task(0, 2, 1), task(0, 3, 0), task(0, 3, 1), task(0, 3, 2)]
-        );
+    fn windows_in_order() {
+        let task = |parts, part| AutocorrelationTask { parts, part };
+        let plain = |task| Step { task, punchout: false };
+        let without = |task| Step { task, punchout: true };
+        assert_eq!(windows(1, 4096), (vec![task(1, 0)], vec![plain(0)]));
+        let (tasks, steps) = windows(3, 4096);
+        assert_eq!(tasks, [task(1, 0), task(2, 0), task(2, 1), task(3, 0), task(3, 1), task(3, 2)]);
+        assert_eq!(steps, [plain(0), plain(1), plain(2), plain(3), without(3), plain(4), without(4), plain(5), without(5)]);
         // parts of 32 samples or fewer are not windowed
-        assert_eq!(autocorrelation_tasks(&level8, 96), [task(0, 1, 0), task(0, 2, 0), task(0, 2, 1)]);
-        assert_eq!(autocorrelation_tasks(&level8, 64), [task(0, 1, 0)]);
-        // and the next apodization follows on
-        assert_eq!(autocorrelation_tasks(&[level8[0], Tukey { p: 0.5 }], 64), [task(0, 1, 0), task(1, 1, 0)]);
-        assert!(autocorrelation_tasks(&[], 4096).is_empty());
+        assert_eq!(windows(3, 96), (vec![task(1, 0), task(2, 0), task(2, 1)], vec![plain(0), plain(1), plain(2)]));
+        assert_eq!(windows(3, 64), (vec![task(1, 0)], vec![plain(0)]));
     }
 
     #[test]
@@ -2247,17 +2019,12 @@ mod tests {
         // 16 samples, predictor order 2: 14 residuals, partitions of 4 at order 2 (the first has 2)
         let residual: Vec<i32> = (1..=14).map(|v| if v % 2 == 0 { -v } else { v }).collect();
         let mut sums = vec![0u64; 32];
-        precompute_partition_info_sums(&residual, &mut sums, 14, 2, 0, 2, 16);
+        precompute_partition_info_sums(&residual, &mut sums, 14, 2, 2, 16);
         assert_eq!(&sums[..7], &[3, 3 + 4 + 5 + 6, 7 + 8 + 9 + 10, 11 + 12 + 13 + 14, 21, 84, 105]);
         // the 64-bit path gives the same
         let mut sums64 = vec![0u64; 32];
-        precompute_partition_info_sums(&residual, &mut sums64, 14, 2, 0, 2, 32);
+        precompute_partition_info_sums(&residual, &mut sums64, 14, 2, 2, 32);
         assert_eq!(sums, sums64);
-        // only the orders asked for are merged
-        let mut partial = vec![u64::MAX; 32];
-        precompute_partition_info_sums(&residual, &mut partial, 14, 2, 1, 2, 16);
-        assert_eq!(&partial[..6], &[3, 18, 34, 50, 21, 84]);
-        assert_eq!(partial[6], u64::MAX);
     }
 
     #[test]
@@ -2280,19 +2047,5 @@ mod tests {
         assert_eq!(parameters[0], 30);
         // an empty first partition
         assert!(!set_partitioned_rice(&[0; 4], 12, 4, 15, 2, &mut parameters, &mut bits));
-    }
-
-    #[test]
-    fn subdivide_tukey_order() {
-        // parts = 3: the whole block, then halves (partial only), then thirds (partial and
-        // punchout of each)
-        let (mut a, mut b, mut c) = (0usize, 2u32, 0u32);
-        let mut seen = Vec::new();
-        while a == 0 {
-            seen.push((b, c));
-            set_next_subdivide_tukey(3, &mut a, &mut b, &mut c);
-        }
-        assert_eq!(seen, [(2, 0), (2, 2), (3, 0), (3, 1), (3, 2), (3, 3), (3, 4), (3, 5)]);
-        assert_eq!((a, b, c), (1, 1, 0));
     }
 }

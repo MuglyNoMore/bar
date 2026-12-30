@@ -5,8 +5,10 @@
 //! contact; without the contact it answers "busy" (503) to everything.
 
 use crate::titlefmt::Fields;
+use crate::track::leading_number;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -86,6 +88,11 @@ impl Release {
         self.media.iter().map(|m| m.tracks.len()).sum()
     }
 
+    /// Its tracks in order, each as (medium, track on it).
+    fn places(&self) -> Vec<(usize, usize)> {
+        self.media.iter().enumerate().flat_map(|(m, med)| (0..med.tracks.len()).map(move |t| (m, t))).collect()
+    }
+
     /// "2×CD", "Hybrid SACD", "CD + DVD-Video".
     pub fn format(&self) -> String {
         format_of(self.media.iter().map(|m| m.format.as_str()))
@@ -115,37 +122,54 @@ fn user_agent() -> Result<String> {
 }
 
 /// Percent-encode a query value.
-fn encode(text: &str) -> String {
-    let mut out = String::new();
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+pub(crate) fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
 }
 
-/// GET a URL with the system's curl (following redirects): the HTTP status and the body.
-/// curl rather than a Rust HTTP client keeps a TLS stack out of the binary.
-fn fetch(url: &str, ua: &str, accept: &str) -> Result<(u16, Vec<u8>)> {
-    let out = crate::config::tool("curl")
-        .args(["-sS", "-L", "--max-time", "30", "--max-filesize", "67108864", "-w", "\n%{http_code}"])
-        .args(["-A", ua, "-H", &format!("Accept: {accept}"), "--", url])
-        .output()
-        .context("could not run curl")?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("curl: "));
-    }
-    let mut body = out.stdout;
+/// The system's curl, to GET a URL (following redirects). It rather than a Rust HTTP client keeps a TLS stack out of the binary.
+pub(crate) fn curl(ua: &str) -> Command {
+    let mut curl = crate::config::tool("curl");
+    curl.args(["-sS", "-L", "--max-time", "30", "--max-filesize", "67108864", "-w", "\n%{http_code}", "-A", ua]);
+    curl
+}
+
+/// The HTTP status and the body in what it gave.
+pub(crate) fn answer(mut body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
     let cut = body.iter().rposition(|&b| b == b'\n').context("curl sent no status")?;
     let status = std::str::from_utf8(&body[cut + 1..]).ok().and_then(|s| s.trim().parse().ok()).context("curl sent no status")?;
     body.truncate(cut);
     Ok((status, body))
 }
 
-/// When the last MusicBrainz request went out, to keep to one a second across threads.
+/// Wait until 1.1 s after the request before, which `last` has the time of: across threads.
+pub(crate) fn wait_turn(last: &Mutex<Option<Instant>>) {
+    let mut last = last.lock().unwrap();
+    if let Some(t) = *last {
+        std::thread::sleep(Duration::from_millis(1100).saturating_sub(t.elapsed()));
+    }
+    *last = Some(Instant::now());
+}
+
+/// A cover with its file extension.
+pub(crate) fn cover(data: Vec<u8>) -> Result<Option<(Vec<u8>, &'static str)>> {
+    match data {
+        d if d.starts_with(b"\x89PNG") => Ok(Some((d, "png"))),
+        d if d.starts_with(&[0xff, 0xd8]) => Ok(Some((d, "jpg"))),
+        _ => Err(anyhow!("the cover is neither JPEG nor PNG")),
+    }
+}
+
+fn fetch(url: &str, ua: &str, accept: &str) -> Result<(u16, Vec<u8>)> {
+    let out = curl(ua).args(["-H", &format!("Accept: {accept}"), "--", url]).output().context("could not run curl")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("curl: "));
+    }
+    answer(out.stdout)
+}
+
+/// When the last request to MusicBrainz went out.
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// GET a MusicBrainz web-service URL as JSON, keeping to the rate limit and retrying while the
@@ -157,14 +181,7 @@ fn get(path: &str, query: &[(&str, &str)]) -> Result<Value> {
         url.push_str(&format!("&{k}={}", encode(v)));
     }
     for attempt in 0..5 {
-        {
-            let mut last = LAST.lock().unwrap();
-            if let Some(t) = *last {
-                let wait = Duration::from_millis(1100).saturating_sub(t.elapsed());
-                std::thread::sleep(wait);
-            }
-            *last = Some(Instant::now());
-        }
+        wait_turn(&LAST);
         let (status, body) = fetch(&url, &ua, "application/json").context("could not reach MusicBrainz")?;
         let body = String::from_utf8_lossy(&body);
         match status {
@@ -187,11 +204,15 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
+pub(crate) fn list(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
 /// An artist credit as one string ("A feat. B"), and its artists' ids.
 fn credit(v: &Value) -> (String, Vec<String>) {
     let mut name = String::new();
     let mut ids = Vec::new();
-    for c in v.as_array().into_iter().flatten() {
+    for c in list(v) {
         name.push_str(c["name"].as_str().or(c["artist"]["name"].as_str()).unwrap_or_default());
         name.push_str(c["joinphrase"].as_str().unwrap_or_default());
         if let Some(id) = c["artist"]["id"].as_str() {
@@ -203,7 +224,7 @@ fn credit(v: &Value) -> (String, Vec<String>) {
 
 /// First label and catalogue number.
 fn label_info(v: &Value) -> (String, String) {
-    let infos = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    let infos = list(v);
     let label = infos.iter().find_map(|i| i["label"]["name"].as_str()).unwrap_or_default().to_string();
     let catno = infos.iter().find_map(|i| i["catalog-number"].as_str()).unwrap_or_default().to_string();
     (label, catno)
@@ -224,7 +245,7 @@ fn format_of<'a>(formats: impl Iterator<Item = &'a str>) -> String {
 
 fn parse_candidate(r: &Value) -> Candidate {
     let (label, catno) = label_info(&r["label-info"]);
-    let media = r["media"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let media = list(&r["media"]);
     Candidate {
         id: s(&r["id"]),
         title: s(&r["title"]),
@@ -242,19 +263,15 @@ fn parse_candidate(r: &Value) -> Candidate {
 fn parse_release(r: &Value) -> Release {
     let (artist, artist_ids) = credit(&r["artist-credit"]);
     let (label, catno) = label_info(&r["label-info"]);
-    let media = r["media"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let media = list(&r["media"])
+        .iter()
         .enumerate()
         .map(|(i, m)| Medium {
             position: m["position"].as_u64().map(|p| p as u32).unwrap_or(i as u32 + 1),
             format: s(&m["format"]),
             title: s(&m["title"]),
-            tracks: m["tracks"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            tracks: list(&m["tracks"])
+                .iter()
                 .enumerate()
                 .map(|(j, t)| {
                     // A track's own credit, else its recording's, else the release's.
@@ -323,7 +340,7 @@ pub fn search(artist: &str, album: &str, tracks: usize) -> Result<Vec<Candidate>
     if !artist.is_empty() {
         q.push_str(&format!(" AND artist:{}", phrase(artist)));
     }
-    let parse = |v: Value| v["releases"].as_array().into_iter().flatten().map(parse_candidate).collect::<Vec<_>>();
+    let parse = |v: Value| list(&v["releases"]).iter().map(parse_candidate).collect::<Vec<_>>();
     let mut out = Vec::new();
     if tracks > 0 {
         let fitting = format!("{q} AND (tracks:{tracks} OR tracksmedium:{tracks})");
@@ -365,16 +382,7 @@ pub fn front_cover(id: &str) -> Result<Option<(Vec<u8>, &'static str)>> {
         let url = format!("https://coverartarchive.org/release/{id}/{size}");
         let (status, data) = fetch(&url, &ua, "image/*").context("could not reach the Cover Art Archive")?;
         match status {
-            200 => {
-                let ext = if data.starts_with(b"\x89PNG") {
-                    "png"
-                } else if data.starts_with(&[0xff, 0xd8]) {
-                    "jpg"
-                } else {
-                    return Err(anyhow!("the cover is neither JPEG nor PNG"));
-                };
-                return Ok(Some((data, ext)));
-            }
+            200 => return cover(data),
             404 => continue,
             st => bail!("the Cover Art Archive answered {st}"),
         }
@@ -403,14 +411,9 @@ pub struct Mapping {
     pub score: f64,
 }
 
-fn num(text: &str) -> Option<u32> {
-    let digits: String = text.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
-
 impl FileInfo {
     pub fn new(disc: &str, track: &str, title: &str, duration: f64) -> Self {
-        FileInfo { disc: num(disc), track: num(track), words: words(title), duration }
+        FileInfo { disc: leading_number(disc), track: leading_number(track), words: words(title), duration }
     }
 }
 
@@ -497,7 +500,7 @@ fn scored(files: &[FileInfo], r: &Release, pairs: Vec<Option<(usize, usize)>>) -
 ///   from the first track.
 pub fn map(files: &[FileInfo], r: &Release) -> Mapping {
     let n = files.len();
-    let all: Vec<(usize, usize)> = r.media.iter().enumerate().flat_map(|(m, med)| (0..med.tracks.len()).map(move |t| (m, t))).collect();
+    let all = r.places();
     if n == all.len() {
         return scored(files, r, all.into_iter().map(Some).collect());
     }
@@ -524,14 +527,14 @@ pub fn map(files: &[FileInfo], r: &Release) -> Mapping {
 /// numbers each file's song from 0, so that several versions of one song get the same track.
 /// For discs whose tracks have no real titles and that have more or fewer than the release.
 pub fn in_order(files: &[FileInfo], songs: &[usize], r: &Release, file: usize, track: usize) -> Mapping {
-    let all: Vec<(usize, usize)> = r.media.iter().enumerate().flat_map(|(m, med)| (0..med.tracks.len()).map(move |t| (m, t))).collect();
+    let all = r.places();
     let first = songs.get(file).copied().unwrap_or(0);
     let pairs = songs.iter().map(|s| s.checked_sub(first).and_then(|i| all.get(i + track).copied())).collect();
     scored(files, r, pairs)
 }
 
 /// Could this release hold `n` files: as many tracks in all, or on one medium?
-pub fn fits(c: &Candidate, n: usize) -> bool {
+fn fits(c: &Candidate, n: usize) -> bool {
     c.media.iter().sum::<usize>() == n || c.media.contains(&n)
 }
 

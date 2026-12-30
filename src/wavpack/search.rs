@@ -16,8 +16,8 @@ pub(super) struct Search {
 }
 /// About how many 256ths of a bit the residuals take: `u64::MAX` if one is of `limit` or more.
 pub(super) fn cost(data: &[Frame], n: usize, limit: u32) -> u64 {
-    fn sum(samples: impl Iterator<Item = i32>, limit: u32) -> u64 {
-        let mut bits = 0;
+    fn sum(samples: impl Iterator<Item = i32>, limit: u32, before: u64) -> u64 {
+        let mut bits = before;
         for x in samples {
             let size = log(x.unsigned_abs());
             if size >= limit {
@@ -27,10 +27,21 @@ pub(super) fn cost(data: &[Frame], n: usize, limit: u32) -> u64 {
         }
         bits
     }
+    let (mut before, mut data) = (0, data);
+    #[cfg(target_arch = "x86_64")]
+    if limit < 1 << 15 && data.len() < 1 << 20 && super::x86::avx2() {
+        let cost = if n == 2 { super::x86::samples::cost::<2> } else { super::x86::samples::cost::<1> };
+        // SAFETY: the processor has what it takes.
+        let (some, done) = unsafe { cost(data, limit) };
+        if some == u64::MAX {
+            return some;
+        }
+        (before, data) = (some, &data[done..]);
+    }
     if n == 2 {
-        sum(data.as_flattened().iter().copied(), limit)
+        sum(data.as_flattened().iter().copied(), limit, before)
     } else {
-        sum(data.iter().map(|v| v[0]), limit)
+        sum(data.iter().map(|v| v[0]), limit, before)
     }
 }
 fn overhead(n: usize, term: i32, count: usize, hybrid: bool) -> u64 {
@@ -42,10 +53,7 @@ fn overhead(n: usize, term: i32, count: usize, hybrid: bool) -> u64 {
 fn transform(data: &[Frame], joint: bool) -> Vec<Frame> {
     let mut out = data.to_vec();
     if joint {
-        for x in &mut out {
-            x[0] -= x[1];
-            x[1] += x[0] >> 1;
-        }
+        super::encode::side(&mut out);
     }
     out
 }

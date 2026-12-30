@@ -15,6 +15,10 @@ pub struct DeviceOut {
     perm: Option<Vec<Option<usize>>>,
     buf: Vec<u8>,
     can_pause: bool,
+    /// What the device may still hold, and what it held when it was paused though it can't: that is
+    /// thrown away then, and played again when it goes on.
+    written: crate::written::Written,
+    again: Vec<u8>,
 }
 
 fn position(av: i32) -> ChmapPosition {
@@ -46,12 +50,18 @@ impl DeviceOut {
     pub fn open(device: &str, fmt: &PcmFormat, buffer_ms: u32) -> Result<Self> {
         let name = if fmt.spdif.is_some() { non_audio_device(device, fmt.rate)? } else { device.to_string() };
         let pcm = PCM::new(&name, Direction::Playback, false).with_context(|| format!("open ALSA device {name}"))?;
-        let (sample_format, can_pause) = {
+        // The speakers of the device's channels, which are more than the source's where it doesn't take so many.
+        let (mut speakers, mut perm) = (fmt.chmap.clone(), None);
+        let (sample_format, can_pause, buffer) = {
             let hwp = HwParams::any(&pcm)?;
             hwp.set_rate_resample(false)?;
             hwp.set_access(Access::RWInterleaved)?;
-            hwp.set_channels(fmt.channels as u32)
-                .map_err(|_| anyhow!("{device} does not accept {} channels", fmt.channels))?;
+            if hwp.set_channels(fmt.channels as u32).is_err() {
+                let takes = |n: usize| fmt.spdif.is_none() && hwp.set_channels(n as u32).is_ok();
+                let (ids, map) = crate::speakers::padded(&fmt.chmap, fmt.channels as usize, takes)
+                    .ok_or_else(|| anyhow!("{device} does not accept {} channels", fmt.channels))?;
+                (speakers, perm) = (ids, Some(map));
+            }
             hwp.set_rate(fmt.rate, ValueOr::Nearest)
                 .map_err(|_| anyhow!("{device} does not accept {} Hz", fmt.rate))?;
             // Every candidate carries all valid bits, so each choice is lossless, except the last
@@ -73,15 +83,20 @@ impl DeviceOut {
             if got != fmt.rate {
                 return Err(anyhow!("{device} gave {got} Hz instead of {} Hz", fmt.rate));
             }
-            (sf, hwp.can_pause())
+            (sf, hwp.can_pause(), hwp.get_buffer_size()?)
         };
 
         // Channel order: ask the device to adopt ours; otherwise permute to its map.
-        let want: Vec<ChmapPosition> = fmt.chmap.iter().map(|c| position(*c)).collect();
-        let mut perm = None;
+        let mut want: Vec<ChmapPosition> = speakers.iter().map(|c| position(*c)).collect();
+        if let Some(map) = &perm {
+            // One that is silent and has no speaker isn't an unknown one.
+            for (w, _) in want.iter_mut().zip(map).filter(|(w, m)| **w == ChmapPosition::Unknown && m.is_none()) {
+                *w = ChmapPosition::NA;
+            }
+        }
         // Channels that name no speaker go out in the order they have.
         let named = !want.contains(&ChmapPosition::Unknown);
-        if fmt.channels > 2 && fmt.spdif.is_none() && named && pcm.set_chmap(&Chmap::from(&want[..])).is_err() {
+        if want.len() > 2 && fmt.spdif.is_none() && named && pcm.set_chmap(&Chmap::from(&want[..])).is_err() {
             if let Ok(dev) = pcm.get_chmap() {
                 let dev: Vec<ChmapPosition> = (&dev).into();
                 // Speakers above aren't to be left out, nor to be mistaken for others.
@@ -103,12 +118,23 @@ impl DeviceOut {
                     })
                     .collect();
                 if map.len() == want.len() && !map.iter().enumerate().all(|(i, m)| *m == Some(i)) {
-                    perm = Some(map);
+                    // From the speakers wanted to the source's channels.
+                    perm = Some(match perm {
+                        Some(p) => map.into_iter().map(|m| m.and_then(|i| p[i])).collect(),
+                        None => map,
+                    });
                 }
             }
         }
         pcm.prepare()?;
-        Ok(DeviceOut { pcm, fmt: fmt.clone(), sample_format, perm, buf: Vec::new(), can_pause })
+        let sample = match sample_format {
+            Format::S16LE => 2,
+            Format::S243LE => 3,
+            _ => 4,
+        };
+        let frame = sample * perm.as_ref().map_or(fmt.channels as usize, Vec::len);
+        let written = crate::written::Written::new(frame, buffer.max(0) as usize);
+        Ok(DeviceOut { pcm, fmt: fmt.clone(), sample_format, perm, buf: Vec::new(), can_pause, written, again: Vec::new() })
     }
 
     pub fn write(&mut self, samples: &[i32]) -> Result<()> {
@@ -132,12 +158,20 @@ impl DeviceOut {
                 }
             }
         }
-        let frame_bytes = self.buf.len() / (samples.len() / ch).max(1);
+        let buf = std::mem::take(&mut self.buf);
+        let result = self.put(&buf);
+        self.buf = buf;
+        result
+    }
+
+    /// Packed samples for the device.
+    fn put(&mut self, bytes: &[u8]) -> Result<()> {
+        self.written.add(bytes);
         let io = self.pcm.io_bytes();
         let mut off = 0;
-        while off < self.buf.len() {
-            match io.writei(&self.buf[off..]) {
-                Ok(frames) => off += frames * frame_bytes,
+        while off < bytes.len() {
+            match io.writei(&bytes[off..]) {
+                Ok(frames) => off += frames * self.written.frame,
                 Err(e) => self.pcm.try_recover(e, true)?,
             }
         }
@@ -146,7 +180,8 @@ impl DeviceOut {
 
     /// Seconds of audio queued in the device and not yet heard.
     pub fn delay_secs(&self) -> f64 {
-        self.pcm.delay().map(|d| d.max(0) as f64 / self.fmt.rate as f64).unwrap_or(0.0)
+        let queued = if self.again.is_empty() { self.pcm.delay().map_or(0, |d| d.max(0) as usize) } else { self.again.len() / self.written.frame };
+        queued as f64 / self.fmt.rate as f64
     }
 
     pub fn pause(&mut self, on: bool) {
@@ -154,20 +189,31 @@ impl DeviceOut {
             return;
         }
         if on {
+            if self.again.is_empty() {
+                let queued = self.pcm.delay().map_or(0, |d| d.max(0) as usize);
+                self.again = self.written.last(queued);
+            }
             let _ = self.pcm.drop();
+            self.written.clear();
         } else {
             let _ = self.pcm.prepare();
+            let again = std::mem::take(&mut self.again);
+            let _ = self.put(&again);
         }
     }
 
     /// Discard queued audio (seek, stop, manual track change).
     pub fn flush(&mut self) {
+        self.written.clear();
+        self.again.clear();
         let _ = self.pcm.drop();
         let _ = self.pcm.prepare();
     }
 
     /// Play out queued audio (end of playlist, format change).
     pub fn drain(&mut self) {
+        self.written.clear();
+        self.again.clear();
         let _ = self.pcm.drain();
     }
 }

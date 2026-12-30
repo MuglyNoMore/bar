@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -124,14 +123,15 @@ fun TvScreen(
         remote.playlists.getOrNull(at + step)?.let { remote.select(it.id) }
     }
     fun play(i: Int) {
-        val pl = remote.selected ?: return
+        val pl = remote.listed ?: return
         val s = remote.status
         // On the track that plays: a pause.
-        if (s != null && s.state != "stopped" && s.playlist == pl && remote.tracks.getOrNull(i)?.id == s.track?.id) remote.act { it.pause() }
+        if (s != null && s.state != "stopped" && s.playlist == pl && remote.tracks.getOrNull(i)?.id == s.track?.id) remote.act { it.pause(s.state == "playing") }
         else if (i in remote.tracks.indices) remote.act { it.play(pl, i) }
     }
     fun toggle() {
-        if (!stopped) remote.act { it.pause() } else play(now())
+        val playing = status?.state == "playing"
+        if (!stopped) remote.act { it.pause(playing) } else play(now())
     }
     fun ask(question: String, action: () -> Unit) {
         menu = question to listOf(Choice("No") {}, Choice("Yes", choose = action))
@@ -146,6 +146,7 @@ fun TvScreen(
     fun openMenu() {
         val t = remote.tracks.getOrNull(now())
         val pl = remote.selected
+        val from = remote.listed
         val name = remote.playlists.firstOrNull { it.id == pl }?.name ?: ""
         menu = (t?.title ?: name) to listOfNotNull(
             if (!stopped) Choice("Playing controls") { toBar = true } else null,
@@ -156,8 +157,8 @@ fun TvScreen(
             if (status?.gain != null) Choice("ReplayGain: ${gainModes.find { it.first == status.gain }?.second}…") {
                 menu = "ReplayGain, on the System output" to gainModes.map { (key, label, _) -> Choice(label, status.gain == key) { remote.act { it.gain(key) } } }
             } else null,
-            if (t != null && pl != null) Choice("Remove this track") {
-                ask("Remove \"${t.title}\" from the playlist?") { remote.act { it.remove(pl, listOf(t.id)) } }
+            if (t != null && from != null) Choice("Remove this track") {
+                ask("Remove \"${t.title}\" from the playlist?") { remote.act { it.remove(from, listOf(t.id)) } }
             } else null,
             Choice("New playlist…") { naming = 1 },
             if (pl != null) Choice("Rename playlist…") { naming = 2 } else null,
@@ -203,12 +204,12 @@ fun TvScreen(
             val k = e.nativeKeyEvent
             val does: (() -> Unit)? = when (k.keyCode) {
                 KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> { { toggle() } }
-                KeyEvent.KEYCODE_MEDIA_PLAY -> { { if (status?.state != "playing") toggle() } }
-                KeyEvent.KEYCODE_MEDIA_PAUSE -> { { if (status?.state == "playing") toggle() } }
+                KeyEvent.KEYCODE_MEDIA_PLAY -> { { if (stopped) play(now()) else if (status?.state != "playing") remote.act { it.pause(false) } } }
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> { { if (status?.state == "playing") remote.act { it.pause(true) } } }
                 KeyEvent.KEYCODE_MEDIA_STOP -> { { remote.act { it.stop() } } }
                 KeyEvent.KEYCODE_MEDIA_NEXT -> { { remote.act { it.next() } } }
                 KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { { remote.act { it.prev() } } }
-                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { { status?.let { s -> remote.act { it.seek(minOf(s.position + 10, s.duration)) } } } }
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { { status?.let { s -> remote.act { it.seek(if (s.duration > 0) minOf(s.position + 10, s.duration) else s.position + 10) } } } }
                 KeyEvent.KEYCODE_MEDIA_REWIND -> { { status?.let { s -> remote.act { it.seek(maxOf(s.position - 10, 0.0)) } } } }
                 KeyEvent.KEYCODE_MENU -> { { openMenu() } }
                 KeyEvent.KEYCODE_SEARCH -> { { search() } }
@@ -277,16 +278,7 @@ fun TvScreen(
     }
 
     menu?.let { (title, choices) -> TvMenu(title, choices) { menu = null } }
-    if (naming != 0) {
-        val rename = naming == 2
-        val current = remote.playlists.firstOrNull { it.id == selected }?.name ?: ""
-        NameDialog(if (rename) "Rename playlist" else "New playlist", if (rename) current else "") { name ->
-            naming = 0
-            if (name != null) {
-                if (rename) selected?.let { pl -> remote.act { it.rename(pl, name) } } else remote.act { it.create(name) }
-            }
-        }
-    }
+    if (naming != 0) PlaylistName(remote, rename = naming == 2) { naming = 0 }
 }
 
 /**
@@ -415,7 +407,7 @@ private fun TvPlaying(remote: Remote, focus: FocusRequester, up: () -> Unit, tog
                     val down = k.action == KeyEvent.ACTION_DOWN
                     fun seek(by: Int) {
                         val step = by * (if (k.repeatCount > 20) 30 else if (k.repeatCount > 5) 10 else 5)
-                        if (!stopped) target = ((target ?: remote.status?.position ?: 0.0) + step).coerceIn(0.0, (duration - 1).coerceAtLeast(0.0))
+                        if (!stopped) target = ((target ?: remote.status?.position ?: 0.0) + step).coerceIn(0.0, if (duration > 0) (duration - 1).coerceAtLeast(0.0) else Double.MAX_VALUE)
                     }
                     when {
                         isOk(k.keyCode) -> { if (down && k.repeatCount == 0) toggle(); true }

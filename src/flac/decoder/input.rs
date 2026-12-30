@@ -18,6 +18,10 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 
 /// The buffer never shrinks below this.
 const MIN_CAPACITY: usize = 128 * 1024;
+/// Its size once [`READS_BEFORE_MORE`] reads followed one another: network shares give more at a time much faster.
+const MORE_CAPACITY: usize = 1024 * 1024;
+/// So many reads are small after opening and after a seek, as little may be wanted.
+const READS_BEFORE_MORE: u32 = 8;
 
 pub(super) struct Input<R> {
     reader: R,
@@ -30,11 +34,13 @@ pub(super) struct Input<R> {
     base: u64,
     /// The reader has reported the end of the stream.
     eof: bool,
+    /// How often the buffer was filled since the start or the last seek.
+    fills: u32,
 }
 
 impl<R: Read> Input<R> {
     pub fn new(reader: R) -> Input<R> {
-        Input { reader, buf: Vec::new(), pos: 0, end: 0, base: 0, eof: false }
+        Input { reader, buf: Vec::new(), pos: 0, end: 0, base: 0, eof: false, fills: 0 }
     }
 
     pub fn into_inner(self) -> R {
@@ -92,12 +98,15 @@ impl<R: Read> Input<R> {
             self.end -= self.pos;
             self.pos = 0;
         }
-        let capacity = MIN_CAPACITY.max(want.saturating_mul(2));
+        self.fills = self.fills.saturating_add(1);
+        let usual = if self.fills > READS_BEFORE_MORE { MORE_CAPACITY } else { MIN_CAPACITY };
+        let capacity = usual.max(want.saturating_mul(2));
         if self.buf.len() < capacity {
             self.buf.resize(capacity, 0);
         }
         while self.end < want {
-            let space = &mut self.buf[self.end..];
+            // The buffer may be larger than is due now, after a seek.
+            let space = &mut self.buf[self.end..capacity];
             let room = space.len();
             match self.reader.read(space) {
                 Ok(0) => {
@@ -186,6 +195,7 @@ impl<R: Read + Seek> Input<R> {
         self.pos = 0;
         self.end = 0;
         self.eof = false;
+        self.fills = 0;
         Ok(())
     }
 }
@@ -204,6 +214,42 @@ mod tests {
             buf[..n].copy_from_slice(&self.0[..n]);
             self.0 = &self.0[n..];
             Ok(n)
+        }
+    }
+
+    /// A reader that notes how much it is asked for.
+    struct Asked<R>(R, Vec<usize>);
+
+    impl<R: Read> Read for Asked<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.1.push(buf.len());
+            self.0.read(buf)
+        }
+    }
+
+    impl<R: Seek> Seek for Asked<R> {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn reads_grow_while_nothing_is_skipped() {
+        let bytes = pattern(6_000_000);
+        let mut input = Input::new(Asked(Cursor::new(&bytes), Vec::new()));
+        for start in [0usize, 100_000] {
+            input.seek_to(start as u64).unwrap();
+            for at in (start..4_500_000 + start).step_by(10_000) {
+                input.fill(10_000).unwrap();
+                assert_eq!(input.position(), at as u64);
+                assert_eq!(&input.data()[..10_000], &bytes[at..at + 10_000]);
+                input.consume(10_000);
+            }
+            let asked = std::mem::take(&mut input.reader.1);
+            let few = READS_BEFORE_MORE as usize;
+            assert!(asked[..few].iter().all(|&n| n <= MIN_CAPACITY), "{asked:?}");
+            assert!(asked[few..].iter().all(|&n| n > MORE_CAPACITY - 10_000), "{asked:?}");
+            assert!(asked.len() > few + 2);
         }
     }
 

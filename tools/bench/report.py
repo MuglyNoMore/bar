@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Makes tables of suite.py's results: how many times as fast barfoo is as FFmpeg, or as its first version. See README.md."""
-import collections, glob, math, os, re, statistics, sys
+import collections, glob, math, re, statistics, sys
 from suite import RESULTS
 
 

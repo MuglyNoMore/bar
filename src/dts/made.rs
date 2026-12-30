@@ -1,54 +1,10 @@
 //! Streams made up at random, for the tests and `barfoo bench`.
 
 use super::*;
-
-/// xorshift64*: the same streams every time.
-pub struct Rng(pub u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    /// One of `from` to `to`.
-    pub(super) fn from(&mut self, from: usize, to: usize) -> usize {
-        from + ((self.next() >> 16) % (to - from + 1) as u64) as usize
-    }
-
-    pub(super) fn one_in(&mut self, n: usize) -> bool {
-        self.from(1, n) == 1
-    }
-
-    pub(super) fn of<T: Copy>(&mut self, all: &[T]) -> T {
-        all[self.from(0, all.len() - 1)]
-    }
-}
-
-#[derive(Default)]
-struct Writer {
-    data: Vec<u8>,
-    len: usize,
-}
+use crate::made::Writer;
+pub use crate::made::Rng;
 
 impl Writer {
-    fn put(&mut self, n: u32, v: u32) {
-        for bit in (0..n).rev() {
-            if self.len % 8 == 0 {
-                self.data.push(0);
-            }
-            self.data[self.len / 8] |= ((v >> bit & 1) as u8) << (7 - self.len % 8);
-            self.len += 1;
-        }
-    }
-
-    fn flag(&mut self, v: bool) -> bool {
-        self.put(1, v as u32);
-        v
-    }
-
     fn random(&mut self, n: usize, rng: &mut Rng) {
         (0..n).for_each(|_| self.put(1, rng.next() as u32 & 1));
     }
@@ -305,9 +261,11 @@ const CHOICES: [usize; 10] = [1, 3, 3, 3, 3, 7, 7, 7, 7, 7];
 const LEVELS: [u32; 7] = [3, 5, 7, 9, 13, 17, 25];
 
 fn write_choices(w: &mut Writer, rng: &mut Rng, set: &mut [Coded], count: usize) {
+    // Discs have no Huffman codes there, which is read in another way.
+    let plain = rng.one_in(2);
     for i in 0..count {
         for c in &mut *set {
-            c.choice[i] = rng.from(0, CHOICES[i]);
+            c.choice[i] = if plain { CHOICES[i] } else { rng.from(0, CHOICES[i]) };
             w.put(core::CHOICE_BITS[i], c.choice[i] as u32);
         }
     }
@@ -816,7 +774,7 @@ fn write_xll(rng: &mut Rng, l: &Lossless) -> Vec<u8> {
     let count = 1usize << segment;
     let checks = rng.from(0, 3) as u32;
     let low = rng.one_in(2);
-    let mask_bits = rng.from(16, 28) as u32;
+    let mask_bits = if l.sets.iter().any(|s| s.0 >> 28 > 0) { 32 } else { rng.from(16, 28) as u32 };
     let (size_bits, bands) = (18, 1 + l.two_bands as usize);
     let mut w = Writer::default();
     w.put(32, 0x41a2_9547);
@@ -1065,6 +1023,13 @@ pub(super) fn lossless_stream(rng: &mut Rng, l: &Lossless, frames: usize) -> Vec
     packets
 }
 
+/// Lossless 5.1 without a core.
+#[cfg(test)]
+pub fn without_core(packets: usize) -> Vec<Vec<u8>> {
+    let l = Lossless { core: None, sets: vec![(0x3f, 0x3f)], rate: 48_000, two_bands: false, pcm_bits: 24, storage_bits: 24, samples: 9, speakers: true, other: false };
+    lossless_stream(&mut Rng(77), &l, packets)
+}
+
 /// A stream as discs have it, for tests of files and for timing: 7.1 beside a core of 5.1, at 48 or 96 kHz.
 pub fn for_a_file(seed: u64, packets: usize) -> Vec<Vec<u8>> {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ seed);
@@ -1082,4 +1047,38 @@ pub fn for_a_file(seed: u64, packets: usize) -> Vec<Vec<u8>> {
         other: seed == 5,
     };
     lossless_stream(&mut rng, &l, packets)
+}
+
+/// A stream of any kind, for tests of what takes streams apart: a core with or without extensions, something lossless with or
+/// without a core, or DTS Express, of which only the frames are real.
+#[cfg(test)]
+pub fn random(seed: u64, packets: usize) -> (String, Vec<Vec<u8>>) {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ seed);
+    let rng = &mut rng;
+    match seed % 5 {
+        0 | 1 => {
+            let k = Kind::random(rng);
+            let mut frame = |n| {
+                let (mut frame, outside) = core_frame(rng, &k, n > 0);
+                if !outside.is_empty() {
+                    frame.extend(exss(rng, &outside, true, true, None));
+                }
+                frame
+            };
+            (format!("{k:?}"), (0..packets).map(&mut frame).collect())
+        }
+        2 => {
+            let rate = rng.of(&[5, 6, 10, 11, 12]);
+            let mut frame = |n| {
+                let mut part = vec![0x0a, 0x80, 0x19, 0x21, if n == 0 { 2 } else { 1 }, rate];
+                part.extend((0..rng.from(20, 900)).map(|_| rng.next() as u8));
+                exss(rng, &[(0x100, part)], true, false, None)
+            };
+            (format!("Express {rate}"), (0..packets).map(&mut frame).collect())
+        }
+        _ => {
+            let l = Lossless::random(rng);
+            (format!("{l:?}"), lossless_stream(rng, &l, packets))
+        }
+    }
 }

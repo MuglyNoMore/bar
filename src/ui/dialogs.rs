@@ -1,12 +1,13 @@
 //! The Converter, Properties and File Operations dialogs, laid out after foobar2000's.
 
-use super::actions::{each, read_first, SHOW_EVERY};
+use super::actions::{each, read_first, selected, SHOW_EVERY};
+use super::parts::{background, button_row, closes, drop_down, label, margins, message, note, plural, rate_names, stops, text_view, window};
 use super::Ui;
 use crate::convert::{self, Codec, InputGain, OutputScan, Progress, Settings};
 use crate::fileops::{self, Op};
 use crate::tags;
 use crate::titlefmt::Fields;
-use crate::track::{fmt_time, Track};
+use crate::track::{file_name, fmt_time, Track};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use gtk4 as gtk;
@@ -19,22 +20,10 @@ use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn window(ui: &Ui, title: &str, width: i32) -> gtk::Window {
-    gtk::Window::builder().title(title).transient_for(&ui.win).modal(true).default_width(width).build()
-}
-
 fn grid() -> gtk::Grid {
     let g = gtk::Grid::builder().row_spacing(8).column_spacing(12).build();
-    for m in [gtk::Grid::set_margin_top, gtk::Grid::set_margin_bottom, gtk::Grid::set_margin_start, gtk::Grid::set_margin_end] {
-        m(&g, 14);
-    }
+    margins(&g, 14);
     g
-}
-
-fn label(text: &str) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    l.set_xalign(0.0);
-    l
 }
 
 fn row(g: &gtk::Grid, r: i32, name: &str, w: &impl IsA<gtk::Widget>) {
@@ -43,38 +32,28 @@ fn row(g: &gtk::Grid, r: i32, name: &str, w: &impl IsA<gtk::Widget>) {
     g.attach(w, 1, r, 2, 1);
 }
 
-fn buttons(ok: &str) -> (gtk::Box, gtk::Button, gtk::Button) {
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    b.set_halign(gtk::Align::End);
-    let cancel = gtk::Button::with_label("Cancel");
-    let go = gtk::Button::with_label(ok);
-    go.add_css_class("suggested-action");
-    b.append(&cancel);
-    b.append(&go);
-    (b, cancel, go)
-}
-
-fn message(ui: &Ui, text: &str) {
-    let d = gtk::AlertDialog::builder().message(text).modal(true).build();
-    d.show(Some(&ui.win));
-}
-
-/// Pick a folder into `entry`.
-fn choose_folder(ui: &Ui, parent: &gtk::Window, entry: &gtk::Entry) {
-    let d = gtk::FileDialog::builder().title("Choose folder").modal(true).build();
-    if let Ok(cur) = PathBuf::from(entry.text().as_str()).canonicalize() {
-        d.set_initial_folder(Some(&gio::File::for_path(cur)));
-    }
-    let e = entry.clone();
-    let _ = ui;
-    d.select_folder(Some(parent), gio::Cancellable::NONE, move |r| {
-        if let Some(p) = r.ok().and_then(|f| f.path()) {
-            e.set_text(&p.to_string_lossy());
+/// A folder to type or choose, which is `text` to begin with.
+fn folder_row(g: &gtk::Grid, r: i32, name: &str, win: &gtk::Window, text: &str) -> (gtk::Entry, gtk::Button) {
+    let entry = gtk::Entry::builder().text(text).hexpand(true).build();
+    let choose = gtk::Button::with_label("Choose…");
+    g.attach(&label(name), 0, r, 1, 1);
+    g.attach(&entry, 1, r, 1, 1);
+    g.attach(&choose, 2, r, 1, 1);
+    let (win, e) = (win.clone(), entry.clone());
+    choose.connect_clicked(move |_| {
+        let d = gtk::FileDialog::builder().title("Choose folder").modal(true).build();
+        if let Ok(cur) = PathBuf::from(e.text().as_str()).canonicalize() {
+            d.set_initial_folder(Some(&gio::File::for_path(cur)));
         }
+        let e = e.clone();
+        d.select_folder(Some(&win), gio::Cancellable::NONE, move |r| {
+            if let Some(p) = r.ok().and_then(|f| f.path()) {
+                e.set_text(&p.to_string_lossy());
+            }
+        });
     });
+    (entry, choose)
 }
-
-use crate::config::home;
 
 /// Remembered dialog choices.
 struct Remember<'a>(&'a Ui, &'static str);
@@ -86,9 +65,34 @@ impl Remember<'_> {
     fn num(&self, key: &str, default: u32) -> u32 {
         self.get(key).and_then(|v| v.parse().ok()).unwrap_or(default)
     }
+    /// The folder last chosen, or this one in the home folder.
+    fn folder(&self, default: &str) -> String {
+        self.get("folder").unwrap_or_else(|| crate::config::home().join(default).to_string_lossy().into_owned())
+    }
+    /// A list with the row last chosen.
+    fn list(&self, key: &str, names: &[impl AsRef<str>]) -> gtk::DropDown {
+        let d = drop_down(names);
+        d.set_selected(self.num(key, 0).min(names.len() as u32 - 1));
+        d
+    }
     fn set(&self, key: &str, value: impl ToString) {
         self.0.db.borrow().set_setting(&format!("{}.{key}", self.1), &value.to_string());
     }
+}
+
+/// Open a window at the size it was last left at.
+fn remember_size(ui: &Rc<Ui>, win: &gtk::Window, name: &'static str) {
+    let mem = Remember(ui, name);
+    win.set_default_size(mem.num("width", win.default_width() as u32) as i32, mem.num("height", win.default_height() as u32) as i32);
+    let ui = ui.clone();
+    win.connect_close_request(move |w| {
+        if w.width() > 0 && w.height() > 0 && !w.is_maximized() {
+            let mem = Remember(&ui, name);
+            mem.set("width", w.width());
+            mem.set("height", w.height());
+        }
+        glib::Propagation::Proceed
+    });
 }
 
 // ---------------------------------------------------------------------------------------
@@ -96,32 +100,17 @@ impl Remember<'_> {
 
 /// The converter dialog.
 pub fn convert(ui: &Rc<Ui>) {
-    let tracks: Vec<Track> = ui.selected().iter().map(|t| (**t).clone()).collect();
+    let tracks = selected(ui);
     if tracks.is_empty() {
         return message(ui, "Select the tracks to convert first.");
     }
     let mem = Remember(ui, "convert");
-    let what = format!("{} track{}", tracks.len(), if tracks.len() == 1 { "" } else { "s" });
-    let win = window(ui, &format!("Convert {what}"), 760);
-    win.set_resizable(true);
-    // Opens at the size it was last left at.
-    win.set_default_size(mem.num("width", 760) as i32, mem.num("height", 760) as i32);
-    {
-        let ui = ui.clone();
-        win.connect_close_request(move |w| {
-            let mem = Remember(&ui, "convert");
-            if w.width() > 0 && w.height() > 0 && !w.is_maximized() {
-                mem.set("width", w.width());
-                mem.set("height", w.height());
-            }
-            glib::Propagation::Proceed
-        });
-    }
+    let win = window(&ui.win, &format!("Convert {} track{}", tracks.len(), plural(tracks.len())), 760, 760);
+    remember_size(ui, &win, "convert");
     let g = grid();
 
     let codec_names: Vec<&str> = convert::CODECS.iter().map(|c| c.1).collect();
-    let codec = gtk::DropDown::from_strings(&codec_names);
-    codec.set_selected(mem.num("codec", 0).min(codec_names.len() as u32 - 1));
+    let codec = mem.list("codec", &codec_names);
     let quality = gtk::DropDown::from_strings(&[]);
     let set_qualities = {
         let (quality, mem_q) = (quality.clone(), Rc::new(RefCell::new(BTreeMap::<u32, u32>::new())));
@@ -143,67 +132,51 @@ pub fn convert(ui: &Rc<Ui>) {
     // WavPack only: hidden for the others.
     let mut hybrid_names = vec!["Off (lossless)".to_string()];
     hybrid_names.extend(convert::HYBRID_KBPS.iter().map(|k| format!("{k} kbps per stereo pair")));
-    let hybrid = gtk::DropDown::from_strings(&hybrid_names.iter().map(String::as_str).collect::<Vec<_>>());
-    hybrid.set_selected(mem.num("hybrid", 0).min(hybrid_names.len() as u32 - 1));
+    let hybrid = mem.list("hybrid", &hybrid_names);
     hybrid.set_tooltip_text(Some("A lossy WavPack file of about this bitrate, which plays by itself."));
     let correction = gtk::CheckButton::with_label("Correction file (.wvc): with it beside the .wv it is lossless");
     correction.set_active(mem.num("correction", 1) == 1);
 
     let mut bit_names = vec!["As source".to_string()];
     bit_names.extend(convert::BITS.iter().map(|b| format!("{b}-bit")));
-    let bits = gtk::DropDown::from_strings(&bit_names.iter().map(String::as_str).collect::<Vec<_>>());
-    bits.set_selected(mem.num("bits", 0).min(bit_names.len() as u32 - 1));
-    let mut rate_names = vec!["As source".to_string()];
-    rate_names.extend(convert::RATES.iter().map(|r| format!("{} kHz", *r as f64 / 1000.0)));
-    let rate = gtk::DropDown::from_strings(&rate_names.iter().map(String::as_str).collect::<Vec<_>>());
-    rate.set_selected(mem.num("rate", 0).min(rate_names.len() as u32 - 1));
+    let bits = mem.list("bits", &bit_names);
+    let rate = mem.list("rate", &rate_names("As source"));
     let precision = super::settings::precision_dropdown(mem.get("precision").and_then(|v| v.parse().ok()).unwrap_or(28));
     precision.set_tooltip_text(Some("Filter precision when changing sample rate, including DSD to PCM. Output bit depth is set separately."));
     let mut layout_names = vec!["As source"];
     layout_names.extend(convert::LAYOUTS.iter().map(|l| l.0));
-    let layout = gtk::DropDown::from_strings(&layout_names);
-    layout.set_selected(mem.num("layout", 0).min(layout_names.len() as u32 - 1));
+    let layout = mem.list("layout", &layout_names);
 
-    let downmix = gtk::DropDown::from_strings(&["Normalised, no clipping (ITU coefficients)", "foobar2000 (unnormalised, LFE mixed in)"]);
-    downmix.set_selected(mem.num("downmix", 0).min(1));
+    let downmix = mem.list("downmix", &["Normalised, no clipping (ITU coefficients)", "foobar2000 (unnormalised, LFE mixed in)"]);
     downmix.set_tooltip_text(Some("How 5.1 and 7.1 fold down to stereo or mono. foobar2000's table can clip on loud material."));
-    let in_gain = gtk::DropDown::from_strings(&["Off", "Apply track gain", "Apply album gain"]);
-    in_gain.set_selected(mem.num("in_gain", 0).min(2));
+    let in_gain = mem.list("in_gain", &["Off", "Apply track gain", "Apply album gain"]);
     in_gain.set_tooltip_text(Some(
         "Sets the level of the audio going to the encoder from the source's ReplayGain tags (album gain falls back to \
          track gain). The output then gets no ReplayGain tags from the source, as they no longer apply.",
     ));
     let clip = gtk::CheckButton::with_label("Prevent clipping (hold the gain down so the peak fits)");
     clip.set_active(mem.num("clip", 1) == 1);
-    let scan = gtk::DropDown::from_strings(&["Off", "Track gain", "Track and album gain (albums by tags)"]);
-    scan.set_selected(mem.num("scan", 0).min(2));
+    let scan = mem.list("scan", &["Off", "Track gain", "Track and album gain (albums by tags)"]);
     scan.set_tooltip_text(Some(
         "After converting, measure the new files and write ReplayGain tags into them, as the ReplayGain scan does.",
     ));
     let most = crate::crew::logical().max(1);
     let mut thread_names = vec!["Automatic".to_string()];
     thread_names.extend((1..=most).map(|n| n.to_string()));
-    let threads = gtk::DropDown::from_strings(&thread_names.iter().map(String::as_str).collect::<Vec<_>>());
-    threads.set_selected(mem.num("threads", 0).min(most as u32));
+    let threads = mem.list("threads", &thread_names);
     threads.set_tooltip_text(Some(&format!(
         "How many tracks are converted at once. Automatic begins with one for each of the {} cores, and measures \
          while converting whether more threads (Hyper-Threading, SMT) are faster here. Either way it also measures \
          whether keeping each thread to one core helps.",
         crate::crew::cores()
     )));
-    let dest_kind = gtk::DropDown::from_strings(&["Specify folder", "Source track folder"]);
-    dest_kind.set_selected(mem.num("dest", 0).min(1));
-    let folder = gtk::Entry::new();
-    folder.set_text(&mem.get("folder").unwrap_or_else(|| home().join("Music/Converted").to_string_lossy().into_owned()));
-    let choose = gtk::Button::with_label("Choose…");
+    let dest_kind = mem.list("dest", &["Specify folder", "Source track folder"]);
     let pattern = gtk::Entry::new();
     pattern.set_text(&mem.get("pattern").unwrap_or_else(|| convert::DEFAULT_PATTERN.into()));
     // Every output file, one per line, in a list that grows with the window.
-    let preview = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).wrap_mode(gtk::WrapMode::None).build();
+    let (preview_scroll, preview) = text_view(gtk::WrapMode::None, 90);
     preview.buffer().set_text("Reading tags…");
-    let preview_scroll = gtk::ScrolledWindow::builder().child(&preview).vexpand(true).hexpand(true).min_content_height(90).build();
-    let exists = gtk::DropDown::from_strings(&["Skip existing files", "Overwrite existing files"]);
-    exists.set_selected(mem.num("overwrite", 0).min(1));
+    let exists = mem.list("overwrite", &["Skip existing files", "Overwrite existing files"]);
 
     row(&g, 0, "Output format", &codec);
     row(&g, 1, "Quality", &quality);
@@ -222,20 +195,15 @@ pub fn convert(ui: &Rc<Ui>) {
     row(&g, 12, "Threads", &threads);
     g.attach(&gtk::Separator::new(gtk::Orientation::Horizontal), 0, 13, 3, 1);
     row(&g, 14, "Output path", &dest_kind);
-    g.attach(&label("Folder"), 0, 15, 1, 1);
-    folder.set_hexpand(true);
-    g.attach(&folder, 1, 15, 1, 1);
-    g.attach(&choose, 2, 15, 1, 1);
+    let (folder, choose) = folder_row(&g, 15, "Folder", &win, &mem.folder("Music/Converted"));
     row(&g, 16, "File name", &pattern);
     g.attach(&label("Output files"), 0, 17, 1, 1);
     g.attach(&preview_scroll, 1, 17, 2, 1);
     row(&g, 18, "If a file exists", &exists);
-    let note = label("Changed audio is worked on in 64-bit float and dithered (TPDF) when the bit depth goes down. \
+    let about = note("Changed audio is worked on in 64-bit float and dithered (TPDF) when the bit depth goes down. \
                       MP3 and AAC take 24-bit input; MP3 is limited to stereo at 48 kHz, AAC to 96 kHz.");
-    note.set_wrap(true);
-    note.add_css_class("dim-label");
-    g.attach(&note, 0, 19, 3, 1);
-    let (bbox, cancel, go) = buttons("Convert");
+    g.attach(&about, 0, 19, 3, 1);
+    let (bbox, [cancel, go]) = button_row(["Cancel", "Convert"]);
     // Keep the actions reachable on short screens, including with WavPack's extra rows.
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let scroll = gtk::ScrolledWindow::builder().child(&g).hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build();
@@ -246,15 +214,20 @@ pub fn convert(ui: &Rc<Ui>) {
     root.append(&bbox);
     win.set_child(Some(&root));
 
+    // What is kept for next time.
+    let lists = [
+        ("codec", &codec), ("hybrid", &hybrid), ("bits", &bits), ("rate", &rate), ("layout", &layout), ("downmix", &downmix), ("in_gain", &in_gain),
+        ("scan", &scan), ("threads", &threads), ("dest", &dest_kind), ("overwrite", &exists),
+    ]
+    .map(|(key, d)| (key, d.clone()));
+    let ticks = [("correction", &correction), ("clip", &clip)].map(|(key, b)| (key, b.clone()));
+
     // Tags of every track, read in the background (they can be many, on the NAS).
     let all_fields: Rc<RefCell<Option<Vec<Fields>>>> = Rc::default();
     let settings = {
-        let precision = precision.clone();
-        let (codec, quality, bits, rate, layout, downmix, dest_kind, folder, pattern, exists) =
-            (codec.clone(), quality.clone(), bits.clone(), rate.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone(), pattern.clone(), exists.clone());
-        let (in_gain, clip, scan) = (in_gain.clone(), clip.clone(), scan.clone());
-        let threads = threads.clone();
-        let (hybrid, correction) = (hybrid.clone(), correction.clone());
+        let (codec, quality, bits, layout, downmix, dest_kind, folder) =
+            (codec.clone(), quality.clone(), bits.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone());
+        let (pattern, in_gain, clip, hybrid, correction) = (pattern.clone(), in_gain.clone(), clip.clone(), hybrid.clone(), correction.clone());
         // A codec, bit depth, rate or layout beyond its list (none chosen) counts as the
         // list's first entry: FLAC, or "As source".
         Rc::new(move || Settings {
@@ -307,26 +280,18 @@ pub fn convert(ui: &Rc<Ui>) {
             choose.set_sensitive(s.folder.is_some());
             bits.set_sensitive(!s.codec.lossy());
             if let Some(fields) = ff.borrow().as_ref() {
-                let text: Vec<String> = tracks.iter().zip(fields).map(|(t, f)| convert::output_path(t, f, &s).to_string_lossy().into_owned()).collect();
+                let shown = tracks.iter().zip(fields).take(PREVIEWED);
+                let mut text: Vec<String> = shown.map(|(t, f)| convert::output_path(t, f, &s).to_string_lossy().into_owned()).collect();
+                text.extend(and_more(tracks.len()));
                 preview.buffer().set_text(&text.join("\n"));
             }
         })
     };
     {
-        let (tx, rx) = channel();
-        let list = tracks.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(list.iter().map(tags::fields).collect::<Vec<_>>());
-        });
-        let (ff, r) = (all_fields.clone(), refresh.clone());
-        glib::timeout_add_local(Duration::from_millis(50), move || match rx.try_recv() {
-            Ok(f) => {
-                *ff.borrow_mut() = Some(f);
-                r();
-                glib::ControlFlow::Break
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(_) => glib::ControlFlow::Break,
+        let (list, r) = (tracks.clone(), refresh.clone());
+        background(move || list.iter().map(tags::fields).collect(), move |f| {
+            *all_fields.borrow_mut() = Some(f);
+            r();
         });
     }
     {
@@ -351,49 +316,41 @@ pub fn convert(ui: &Rc<Ui>) {
         e.connect_changed(move |_| r());
     }
     refresh();
-    {
-        let (ui, w, f) = (ui.clone(), win.clone(), folder.clone());
-        choose.connect_clicked(move |_| choose_folder(&ui, &w, &f));
-    }
-    {
-        let w = win.clone();
-        cancel.connect_clicked(move |_| w.close());
-    }
+    closes(&cancel, &win);
     {
         let (ui, w) = (ui.clone(), win.clone());
-        let (codec, quality, bits, rate, layout, downmix, dest_kind, folder, pattern, exists) =
-            (codec.clone(), quality.clone(), bits.clone(), rate.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone(), pattern.clone(), exists.clone());
-        let (in_gain, clip, scan) = (in_gain.clone(), clip.clone(), scan.clone());
-        let threads = threads.clone();
-        let (hybrid, correction) = (hybrid.clone(), correction.clone());
         go.connect_clicked(move |_| {
             let s = settings();
             if s.pattern.trim().is_empty() {
                 return message(&ui, "The file name pattern is empty.");
             }
+            if s.folder.as_ref().is_some_and(|f| f.as_os_str().is_empty()) {
+                return message(&ui, "No output folder is chosen.");
+            }
             let mem = Remember(&ui, "convert");
-            mem.set("codec", codec.selected());
+            for (key, d) in &lists {
+                mem.set(key, d.selected());
+            }
+            for (key, b) in &ticks {
+                mem.set(key, b.is_active() as u32);
+            }
             mem.set(&format!("qual{}", codec.selected()), quality.selected());
-            mem.set("hybrid", hybrid.selected());
-            mem.set("correction", correction.is_active() as u32);
-            mem.set("bits", bits.selected());
-            mem.set("rate", rate.selected());
             mem.set("precision", s.precision);
-            mem.set("layout", layout.selected());
-            mem.set("downmix", downmix.selected());
-            mem.set("dest", dest_kind.selected());
             mem.set("folder", folder.text());
-            mem.set("pattern", pattern.text());
-            mem.set("overwrite", exists.selected());
-            mem.set("in_gain", in_gain.selected());
-            mem.set("clip", clip.is_active() as u32);
-            mem.set("scan", scan.selected());
-            mem.set("threads", threads.selected());
+            mem.set("pattern", &s.pattern);
             w.close();
             run_conversion(&ui, tracks.clone(), s);
         });
     }
     win.present();
+}
+
+/// Names shown in a preview at most: it is made again with every letter typed.
+const PREVIEWED: usize = 1000;
+
+/// What a preview of `n` files ends with, where it doesn't show them all.
+fn and_more(n: usize) -> Option<String> {
+    n.checked_sub(PREVIEWED).filter(|more| *more > 0).map(|more| format!("…and {more} more"))
 }
 
 /// The time of day in `seconds` from now, with the weekday when that isn't today.
@@ -406,26 +363,18 @@ fn clock_in(seconds: f64) -> Option<String> {
 
 fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
     let n = tracks.len();
-    let win = window(ui, "Converting", 680);
+    let win = window(&ui.win, "Converting", 680, 420);
     win.set_modal(false);
-    win.set_default_height(420);
     let g = grid();
-    let status = label(&format!("Converting {n} track{}…", if n == 1 { "" } else { "s" }));
+    let status = label(&format!("Converting {n} track{}…", plural(n)));
     let bar = gtk::ProgressBar::new();
     bar.set_show_text(true);
     let times = label("Elapsed 0:00");
-    let log = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).wrap_mode(gtk::WrapMode::WordChar).build();
-    let scroll = gtk::ScrolledWindow::builder().child(&log).vexpand(true).hexpand(true).min_content_height(120).build();
-    let bbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    bbox.set_halign(gtk::Align::End);
-    let open = gtk::Button::with_label("Open folder");
-    let to_playlist = gtk::Button::with_label("Add to new playlist");
+    let (scroll, log) = text_view(gtk::WrapMode::WordChar, 120);
+    let (bbox, [to_playlist, open, stop]) = button_row(["Add to new playlist", "Open folder", "Cancel"]);
+    stop.remove_css_class("suggested-action");
     to_playlist.set_visible(false);
     open.set_visible(false);
-    let stop = gtk::Button::with_label("Cancel");
-    bbox.append(&to_playlist);
-    bbox.append(&open);
-    bbox.append(&stop);
     g.attach(&status, 0, 0, 1, 1);
     g.attach(&bar, 0, 1, 1, 1);
     g.attach(&times, 0, 2, 1, 1);
@@ -434,27 +383,10 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
     win.set_child(Some(&g));
     win.present();
 
-    let cancel = Arc::new(AtomicBool::new(false));
+    let (cancel, finished) = stops(&stop, &win);
     let started = Instant::now();
     let rx = convert::spawn(tracks.clone(), s.clone(), cancel.clone());
-    let finished = Rc::new(Cell::new(false));
-    {
-        let (cancel, finished, w) = (cancel.clone(), finished.clone(), win.clone());
-        stop.connect_clicked(move |_| {
-            if finished.get() {
-                w.close();
-            } else {
-                cancel.store(true, Ordering::Relaxed);
-            }
-        });
-    }
-    {
-        let cancel = cancel.clone();
-        win.connect_close_request(move |_| {
-            cancel.store(true, Ordering::Relaxed);
-            glib::Propagation::Proceed
-        });
-    }
+    let job = ui.begin_job(&cancel);
     if let Some(folder) = s.folder.clone() {
         open.connect_clicked(move |_| {
             super::actions::show_folder(&folder);
@@ -470,12 +402,11 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
                 return;
             }
             let name = match &s.folder {
-                Some(f) => format!("Converted: {}", f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+                Some(f) => format!("Converted: {}", file_name(f)),
                 None => "Converted".to_string(),
             };
-            match ui.db.borrow().create_playlist(&name) {
+            match ui.add_playlist(&name) {
                 Ok(id) => {
-                    ui.add_tab(id, &name);
                     ui.notebook.set_current_page(Some(ui.notebook.n_pages() - 1));
                     ui.scans.borrow_mut().push(crate::scan::spawn(paths, id, ui.scan_tx.clone(), None));
                     b.set_sensitive(false);
@@ -516,7 +447,14 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
         }
     };
     glib::timeout_add_local(Duration::from_millis(100), move || {
-        while let Ok(p) = rx.try_recv() {
+        let _job = &job;
+        loop {
+            let p = match rx.try_recv() {
+                Ok(p) => p,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                // A fault ended the conversion before it could say so.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Progress::Finished,
+            };
             match p {
                 Progress::At(i, f) => at[i] = f,
                 Progress::Done(i, r) => {
@@ -609,7 +547,7 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
             let speed = speed(&at, &bad, converted.unwrap_or(elapsed));
             let mut text = format!("Elapsed {}  ·  {speed} real time", fmt_time(elapsed.as_secs_f64()));
             if scanning.is_none() {
-                text += &format!("  ·  {threads} thread{}", if threads == 1 { "" } else { "s" });
+                text += &format!("  ·  {threads} thread{}", plural(threads));
             }
             if cancel.load(Ordering::Relaxed) {
                 text += "  ·  Stopping…";
@@ -634,6 +572,17 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
 // Properties
 
 const MULTIPLE: &str = "<multiple values>";
+const CLEARED: &str = "<cleared>";
+
+/// A field on the Metadata page.
+struct Field {
+    name: String,
+    entry: gtk::Entry,
+    /// What it showed at first; None where the files differ.
+    was: Option<String>,
+    /// It is to be emptied in all files, though they differ.
+    cleared: Rc<Cell<bool>>,
+}
 
 pub fn properties(ui: &Rc<Ui>) {
     let all = ui.selected();
@@ -645,38 +594,40 @@ pub fn properties(ui: &Rc<Ui>) {
     if tracks.is_empty() {
         return message(ui, "Tracks of a cue sheet over a FLAC, MP3, M4A, WavPack or Ogg file can't be tagged here.");
     }
-    let list = tracks.clone();
-    let read = move |cancel: &AtomicBool| -> Result<(Vec<Fields>, u64), String> {
-        let current: Result<Vec<Fields>, String> =
-            each(&list, cancel, |t| tags::read_t(t).map_err(|e| format!("Could not read the tags of {}: {e:#}", t.path))).into_iter().collect();
-        let size = each(&list, cancel, |t| std::fs::metadata(&t.path).map_or(0, |m| m.len())).iter().sum();
-        Ok((current?, size))
+    let read = move |cancel: &AtomicBool| {
+        let (mut known, mut current, mut bad) = (Vec::new(), Vec::new(), Vec::new());
+        for (t, r) in each(&tracks, cancel, |t| (t.clone(), tags::read_t(t))) {
+            match r {
+                Ok(f) => {
+                    known.push(t);
+                    current.push(f);
+                }
+                Err(e) => bad.push(format!("{}: {e:#}", t.path)),
+            }
+        }
+        let size = fileops::total_size(known.iter().map(|t| t.path.as_str()));
+        (known, current, bad, size)
     };
-    read_first(ui, "Reading tags", read, move |ui, r| match r {
-        Ok((current, size)) => properties_window(ui, tracks, skipped, current, size),
-        Err(e) => message(ui, &e),
+    read_first(ui, "Reading tags", read, move |ui, (tracks, current, bad, size)| {
+        if tracks.is_empty() {
+            return message(ui, &format!("The tags could not be read:\n\n{}", some(&bad)));
+        }
+        properties_window(ui, tracks, skipped, &bad, current, size)
     });
 }
 
-/// `current`: each track's tags; `size`: all their files' bytes.
-fn properties_window(ui: &Rc<Ui>, tracks: Vec<Track>, skipped: usize, current: Vec<Fields>, size: u64) {
+/// The first lines of many.
+fn some(lines: &[String]) -> String {
+    let more = lines.len().saturating_sub(10);
+    lines[..lines.len() - more].join("\n") + &if more > 0 { format!("\n…and {more} more") } else { String::new() }
+}
+
+/// `current`: each track's tags; `size`: all their files' bytes; `bad`: the files left out as they couldn't be read, and why.
+fn properties_window(ui: &Rc<Ui>, tracks: Vec<Track>, skipped: usize, bad: &[String], current: Vec<Fields>, size: u64) {
     let title = if tracks.len() == 1 { tracks[0].display_title() } else { format!("{} items", tracks.len()) };
     let read_only = ui.read_only.get();
-    let win = window(ui, &format!("Properties - {title}{}", if read_only { " (read only)" } else { "" }), 640);
-    // Opens at the size it was last left at.
-    let mem = Remember(ui, "properties");
-    win.set_default_size(mem.num("width", 640) as i32, mem.num("height", 600) as i32);
-    {
-        let ui = ui.clone();
-        win.connect_close_request(move |w| {
-            if w.width() > 0 && w.height() > 0 && !w.is_maximized() {
-                let mem = Remember(&ui, "properties");
-                mem.set("width", w.width());
-                mem.set("height", w.height());
-            }
-            glib::Propagation::Proceed
-        });
-    }
+    let win = window(&ui.win, &format!("Properties - {title}{}", if read_only { " (read only)" } else { "" }), 640, 600);
+    remember_size(ui, &win, "properties");
     let notebook = gtk::Notebook::new();
 
     // Metadata: the standard fields always, then whatever else the files carry.
@@ -689,27 +640,39 @@ fn properties_window(ui: &Rc<Ui>, tracks: Vec<Track>, skipped: usize, current: V
         }
     }
     let g = gtk::Grid::builder().row_spacing(6).column_spacing(12).margin_top(12).margin_bottom(12).margin_start(14).margin_end(14).build();
-    // field -> (entry, edited)
-    let entries: Rc<RefCell<Vec<(String, gtk::Entry, Rc<Cell<bool>>)>>> = Rc::default();
+    let entries: Rc<RefCell<Vec<Field>>> = Rc::default();
     let add_row = {
         let (g, entries, current) = (g.clone(), entries.clone(), current.clone());
         Rc::new(move |label_text: &str, field: &str| {
             let values: Vec<Option<&String>> = current.iter().map(|f| f.get(field)).collect();
             let entry = gtk::Entry::new();
             entry.set_hexpand(true);
-            if values.iter().all(|v| *v == values[0]) {
+            let cleared = Rc::new(Cell::new(false));
+            // What the entry makes of the text, should it change it.
+            let was = if values.iter().all(|v| *v == values[0]) {
                 entry.set_text(values[0].map(String::as_str).unwrap_or(""));
+                Some(entry.text().to_string())
             } else {
                 entry.set_placeholder_text(Some(MULTIPLE));
+                None
+            };
+            if was.is_none() && !read_only {
+                // Typing something and taking it out again leaves the files as they are: to empty them all there is a button, which
+                // takes that back when it is pressed again.
+                entry.set_icon_from_icon_name(gtk::EntryIconPosition::Secondary, Some("edit-clear-symbolic"));
+                entry.set_icon_tooltip_text(gtk::EntryIconPosition::Secondary, Some("Clear this field in all of the files"));
+                let c = cleared.clone();
+                entry.connect_icon_release(move |e, _| {
+                    c.set(!c.get() || !e.text().is_empty());
+                    e.set_text("");
+                    e.set_placeholder_text(Some(if c.get() { CLEARED } else { MULTIPLE }));
+                });
             }
             entry.set_editable(!read_only);
-            let edited = Rc::new(Cell::new(false));
-            let e2 = edited.clone();
-            entry.connect_changed(move |_| e2.set(true));
             let r = entries.borrow().len() as i32;
             g.attach(&label(label_text), 0, r, 1, 1);
             g.attach(&entry, 1, r, 1, 1);
-            entries.borrow_mut().push((field.to_string(), entry, edited));
+            entries.borrow_mut().push(Field { name: field.to_string(), entry, was, cleared });
         })
     };
     for (l, f) in &names {
@@ -732,12 +695,12 @@ fn properties_window(ui: &Rc<Ui>, tracks: Vec<Track>, skipped: usize, current: V
         let (add_row, entries, new_name) = (add_row.clone(), entries.clone(), new_name.clone());
         add.connect_clicked(move |_| {
             let field = new_name.text().trim().to_lowercase();
-            if field.is_empty() || tags::TECHNICAL.contains(&field.as_str()) || entries.borrow().iter().any(|(f, _, _)| *f == field) {
+            if field.is_empty() || tags::TECHNICAL.contains(&field.as_str()) || entries.borrow().iter().any(|f| f.name == field) {
                 return;
             }
             add_row(&field.to_uppercase(), &field);
-            if let Some((_, e, _)) = entries.borrow().last() {
-                e.grab_focus();
+            if let Some(f) = entries.borrow().last() {
+                f.entry.grab_focus();
             }
             new_name.set_text("");
         });
@@ -776,17 +739,22 @@ fn properties_window(ui: &Rc<Ui>, tracks: Vec<Track>, skipped: usize, current: V
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     root.append(&notebook);
     if skipped > 0 {
-        let l = label(&format!("{skipped} selected track{} can't be tagged (cue sheets over files with tags of their own) and {} left alone.",
-            if skipped == 1 { "" } else { "s" }, if skipped == 1 { "is" } else { "are" }));
+        let l = note(&format!("{skipped} selected track{} can't be tagged (cue sheets over files with tags of their own) and {} left alone.",
+            plural(skipped), if skipped == 1 { "is" } else { "are" }));
+        l.set_margin_start(14);
+        root.append(&l);
+    }
+    if !bad.is_empty() {
+        let l = label(&format!("Left out, as the tags could not be read:\n{}", some(bad)));
         l.set_wrap(true);
         l.set_margin_start(14);
-        l.add_css_class("dim-label");
+        l.set_selectable(true);
         root.append(&l);
     }
     let status = label("");
     status.set_margin_start(14);
     root.append(&status);
-    let (bbox, cancel, ok) = buttons("OK");
+    let (bbox, [cancel, ok]) = button_row(["Cancel", "OK"]);
     if read_only {
         // Playlist mode is read only: look, don't touch.
         ok.set_visible(false);
@@ -796,18 +764,15 @@ fn properties_window(ui: &Rc<Ui>, tracks: Vec<Track>, skipped: usize, current: V
     bbox.set_margin_bottom(14);
     root.append(&bbox);
     win.set_child(Some(&root));
-    {
-        let w = win.clone();
-        cancel.connect_clicked(move |_| w.close());
-    }
+    closes(&cancel, &win);
     {
         let (ui, w) = (ui.clone(), win.clone());
         ok.connect_clicked(move |b| {
             // Only fields the user touched are written; the rest keep each file's own value.
             let mut changes = Fields::new();
-            for (f, e, edited) in entries.borrow().iter() {
-                if edited.get() {
-                    changes.insert(f.clone(), e.text().trim().to_string());
+            for f in entries.borrow().iter() {
+                if let Some(text) = tags::typed(f.was.as_deref(), &f.entry.text(), f.cleared.get()) {
+                    changes.insert(f.name.clone(), text);
                 }
             }
             if changes.is_empty() {
@@ -817,8 +782,13 @@ fn properties_window(ui: &Rc<Ui>, tracks: Vec<Track>, skipped: usize, current: V
             status.set_text("Writing tags…");
             let (tracks, current) = (tracks.clone(), current.clone());
             let (tx, rx) = channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let job = ui.begin_job(&stop);
             std::thread::spawn(move || {
                 for (t, cur) in tracks.iter().zip(&current) {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let r = tags::write_t(t, cur, &changes).and_then(|_| crate::decode::probe_every(&t.path));
                     let _ = tx.send((t.path.clone(), r.map_err(|e| format!("{e:#}"))));
                 }
@@ -827,6 +797,7 @@ fn properties_window(ui: &Rc<Ui>, tracks: Vec<Track>, skipped: usize, current: V
             let mut errors = Vec::new();
             let (mut fresh_files, mut shown_at) = (HashMap::new(), std::time::Instant::now());
             glib::timeout_add_local(Duration::from_millis(50), move || loop {
+                let _job = &job;
                 let got = rx.try_recv();
                 if shown_at.elapsed() >= SHOW_EVERY || matches!(got, Err(std::sync::mpsc::TryRecvError::Disconnected)) {
                     ui.apply_reprobe(&std::mem::take(&mut fresh_files));
@@ -860,31 +831,27 @@ fn properties_window(ui: &Rc<Ui>, tracks: Vec<Track>, skipped: usize, current: V
 // File operations
 
 pub fn file_ops(ui: &Rc<Ui>, preset: Option<Op>) {
-    let tracks: Vec<Track> = ui.selected().iter().map(|t| (**t).clone()).collect();
+    let tracks = selected(ui);
     if tracks.is_empty() {
         return message(ui, "Select the files first.");
     }
     read_first(ui, "Reading tags", move |cancel| each(&tracks, cancel, |t| (t.clone(), tags::fields(t))), move |ui, items| {
-        file_ops_window(ui, preset, Rc::new(items))
+        file_ops_window(ui, preset, Arc::new(items))
     });
 }
 
-fn file_ops_window(ui: &Rc<Ui>, preset: Option<Op>, items: Rc<Vec<(Track, Fields)>>) {
+fn file_ops_window(ui: &Rc<Ui>, preset: Option<Op>, items: Arc<Vec<(Track, Fields)>>) {
     let mem = Remember(ui, "fileops");
-    let win = window(ui, match preset {
+    let win = window(&ui.win, match preset {
         Some(Op::Move) => "Move files",
         Some(Op::Copy) => "Copy files",
         Some(Op::Rename) => "Rename files",
         None => "File operations",
-    }, 760);
-    win.set_default_height(600);
+    }, 760, 600);
     let g = grid();
     let op = gtk::DropDown::from_strings(&fileops::OPS.iter().map(|o| o.1).collect::<Vec<_>>());
     let preset_index = preset.and_then(|p| fileops::OPS.iter().position(|o| o.0 == p)).map(|i| i as u32);
     op.set_selected(preset_index.unwrap_or_else(|| mem.num("op", 0).min(fileops::OPS.len() as u32 - 1)));
-    let folder = gtk::Entry::new();
-    folder.set_text(&mem.get("folder").unwrap_or_else(|| home().join("Music").to_string_lossy().into_owned()));
-    let choose = gtk::Button::with_label("Choose…");
     let pattern = gtk::Entry::new();
     let pattern_for = |o: u32| match fileops::OPS[o as usize].0 {
         Op::Rename => Remember(ui, "fileops").get("pattern_rename").unwrap_or_else(|| fileops::DEFAULT_RENAME.into()),
@@ -893,43 +860,74 @@ fn file_ops_window(ui: &Rc<Ui>, preset: Option<Op>, items: Rc<Vec<(Track, Fields
     pattern.set_text(&pattern_for(op.selected()));
     let prune = gtk::CheckButton::with_label("Remove empty source folders");
     prune.set_active(mem.get("prune").as_deref() != Some("0"));
-    let preview = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).wrap_mode(gtk::WrapMode::WordChar).build();
-    let scroll = gtk::ScrolledWindow::builder().child(&preview).vexpand(true).hexpand(true).min_content_height(120).build();
+    let (scroll, preview) = text_view(gtk::WrapMode::WordChar, 120);
 
     row(&g, 0, "Operation", &op);
-    g.attach(&label("Destination folder"), 0, 1, 1, 1);
-    folder.set_hexpand(true);
-    g.attach(&folder, 1, 1, 1, 1);
-    g.attach(&choose, 2, 1, 1, 1);
+    let (folder, choose) = folder_row(&g, 1, "Destination folder", &win, &mem.folder("Music"));
     row(&g, 2, "File name pattern", &pattern);
     g.attach(&prune, 1, 3, 2, 1);
     g.attach(&label("Preview"), 0, 4, 3, 1);
     g.attach(&scroll, 0, 5, 3, 1);
-    let (bbox, cancel, go) = buttons("Run");
+    let (bbox, [cancel, go]) = button_row(["Cancel", "Run"]);
     g.attach(&bbox, 0, 6, 3, 1);
     win.set_child(Some(&g));
 
     let steps: Rc<RefCell<Vec<fileops::Step>>> = Rc::default();
-    let refresh = {
-        let (op, folder, choose, pattern, prune, preview, steps, items, go) =
-            (op.clone(), folder.clone(), choose.clone(), pattern.clone(), prune.clone(), preview.clone(), steps.clone(), items.clone(), go.clone());
+    // Set while files are being moved or copied: no other plan is made meanwhile, nor another run begun beside it.
+    let running = Rc::new(Cell::new(false));
+    let usable = {
+        let (op, folder, choose, pattern, prune, running) = (op.clone(), folder.clone(), choose.clone(), pattern.clone(), prune.clone(), running.clone());
         Rc::new(move || {
-            let o = fileops::OPS[op.selected() as usize].0;
-            folder.set_sensitive(o != Op::Rename);
-            choose.set_sensitive(o != Op::Rename);
-            prune.set_sensitive(matches!(o, Op::Move | Op::Rename));
-            let dest = PathBuf::from(folder.text().as_str());
-            let plan = fileops::plan(&items, o, (o != Op::Rename).then_some(dest.as_path()), &pattern.text());
-            let mut text = String::new();
-            for s in &plan {
-                match &s.dst {
-                    Ok(d) => text.push_str(&format!("{}\n  → {}\n", s.src, d.display())),
-                    Err(e) => text.push_str(&format!("{}\n  ✗ {e}\n", s.src)),
-                }
+            let (o, idle) = (fileops::OPS[op.selected() as usize].0, !running.get());
+            op.set_sensitive(idle);
+            pattern.set_sensitive(idle);
+            folder.set_sensitive(idle && o != Op::Rename);
+            choose.set_sensitive(idle && o != Op::Rename);
+            prune.set_sensitive(idle && matches!(o, Op::Move | Op::Rename));
+        })
+    };
+    let refresh = {
+        let (op, folder, pattern, preview, steps, items, go) =
+            (op.clone(), folder.clone(), pattern.clone(), preview.clone(), steps.clone(), items.clone(), go.clone());
+        let (running, usable) = (running.clone(), usable.clone());
+        // Which files are there already is asked on a thread, after a pause in typing: on a share that takes a while. Until the answer
+        // to what is typed now has come nothing can be run.
+        let latest = Rc::new(Cell::new(0u32));
+        Rc::new(move || {
+            if running.get() {
+                return;
             }
-            go.set_sensitive(plan.iter().any(|s| s.dst.is_ok()));
-            preview.buffer().set_text(&text);
-            *steps.borrow_mut() = plan;
+            let o = fileops::OPS[op.selected() as usize].0;
+            usable();
+            go.set_sensitive(false);
+            let mine = latest.get().wrapping_add(1);
+            latest.set(mine);
+            let (latest, items, preview, steps, go) = (latest.clone(), items.clone(), preview.clone(), steps.clone(), go.clone());
+            let (dest, pattern) = (PathBuf::from(folder.text().as_str()), pattern.text().to_string());
+            glib::timeout_add_local_once(Duration::from_millis(if mine == 1 { 0 } else { 250 }), move || {
+                if latest.get() != mine {
+                    return;
+                }
+                let work = move || {
+                    let plan = fileops::plan(&items, o, (o != Op::Rename).then_some(dest.as_path()), &pattern);
+                    let mut text = String::new();
+                    for s in plan.iter().take(PREVIEWED) {
+                        match &s.dst {
+                            Ok(d) => text.push_str(&format!("{}\n  → {}\n", s.src, d.display())),
+                            Err(e) => text.push_str(&format!("{}\n  ✗ {e}\n", s.src)),
+                        }
+                    }
+                    text.extend(and_more(plan.len()));
+                    (plan, text)
+                };
+                background(work, move |(plan, text)| {
+                    if latest.get() == mine {
+                        go.set_sensitive(plan.iter().any(|s| s.dst.is_ok()));
+                        preview.buffer().set_text(&text);
+                        *steps.borrow_mut() = plan;
+                    }
+                });
+            });
         })
     };
     {
@@ -946,14 +944,7 @@ fn file_ops_window(ui: &Rc<Ui>, preset: Option<Op>, items: Rc<Vec<(Track, Fields
         e.connect_changed(move |_| r());
     }
     refresh();
-    {
-        let (ui, w, f) = (ui.clone(), win.clone(), folder.clone());
-        choose.connect_clicked(move |_| choose_folder(&ui, &w, &f));
-    }
-    {
-        let w = win.clone();
-        cancel.connect_clicked(move |_| w.close());
-    }
+    closes(&cancel, &win);
     {
         let (ui, w) = (ui.clone(), win.clone());
         go.connect_clicked(move |b| {
@@ -966,11 +957,18 @@ fn file_ops_window(ui: &Rc<Ui>, preset: Option<Op>, items: Rc<Vec<(Track, Fields
             }
             mem.set("prune", if prune.is_active() { 1 } else { 0 });
             b.set_sensitive(false);
+            running.set(true);
+            usable();
             let todo: Vec<fileops::Step> = steps.borrow().iter().filter(|s| s.dst.is_ok()).cloned().collect();
             let prune = prune.is_active() && matches!(o, Op::Move | Op::Rename);
             let (tx, rx) = channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let job = ui.begin_job(&stop);
             std::thread::spawn(move || {
                 for s in todo {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let r = fileops::run(&s, o);
                     if r.is_ok() && prune {
                         fileops::remove_empty_folders(std::path::Path::new(&s.src));
@@ -979,10 +977,12 @@ fn file_ops_window(ui: &Rc<Ui>, preset: Option<Op>, items: Rc<Vec<(Track, Fields
                 }
             });
             let (ui, w, preview) = (ui.clone(), w.clone(), preview.clone());
+            let (running, usable) = (running.clone(), usable.clone());
             let mut log = String::new();
             let mut failed = false;
             let (mut moved, mut shown_at) = (HashMap::<String, String>::new(), std::time::Instant::now());
             glib::timeout_add_local(Duration::from_millis(50), move || loop {
+                let _job = &job;
                 let got = rx.try_recv();
                 if !moved.is_empty() && (shown_at.elapsed() >= SHOW_EVERY || matches!(got, Err(std::sync::mpsc::TryRecvError::Disconnected))) {
                     ui.update_tracks(|t| moved.get(&t.path).map(|to| Track { path: to.clone(), ..t.clone() }));
@@ -1011,6 +1011,8 @@ fn file_ops_window(ui: &Rc<Ui>, preset: Option<Op>, items: Rc<Vec<(Track, Fields
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        running.set(false);
+                        usable();
                         if failed {
                             preview.buffer().set_text(&log);
                         } else {

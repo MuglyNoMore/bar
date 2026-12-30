@@ -1,243 +1,327 @@
-//! Rate changes use libsoxr. Linux loads it on demand. Windows ships
-//! the DLL alongside Barfoo and Android links it statically.
+//! Changes of sample rate: libsoxr's constant-rate engine for linear phase, in Rust.
+//!
+//! [design.rs](soxr/design.rs), [plan.rs](soxr/plan.rs) and [stages.rs](soxr/stages.rs) are ported from libsoxr (LGPL): which filters a
+//! change of rate takes, and what they do to the samples. The transforms ([fft.rs](soxr/fft.rs)) are barfoo's own. Up to 20 bits of
+//! precision everything is done in f32, above that in f64, whatever goes in and comes out. Where the processor has AVX2 and FMA the stages
+//! take vectors ([simd.rs](soxr/simd.rs)); the results may then differ by rounding.
+//!
+//! `BARFOO_SOXR=plain` forces the portable code.
+
+mod design;
+mod fft;
+mod plan;
+mod samples;
+mod simd;
+mod stages;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
 use anyhow::{ensure, Context, Result};
-use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr};
-use std::ptr::{null, null_mut, NonNull};
-use std::sync::OnceLock;
+use plan::Plan;
+pub(crate) use samples::{Comes, Goes, Input};
+use samples::{put, take, weave};
+use simd::{Aligned, Real};
+use stages::{Design, Fifo, State};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-type Handle = *mut c_void;
-type Error = *const c_char;
+/// How many times higher a rate can become. (A file may say that it has one of 1 Hz, and each step would take gigabytes.)
+const MOST_UP: u64 = 1024;
 
-// libsoxr's public soxr.h ABI. Use the library's constructors for its defaults.
-#[repr(C)]
-struct Io {
-    input: c_int,
-    output: c_int,
-    scale: f64,
-    reserved: *mut c_void,
-    flags: c_ulong,
+/// Frames taken through all stages at once, so that they stay in the cache.
+const AT_ONCE: usize = 1024;
+/// The same where whoever makes them has tables that take most of the cache, so that these come and go less often: what a frame of a SACD has.
+const FILL_AT_ONCE: usize = 4704;
+
+/// Whether to use AVX2 and FMA.
+fn wide() -> bool {
+    static WIDE: OnceLock<bool> = OnceLock::new();
+    *WIDE.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        let has = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has = false;
+        has && std::env::var_os("BARFOO_SOXR").is_none_or(|v| v != "plain")
+    })
 }
 
-#[repr(C)]
-struct Quality {
-    precision: f64,
-    phase: f64,
-    passband: f64,
-    stopband: f64,
-    reserved: *mut c_void,
-    flags: c_ulong,
+/// The filters for a change of rate, shared by all streams that have the same: rates, precision and whether they are for vectors.
+type Key = (u32, u32, u8, bool);
+type Shared<S> = Mutex<HashMap<Key, Weak<Design<S>>>>;
+
+/// What the stages can work in.
+trait Work: Real {
+    fn shared() -> &'static Shared<Self>;
 }
 
-macro_rules! api {
-    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)+) => {
-        struct Api {
-            $($name: unsafe extern "C" fn($($ty),*) -> $ret,)+
-            #[cfg(not(any(windows, target_os = "android")))]
-            _library: libloading::Library,
-        }
-
-        #[cfg(any(windows, target_os = "android"))]
-        fn load() -> Option<Api> {
-            #[cfg_attr(windows, link(name = "soxr"))]
-            #[cfg_attr(target_os = "android", link(name = "soxr", kind = "static"))]
-            extern "C" { $(fn $name($($arg: $ty),*) -> $ret;)+ }
-            Some(Api { $($name,)+ })
-        }
-
-        #[cfg(not(any(windows, target_os = "android")))]
-        fn load() -> Option<Api> {
-            // SAFETY: retain the library for the lifetime of all the function pointers.
-            unsafe {
-                let library = libloading::Library::new("libsoxr.so.0").ok()?;
-                Some(Api {
-                    $($name: *library.get(stringify!($name).as_bytes()).ok()?,)+
-                    _library: library,
-                })
+macro_rules! work {
+    ($t:ty) => {
+        impl Work for $t {
+            fn shared() -> &'static Shared<Self> {
+                static SHARED: OnceLock<Shared<$t>> = OnceLock::new();
+                SHARED.get_or_init(Default::default)
             }
         }
     };
 }
+work!(f32);
+work!(f64);
 
-api! {
-    soxr_io_spec(input: c_int, output: c_int) -> Io;
-    soxr_quality_spec(recipe: c_ulong, flags: c_ulong) -> Quality;
-    soxr_create(from: f64, to: f64, channels: c_uint, error: *mut Error, io: *const Io, quality: *const Quality, runtime: *const c_void) -> Handle;
-    soxr_process(ctx: Handle, input: *const c_void, frames: usize, used: *mut usize, output: *mut c_void, capacity: usize, written: *mut usize) -> Error;
-    soxr_delay(ctx: Handle) -> f64;
-    soxr_clear(ctx: Handle) -> Error;
-    soxr_delete(ctx: Handle) -> ();
+/// All channels' stages.
+struct Channels<S> {
+    /// `wide` says what it was made for, and is only true where the processor has it.
+    design: Arc<Design<S>>,
+    wide: bool,
+    /// For each channel its stages and what came out of them.
+    states: Vec<(Vec<State<S>>, Fifo<S>)>,
+    scratch: Aligned<S>,
+}
+
+/// Room that a thread needs for its lanes. Kept for its memory.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    float: Option<Aligned<f32>>,
+    double: Option<Aligned<f64>>,
+}
+
+/// One channel of a stream, for whichever thread takes it on.
+pub(crate) enum Lane<'a> {
+    Float(&'a Design<f32>, bool, &'a mut (Vec<State<f32>>, Fifo<f32>)),
+    Double(&'a Design<f64>, bool, &'a mut (Vec<State<f64>>, Fifo<f64>)),
+}
+
+/// Room for some of a lane's next samples, in what its stages work in.
+pub(crate) enum Room<'a> {
+    Float(&'a mut [f32]),
+    Double(&'a mut [f64]),
+}
+
+impl Lane<'_> {
+    /// Takes in this channel's next `frames` samples: `make` writes them, those from its first argument on, as many as there is room for.
+    pub fn fill(&mut self, frames: usize, scratch: &mut Scratch, mut make: impl FnMut(usize, Room)) {
+        // SAFETY: `wide` is only true where the processor has what it says.
+        unsafe {
+            match self {
+                Lane::Float(design, wide, state) => through(design, *wide, state, enough(&mut scratch.float, design.scratch), (frames, FILL_AT_ONCE), |at, to| make(at, Room::Float(to))),
+                Lane::Double(design, wide, state) => through(design, *wide, state, enough(&mut scratch.double, design.scratch), (frames, FILL_AT_ONCE), |at, to| make(at, Room::Double(to))),
+            }
+        }
+    }
+}
+
+/// The room that is there, or a new one where a stream with other filters left too little.
+fn enough<S: Real>(room: &mut Option<Aligned<S>>, len: usize) -> &mut Aligned<S> {
+    if room.as_ref().is_some_and(|r| r.len() < len) {
+        *room = None;
+    }
+    room.get_or_insert_with(|| Aligned::new(len))
+}
+
+/// Takes `frames` samples of one channel through its stages, `at_once` at a time. `make` writes those from the place it is told on.
+///
+/// # Safety
+/// The processor must have what `wide` says.
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+unsafe fn through<S: Work>(design: &Design<S>, wide: bool, (stages, out): &mut (Vec<State<S>>, Fifo<S>), scratch: &mut [S], (frames, at_once): (usize, usize), mut make: impl FnMut(usize, &mut [S])) {
+    for start in (0..frames).step_by(at_once) {
+        let n = at_once.min(frames - start);
+        make(start, std::slice::from_raw_parts_mut(stages[0].fifo.room(n), n));
+        stages[0].fifo.written(n);
+        #[cfg(target_arch = "x86_64")]
+        if wide {
+            design.run::<S::Wide>(stages, out, scratch);
+            continue;
+        }
+        design.run::<S::Plain>(stages, out, scratch);
+    }
+}
+
+impl<S: Work> Channels<S> {
+    fn new(channels: usize, plan: &Plan, key: Key) -> Self {
+        let mut shared = S::shared().lock().unwrap_or_else(|e| e.into_inner());
+        let design = shared.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+            #[cfg(target_arch = "x86_64")]
+            let new = if key.3 { Design::new::<S::Wide>(plan) } else { Design::new::<S::Plain>(plan) };
+            #[cfg(not(target_arch = "x86_64"))]
+            let new = Design::new::<S::Plain>(plan);
+            let design = Arc::new(new);
+            shared.retain(|_, d| d.strong_count() > 0);
+            shared.insert(key, Arc::downgrade(&design));
+            design
+        });
+        let states = (0..channels).map(|_| (design.states(), Fifo::new())).collect();
+        let mut new = Channels { scratch: Aligned::new(design.scratch), design, wide: key.3, states };
+        new.reset();
+        new
+    }
+
+    fn reset(&mut self) {
+        for (stages, out) in &mut self.states {
+            self.design.reset(stages);
+            out.clear();
+        }
+    }
+
+    /// Takes in `frames`.
+    ///
+    /// # Safety
+    /// They must be where `input` says, for each channel.
+    unsafe fn run<T: Real + Into<f64>, I: Goes<T>>(&mut self, input: Input<I>, frames: usize) {
+        let ch = self.states.len();
+        for (c, state) in self.states.iter_mut().enumerate() {
+            let ((from, step), wide) = (input.channel(c, ch), self.wide);
+            through(&self.design, wide, state, &mut self.scratch, (frames, AT_ONCE), |at, to| take::<I, T, S>(from.wrapping_add(at * step), step, to.len(), to.as_mut_ptr(), wide));
+        }
+    }
+
+    /// Frames that came out of all of them.
+    fn ready(&self) -> usize {
+        self.states.iter().map(|(_, out)| out.len()).min().unwrap_or(0)
+    }
+
+    /// Hands over what came out, up to `most` frames, and forgets the rest.
+    fn give<T: Real, O: Comes<T>>(&mut self, most: usize) -> Result<Vec<O>>
+    where
+        S: Into<f64>,
+    {
+        let (ch, frames) = (self.states.len(), self.ready().min(most));
+        let count = frames.checked_mul(ch).context("resampler output too large")?;
+        let mut all: Vec<O> = Vec::new();
+        all.try_reserve_exact(count)?;
+        let to = all.as_mut_ptr();
+        let from: Vec<*const S> = self.states.iter().map(|(_, out)| out.samples().as_ptr()).collect();
+        // SAFETY: there is room for `count`, and all of them are written: each channel has as many frames or more.
+        unsafe {
+            let done = if self.wide { O::rows(&from, frames, to) } else { 0 };
+            if let [left, right] = from[..] {
+                weave::<S, T, O>(left.add(done), right.add(done), frames - done, to.add(2 * done), self.wide);
+            } else {
+                for (c, from) in from.iter().enumerate() {
+                    put::<S, T, O>(from.add(done), frames - done, to.add(done * ch).wrapping_add(c), ch, self.wide);
+                }
+            }
+            all.set_len(count);
+        }
+        self.states.iter_mut().for_each(|(_, out)| out.clear());
+        Ok(all)
+    }
+}
+
+enum Engine {
+    Float(Channels<f32>),
+    Double(Channels<f64>),
+}
+
+macro_rules! either {
+    ($engine:expr, $e:ident => $do:expr) => {
+        match $engine {
+            Engine::Float($e) => $do,
+            Engine::Double($e) => $do,
+        }
+    };
 }
 
 pub(crate) struct Stream<T> {
-    api: &'static Api,
-    ctx: NonNull<c_void>,
+    engine: Engine,
     channels: usize,
-    ratio: f64,
-    /// The channels one after another, going in and coming out. Kept for its memory.
-    planes: Vec<T>,
+    io_ratio: f64,
+    /// Frames so far, and whether the end was reached.
+    samples_in: u64,
+    samples_out: u64,
+    ended: bool,
+    kind: std::marker::PhantomData<T>,
 }
-
-// Each stream has exclusive ownership of its filter state.
-unsafe impl<T: Send> Send for Stream<T> {}
 
 impl Stream<f32> {
     pub fn float(channels: usize, from: u32, to: u32, precision: u8) -> Result<Self> {
-        Self::create(channels, from, to, precision, 4) // SOXR_FLOAT32_S
+        Self::new(channels, from, to, precision, wide())
+    }
+
+    /// The stream's channels, which several threads can share out. Each has to take in the next `frames` samples, in any pieces. `made` then
+    /// has what came out.
+    pub fn lanes(&mut self, frames: usize) -> Result<Vec<Lane<'_>>> {
+        ensure!(!self.ended || frames == 0, "the resampler's stream has ended");
+        self.samples_in += frames as u64;
+        Ok(match &mut self.engine {
+            Engine::Float(e) => e.states.iter_mut().map(|s| Lane::Float(&e.design, e.wide, s)).collect(),
+            Engine::Double(e) => e.states.iter_mut().map(|s| Lane::Double(&e.design, e.wide, s)).collect(),
+        })
     }
 }
 
 impl Stream<f64> {
     pub fn double(channels: usize, from: u32, to: u32, precision: u8) -> Result<Self> {
-        Self::create(channels, from, to, precision, 5) // SOXR_FLOAT64_S
+        Self::new(channels, from, to, precision, wide())
     }
 }
 
-fn check(error: Error) -> Result<()> {
-    // SAFETY: libsoxr returns a null pointer or a NUL-terminated diagnostic.
-    ensure!(error.is_null(), "SoX resampling failed: {}", unsafe { CStr::from_ptr(error) }.to_string_lossy());
-    Ok(())
-}
-
-/// Interleaved samples to one plane after another.
-fn split<T: Copy>(from: &[T], ch: usize, to: &mut [T]) {
-    let frames = from.len() / ch;
-    if frames == 0 {
-        return;
-    }
-    if ch == 2 {
-        let (left, right) = to.split_at_mut(frames);
-        for ((f, l), r) in from.chunks_exact(2).zip(left).zip(right) {
-            (*l, *r) = (f[0], f[1]);
-        }
-        return;
-    }
-    for (c, plane) in to.chunks_exact_mut(frames).enumerate() {
-        for (f, t) in from.chunks_exact(ch).zip(plane) {
-            *t = f[c];
-        }
-    }
-}
-
-/// Planes that begin `stride` samples apart to interleaved ones, as many as `to` holds.
-fn join<T: Copy>(from: &[T], stride: usize, ch: usize, to: &mut [T]) {
-    if ch == 2 {
-        for ((t, l), r) in to.chunks_exact_mut(2).zip(from).zip(&from[stride..]) {
-            (t[0], t[1]) = (*l, *r);
-        }
-        return;
-    }
-    for c in 0..ch {
-        for (t, f) in to.chunks_exact_mut(ch).zip(&from[c * stride..]) {
-            t[c] = *f;
-        }
-    }
-}
-
-impl<T: Copy + Default> Stream<T> {
-    fn create(channels: usize, from: u32, to: u32, precision: u8, format: c_int) -> Result<Self> {
-        static API: OnceLock<Option<Api>> = OnceLock::new();
+impl<T: Real + Into<f64>> Stream<T> {
+    fn new(channels: usize, from: u32, to: u32, precision: u8, wide: bool) -> Result<Self> {
         ensure!(channels > 0 && from > 0 && to > 0 && from != to, "invalid resampling parameters");
-        let api = API.get_or_init(load).as_ref().context("sample rate conversion requires libsoxr, which could not be loaded")?;
-        let mut error = null();
-        // SAFETY: the two typed constructors select matching sample formats, a plane for each channel.
-        let ctx = unsafe {
-            let io = (api.soxr_io_spec)(format, format);
-            // SOXR_16_BITQ through SOXR_32_BITQ, linear phase.
-            let recipe = match precision { 16 => 3, 20 => 4, 24 => 5, 28 => 6, 32 => 7, _ => anyhow::bail!("unsupported SoX precision: {precision}") };
-            let quality = (api.soxr_quality_spec)(recipe, 0);
-            (api.soxr_create)(from.into(), to.into(), channels.try_into()?, &mut error, &io, &quality, null())
-        };
-        check(error)?;
-        Ok(Self { api, ctx: NonNull::new(ctx).context("cannot create SoX resampler")?, channels, ratio: to as f64 / from as f64, planes: Vec::new() })
+        ensure!(to as u64 <= from as u64 * MOST_UP, "can't resample {from} Hz to {to} Hz");
+        let plan = Plan::new(from, to, precision)?;
+        let key = (from, to, precision, wide);
+        let engine = if plan.double { Engine::Double(Channels::new(channels, &plan, key)) } else { Engine::Float(Channels::new(channels, &plan, key)) };
+        Ok(Stream { engine, channels, io_ratio: plan.io_ratio, samples_in: 0, samples_out: 0, ended: false, kind: std::marker::PhantomData })
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        // SAFETY: exclusive access to a live stream.
-        check(unsafe { (self.api.soxr_clear)(self.ctx.as_ptr()) })
+        either!(&mut self.engine, e => e.reset());
+        (self.samples_in, self.samples_out, self.ended) = (0, 0, false);
+        Ok(())
     }
 
-    /// A missing input ends the stream. A zero-length packet does not.
-    pub fn run(&mut self, data: Option<&[T]>) -> Result<Vec<T>> {
-        let input = data.unwrap_or_default();
-        ensure!(input.len() % self.channels == 0, "incomplete PCM frame");
-        if data.is_some() && input.is_empty() {
-            return Ok(Vec::new());
-        }
-        let frames = input.len() / self.channels;
-        let ctx = self.ctx.as_ptr();
-        // SAFETY: this is our own live handle. Delay counts output frames.
-        let delay = unsafe { (self.api.soxr_delay)(ctx) };
-        let cap = (frames as f64 * self.ratio + delay + 1.5) as usize;
-        let ch = self.channels;
-        let count = cap.checked_mul(ch).context("resampler output too large")?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(count)?;
-        // Mono needs no planes of its own. libsoxr takes interleaved channels too, but is slower with them.
-        let (source, target) = if ch == 1 {
-            out.resize(count, T::default());
-            (input, &mut out[..])
-        } else {
-            let total = input.len().checked_add(count).context("resampler output too large")?;
-            if self.planes.len() < total {
-                self.planes.try_reserve(total - self.planes.len())?;
-                self.planes.resize(total, T::default());
-            }
-            let (source, target) = self.planes[..total].split_at_mut(input.len());
-            split(input, ch, source);
-            (&*source, target)
+    /// Interleaved frames. A missing input ends the stream. A zero-length packet does not.
+    pub fn run(&mut self, data: Option<&[T]>) -> Result<Vec<T>>
+    where
+        T: Goes<T> + Comes<T>,
+    {
+        let Some(input) = data else {
+            return self.finish();
         };
-        let from: Vec<*const T> = (0..ch).map(|c| source[c * frames..].as_ptr()).collect();
-        let to: Vec<*mut T> = target.chunks_exact_mut(cap).map(|plane| plane.as_mut_ptr()).collect();
-        let mut written = 0;
-        let ptr = data.map_or(null(), |_| from.as_ptr().cast());
-        // SAFETY: there is a plane for each channel, of `frames` samples going in and room for `cap` coming out.
-        // A null input count pointer asks libsoxr to accept the entire packet.
-        check(unsafe {
-            (self.api.soxr_process)(ctx, ptr, frames, null_mut(), to.as_ptr().cast_mut().cast(), cap, &mut written)
-        })?;
-        if ch == 1 {
-            out.truncate(written);
-        } else {
-            out.resize(written * ch, T::default());
-            join(&self.planes[input.len()..], cap, ch, &mut out);
-        }
+        ensure!(input.len() % self.channels == 0, "incomplete PCM frame");
+        // SAFETY: the slice holds that many.
+        unsafe { self.convert(Input::Frames(input.as_ptr()), input.len() / self.channels) }
+    }
+
+    /// The same for samples of any kind.
+    ///
+    /// # Safety
+    /// `frames` must be where `input` says, for each channel.
+    pub unsafe fn convert<I: Goes<T>, O: Comes<T>>(&mut self, input: Input<I>, frames: usize) -> Result<Vec<O>> {
+        ensure!(!self.ended || frames == 0, "the resampler's stream has ended");
+        self.samples_in += frames as u64;
+        either!(&mut self.engine, e => e.run(input, frames));
+        self.made()
+    }
+
+    /// Interleaved frames that came out since the last ones.
+    pub fn made<O: Comes<T>>(&mut self) -> Result<Vec<O>> {
+        let out: Vec<O> = either!(&mut self.engine, e => e.give::<T, O>(usize::MAX)?);
+        self.samples_out += (out.len() / self.channels) as u64;
         Ok(out)
     }
-}
 
-impl<T> Drop for Stream<T> {
-    fn drop(&mut self) {
-        // SAFETY: this is the owning handle, released exactly once.
-        unsafe { (self.api.soxr_delete)(self.ctx.as_ptr()) }
+    /// Ends the stream: silence goes in until everything has come out.
+    pub fn finish<O: Comes<T>>(&mut self) -> Result<Vec<O>>
+    where
+        T: Goes<T>,
+    {
+        const FRAMES: usize = 1024;
+        let all = if self.ended { 0 } else { (self.samples_in as f64 / self.io_ratio + 0.5) as u64 };
+        let left = all.saturating_sub(self.samples_out).try_into()?;
+        self.ended = true;
+        let silence = [T::default(); FRAMES];
+        let planes = vec![silence.as_ptr(); self.channels];
+        either!(&mut self.engine, e => {
+            while e.ready() < left {
+                // SAFETY: each plane has so many.
+                unsafe { e.run(Input::Planes(&planes), FRAMES) };
+            }
+            e.give::<T, O>(left)
+        })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn channels_together_as_one_by_one() {
-        for ch in [2usize, 3, 6, 8] {
-            let input: Vec<f32> = (0..ch * 20_000).map(|i| (i as i32).wrapping_mul(897_321_123) as f32 / 4294967296.).collect();
-            let run = |data: &[f32], ch: usize| {
-                let mut s = Stream::float(ch, 96_000, 44_100, 28).unwrap();
-                let mut all = Vec::new();
-                // Packets of different lengths, one of them empty.
-                let mut at = 0;
-                for n in [1, 5000, 0, 7, 4096, 9000, 20_000] {
-                    let end = (at + n).min(20_000);
-                    all.extend(s.run(Some(&data[at * ch..end * ch])).unwrap());
-                    at = end;
-                }
-                all.extend(s.run(None).unwrap());
-                all
-            };
-            let together = run(&input, ch);
-            for c in 0..ch {
-                let one: Vec<f32> = input.iter().skip(c).step_by(ch).copied().collect();
-                assert!(together.iter().skip(c).step_by(ch).copied().eq(run(&one, 1)), "channel {c} of {ch}");
-            }
-        }
-    }
-}
+mod tests;

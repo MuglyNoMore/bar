@@ -27,17 +27,51 @@ fn tag(xml: &str, name: &str) -> Option<String> {
 }
 
 /// Longest reply taken from a renderer: its SOAP answers and device description are far smaller.
-const MAX_REPLY: u64 = 1 << 20;
+const MAX_REPLY: usize = 1 << 20;
+
+/// The bytes of a whole reply, when its head is all there and gives the body's length.
+fn reply_length(raw: &[u8]) -> Option<usize> {
+    let head = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let fields = String::from_utf8_lossy(&raw[..head]);
+    let mut fields = fields.lines().filter_map(|l| l.split_once(':'));
+    let body: usize = fields.find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))?.1.trim().parse().ok()?;
+    body.checked_add(head + 4)
+}
+
+/// How long a whole reply may take, and each part of it.
+const REPLY: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+const PART: Duration = Duration::from_secs(5);
 
 fn http(addr: SocketAddr, request: &str) -> Result<(u16, String)> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    s.set_read_timeout(Some(PART))?;
+    s.set_write_timeout(Some(PART))?;
+    let until = Instant::now() + REPLY;
     s.write_all(request.as_bytes())?;
     let mut raw = Vec::new();
-    s.take(MAX_REPLY + 1).read_to_end(&mut raw)?;
-    if raw.len() as u64 > MAX_REPLY {
-        bail!("{addr} sent a reply of more than {MAX_REPLY} bytes");
+    let mut part = [0u8; 1 << 14];
+    // Where the reply ends, once its head says so. Otherwise it goes on until the device closes the connection, which some
+    // that do say so never do.
+    let mut end = None;
+    while end.is_none_or(|end| raw.len() < end) {
+        match s.read(&mut part) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&part[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+        if raw.len() > MAX_REPLY {
+            bail!("{addr} sent a reply of more than {MAX_REPLY} bytes");
+        }
+        if Instant::now() > until {
+            bail!("{addr} takes too long to reply");
+        }
+        // A head is far shorter than this.
+        if end.is_none() && raw.len() < 1 << 16 {
+            end = reply_length(&raw);
+        }
     }
+    raw.truncate(end.unwrap_or(usize::MAX));
     let text = String::from_utf8_lossy(&raw).into_owned();
     let status = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
     let body = text.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default();
@@ -146,12 +180,19 @@ fn scan(wanted: Option<&dyn Fn(&Renderer) -> bool>) -> Result<Vec<Renderer>> {
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut last_send = None;
     let mut buf = [0u8; 4096];
-    while Instant::now() < deadline {
-        if last_send.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(1)) {
+    while seen.len() < 256 && Instant::now() < deadline + Duration::from_secs(20) {
+        // One that is slow to describe itself doesn't lose those whose answers wait meanwhile.
+        let late = Instant::now() >= deadline;
+        if !late && last_send.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(1)) {
             sock.send_to(search.as_bytes(), "239.255.255.250:1900")?;
             last_send = Some(Instant::now());
         }
-        let Ok((n, _)) = sock.recv_from(&mut buf) else { continue };
+        let Ok((n, _)) = sock.recv_from(&mut buf) else {
+            if late {
+                break;
+            }
+            continue;
+        };
         let reply = String::from_utf8_lossy(&buf[..n]);
         let Some(location) = reply
             .lines()
@@ -269,6 +310,17 @@ impl Renderer {
         self.soap(action, &[(uri, url.to_string()), (md, meta)]).map(|_| ())
     }
 
+    /// Take back what was queued with `set_uri`. Not every renderer accepts that.
+    pub fn clear_next(&self) -> Result<()> {
+        self.soap("SetNextAVTransportURI", &[("NextURI", String::new()), ("NextURIMetaData", String::new())]).map(|_| ())
+    }
+
+    /// One at `addr`, whatever is there.
+    #[cfg(test)]
+    pub fn at(addr: SocketAddr) -> Self {
+        Renderer { id: String::new(), name: "test".into(), model: String::new(), addr, control: "/".into(), rendering: None, local_ip: addr.ip() }
+    }
+
     pub fn play(&self) -> Result<()> {
         self.soap("Play", &[("Speed", "1".into())]).map(|_| ())
     }
@@ -325,13 +377,63 @@ mod tests {
         assert_eq!(esc("T\x01wo\0 & <\u{FFFF}é>\t"), "Two &amp; &lt;é&gt;\t");
     }
 
+    /// Devices that leave the connection open after their reply.
+    #[test]
+    fn a_reply_ends_where_it_says() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // In pieces, with more after the body, and one that doesn't keep its word.
+        let replies: [&[&str]; 4] = [
+            &["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"],
+            &["HTTP/1.1 500 No\r\ncontent-", "length:  5 \r\n\r", "\nhe", "llo there"],
+            &["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"],
+            &["HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nhello"],
+        ];
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for pieces in replies {
+                let mut c = listener.accept().unwrap().0;
+                let _ = c.read(&mut [0u8; 1024]);
+                for piece in pieces {
+                    let _ = c.write_all(piece.as_bytes());
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                open.push(c);
+            }
+            std::thread::sleep(Duration::from_secs(20));
+        });
+        let begun = Instant::now();
+        let get = || http(addr, "GET / HTTP/1.0\r\n\r\n");
+        assert_eq!(get().unwrap(), (200, "hello".to_string()));
+        assert_eq!(get().unwrap(), (500, "hello".to_string()));
+        assert_eq!(get().unwrap(), (200, String::new()));
+        assert!(begun.elapsed() < Duration::from_secs(2));
+        assert!(get().is_err());
+    }
+
+    /// A device that never stops sending a little doesn't hold up the player.
+    #[test]
+    fn a_reply_that_drips_is_given_up() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut c = listener.accept().unwrap().0;
+            while c.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let begun = Instant::now();
+        assert!(http(addr, "GET / HTTP/1.0\r\n\r\n").is_err());
+        assert!(begun.elapsed() < Duration::from_secs(8), "{:?}", begun.elapsed());
+    }
+
     #[test]
     fn replies_over_the_limit_are_refused() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let head = b"HTTP/1.0 200 OK\r\n\r\n";
         // A renderer on 127.0.0.1 whose replies are this many bytes in all.
-        let sizes = [head.len() + 100, MAX_REPLY as usize, 4 << 20];
+        let sizes = [head.len() + 100, MAX_REPLY, 4 << 20];
         std::thread::spawn(move || {
             for size in sizes {
                 let (mut c, _) = listener.accept().unwrap();
@@ -351,7 +453,7 @@ mod tests {
         let (status, body) = get().unwrap();
         assert_eq!((status, body.len()), (200, 100));
         let (status, body) = get().unwrap();
-        assert_eq!((status, body.len()), (200, MAX_REPLY as usize - head.len()));
+        assert_eq!((status, body.len()), (200, MAX_REPLY - head.len()));
         assert!(get().is_err());
     }
 }

@@ -69,16 +69,7 @@ const CRC16_TABLE: [[u16; 256]; 16] = {
 /// CRC-8 of `data`.
 #[inline]
 pub fn crc8(data: &[u8]) -> u8 {
-    crc8_update(0, data)
-}
-
-/// Continues a CRC-8 over more data.
-#[inline]
-pub fn crc8_update(mut crc: u8, data: &[u8]) -> u8 {
-    for &b in data {
-        crc = CRC8_TABLE[(crc ^ b) as usize];
-    }
-    crc
+    data.iter().fold(0, |crc, &b| CRC8_TABLE[(crc ^ b) as usize])
 }
 
 /// CRC-16 of `data`.
@@ -167,6 +158,7 @@ pub fn crc16_update_portable(crc: u16, data: &[u8]) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::made::Lcg;
     use super::*;
 
     fn crc16_bitwise(data: &[u8]) -> u16 {
@@ -193,13 +185,8 @@ mod tests {
     fn both_implementations_match_bitwise_on_long_inputs() {
         // Long enough for the carry-less multiply code where the processor has it: every
         // length around its steps of 16 and 64 bytes, from every starting CRC that matters.
-        let mut seed = 0x1234_5678_9abc_def0u64;
-        let data: Vec<u8> = (0..1500)
-            .map(|_| {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (seed >> 56) as u8
-            })
-            .collect();
+        let mut rng = Lcg(0x1234_5678_9abc_def0);
+        let data: Vec<u8> = (0..1500).map(|_| rng.signed(8) as u8).collect();
         for len in (0..420).chain([511, 512, 513, 1023, 1024, 1025, 1499, 1500]) {
             let want = crc16_bitwise(&data[..len]);
             assert_eq!(crc16(&data[..len]), want, "length {len}");

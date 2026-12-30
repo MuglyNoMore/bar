@@ -5,9 +5,11 @@
 //! there is one, holds what is missing from them, and both together are lossless.
 use super::{
     encode::{field, general, header, limit, split, Format, Stream, SAFE},
+    finish::{apart, store, Fill, Last},
     predict::{apply, Pass, TRAINING},
     shaping::Profile,
     short,
+    wave::Pairs,
     words::{exp, exp_part, log, sample, select, step, Entropy, Put, Words, Writer},
     FALSE_STEREO, FIRST, HYBRID, INT32, JOINT, MONO,
 };
@@ -411,17 +413,12 @@ pub(super) fn unpack<const N: usize>(
     passes: &mut [Pass],
     flags: u32,
     frames: usize,
+    last: &mut Last,
     out: &mut [i32],
     stride: usize,
 ) -> Result<u32> {
-    let joint = |v: &mut [i32; 2]| {
-        if flags & JOINT != 0 && N == 2 {
-            v[1] = v[1].wrapping_sub(v[0] >> 1);
-            v[0] = v[0].wrapping_add(v[1]);
-        }
-    };
     // One channel then predicts the other from its exact samples, which the .wv doesn't have.
-    let apart = flags & super::CROSS != 0 && passes.iter().any(|p| p.term() < 0);
+    let alone = flags & super::CROSS != 0 && passes.iter().any(|p| p.term() < 0);
     let mut crc = u32::MAX;
     // A whole number of times eight frames, so that the delay ring starts each batch in order.
     const BATCH: usize = 2048;
@@ -440,7 +437,7 @@ pub(super) fn unpack<const N: usize>(
                 *x = [x[0].wrapping_add(v[0]), x[1].wrapping_add(v[1])];
             }
         };
-        if rest.is_some() && apart {
+        if rest.is_some() && alone {
             add(batch, exact);
             for p in passes.iter_mut() {
                 p.both::<N>(batch, exact);
@@ -451,29 +448,32 @@ pub(super) fn unpack<const N: usize>(
                 add(batch, exact);
             }
         }
-        batch.iter_mut().for_each(joint);
-        if let Some(rest) = &mut rest {
-            exact.iter_mut().for_each(joint);
+        let mut joint = N == 2 && flags & JOINT != 0;
+        let done = if let Some(rest) = &mut rest {
             if flags & SHAPED != 0 {
+                if joint {
+                    apart(batch);
+                    apart(exact);
+                    joint = false;
+                }
                 if flags & NEW_SHAPING != 0 {
                     rest.shape.undo::<N, true>(batch, exact);
                 } else {
                     rest.shape.undo::<N, false>(batch, exact);
                 }
             }
-        }
-        let done: &[[i32; 2]] = if rest.is_some() { exact } else { batch };
-        crc = super::sum_frames::<N>(crc, done);
-        for (out, x) in out[start * stride..].chunks_mut(stride).zip(done) {
-            out[..N].copy_from_slice(&x[..N]);
-        }
+            exact
+        } else {
+            batch
+        };
+        crc = store::<N>(done, crc, joint, last, &mut out[start * stride..], stride, flags & FALSE_STEREO != 0)?;
     }
     Ok(crc)
 }
 
-/// Turns a lossy block's samples of `n` channels into left-justified ones. They can be a little
-/// larger than the format allows, and are clipped.
-pub(super) fn finish(samples: &mut [i32], n: usize, stride: usize, storage: u32, mut shift: u32, info: [u32; 4]) {
+/// Turns a lossy block's samples into left-justified ones. They can be a little larger than the format
+/// allows, and are clipped.
+pub(super) fn finish(samples: &mut [i32], storage: u32, mut shift: u32, info: [u32; 4]) {
     let [sent, zeros, ones, dups] = info;
     let low = 32 - 8 * storage;
     let mut fill = [zeros, ones, dups];
@@ -491,24 +491,21 @@ pub(super) fn finish(samples: &mut [i32], n: usize, stride: usize, storage: u32,
     }
     shift &= 31;
     let most = i32::MAX >> low >> shift;
-    if fill == [0; 3] && n == stride {
+    let [zeros, ones, dups] = fill;
+    clip(samples, Fill::new(zeros, ones, dups), most, low + shift);
+}
+compiled! {
+    fn clip(samples: &mut [i32], fill: Fill, most: i32, up: u32) as clip_plain
+}
+#[inline(always)]
+fn clip_plain(samples: &mut [i32], fill: Fill, most: i32, up: u32) {
+    if fill.by == 0 {
         for v in samples {
-            *v = (*v).max(!most).min(most) << (low + shift);
+            *v = (*v).max(!most).min(most) << up;
         }
-        return;
-    }
-    for frame in samples.chunks_mut(stride) {
-        for v in &mut frame[..n] {
-            let mut x = *v;
-            if fill[0] != 0 {
-                x <<= fill[0];
-            } else if fill[1] != 0 {
-                x = !(!x << fill[1]);
-            } else if fill[2] != 0 {
-                let bit = x & 1;
-                x = (x.wrapping_add(bit) << fill[2]).wrapping_sub(bit);
-            }
-            *v = x.clamp(!most, most) << (low + shift);
+    } else {
+        for v in samples {
+            *v = fill.low(*v).max(!most).min(most) << up;
         }
     }
 }
@@ -643,18 +640,10 @@ impl Coder {
 ///
 /// # Safety
 /// For all of them: the processor must have what they are made with.
-pub(super) trait Lanes: Copy {
-    const PAIRS: usize;
-    /// `PAIRS` pairs.
-    unsafe fn load(p: *const i32) -> Self;
-    unsafe fn store(self, p: *mut i32);
+pub(super) trait Lanes: Pairs {
     /// The same pair everywhere.
     unsafe fn pairs(a: i32, b: i32) -> Self;
     unsafe fn first(self) -> (i32, i32);
-    unsafe fn add(self, o: Self) -> Self;
-    unsafe fn sub(self, o: Self) -> Self;
-    unsafe fn and(self, o: Self) -> Self;
-    unsafe fn or(self, o: Self) -> Self;
     /// Half of it where the mask is set.
     unsafe fn halve(self, mask: Self) -> Self;
     /// The two channels exchanged where the mask was set that `swapper` was given.
@@ -662,10 +651,6 @@ pub(super) trait Lanes: Copy {
     unsafe fn swapper(self) -> Self {
         self
     }
-    /// `predict::apply` with a weight under 2^20.
-    unsafe fn apply(self, weight: Self) -> Self;
-    /// `self` with the sign of `a * b`, or 0 where either is 0.
-    unsafe fn signed(self, a: Self, b: Self) -> Self;
     unsafe fn clamp(self, most: Self) -> Self;
     /// Each pair and all after it added up, `after` being that for the vector after this one.
     unsafe fn sums(self, after: Self) -> Self;
@@ -682,7 +667,7 @@ impl Pair {
         Self([f(self.0[0], o.0[0]), f(self.0[1], o.0[1])])
     }
 }
-impl Lanes for Pair {
+impl Pairs for Pair {
     const PAIRS: usize = 1;
     #[inline(always)]
     unsafe fn load(p: *const i32) -> Self {
@@ -691,14 +676,6 @@ impl Lanes for Pair {
     #[inline(always)]
     unsafe fn store(self, p: *mut i32) {
         p.cast::<[i32; 2]>().write(self.0)
-    }
-    #[inline(always)]
-    unsafe fn pairs(a: i32, b: i32) -> Self {
-        Self([a, b])
-    }
-    #[inline(always)]
-    unsafe fn first(self) -> (i32, i32) {
-        (self.0[0], self.0[1])
     }
     #[inline(always)]
     unsafe fn add(self, o: Self) -> Self {
@@ -717,17 +694,6 @@ impl Lanes for Pair {
         self.with(o, |a, b| a | b)
     }
     #[inline(always)]
-    unsafe fn halve(self, mask: Self) -> Self {
-        self.with(mask, |a, m| a >> (m & 1))
-    }
-    #[inline(always)]
-    unsafe fn swap(self, mask: Self) -> Self {
-        // A predictor does it for both channels or for none.
-        let [a, b] = self.0;
-        let x = (a ^ b) & mask.0[0];
-        Self([a ^ x, b ^ x])
-    }
-    #[inline(always)]
     unsafe fn apply(self, weight: Self) -> Self {
         self.with(weight, |x, w| apply(w, x))
     }
@@ -738,6 +704,27 @@ impl Lanes for Pair {
             if (a.0[c] != 0) & (b.0[c] != 0) { (self.0[c] ^ sign) - sign } else { 0 }
         };
         Self([one(0), one(1)])
+    }
+}
+impl Lanes for Pair {
+    #[inline(always)]
+    unsafe fn pairs(a: i32, b: i32) -> Self {
+        Self([a, b])
+    }
+    #[inline(always)]
+    unsafe fn first(self) -> (i32, i32) {
+        (self.0[0], self.0[1])
+    }
+    #[inline(always)]
+    unsafe fn halve(self, mask: Self) -> Self {
+        self.with(mask, |a, m| a >> (m & 1))
+    }
+    #[inline(always)]
+    unsafe fn swap(self, mask: Self) -> Self {
+        // A predictor does it for both channels or for none.
+        let [a, b] = self.0;
+        let x = (a ^ b) & mask.0[0];
+        Self([a ^ x, b ^ x])
     }
     #[inline(always)]
     unsafe fn clamp(self, most: Self) -> Self {

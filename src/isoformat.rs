@@ -340,9 +340,21 @@ fn best_of(p: &Prefs, versions: &[Format], multichannel: bool) -> Option<usize> 
     versions.iter().enumerate().filter(|(_, f)| f.multichannel() == multichannel).min_by_key(|(i, f)| (rank(f, list), *i)).map(|(i, _)| i)
 }
 
-/// Is a stereo version wanted, given whether a multichannel one was found?
-pub fn wants_stereo(found_multichannel: bool) -> bool {
-    prefs().both || !found_multichannel
+/// One choice for a whole disc whose titles have a format each: those in the best-ranked multichannel format and, when wanted
+/// or when there are none, those in the best-ranked stereo one. Only main titles count, at least half as long as the longest of
+/// that kind: a short bonus (a one-song extra, a video's soundtrack) can't displace the album, and isn't added.
+pub fn main_titles(formats: &[Format], length: impl Fn(usize) -> f64) -> [Vec<usize>; 2] {
+    let pick = |multi: bool| -> Vec<usize> {
+        let of_kind = || (0..formats.len()).filter(|&i| formats[i].multichannel() == multi);
+        let longest = of_kind().map(&length).fold(0.0, f64::max);
+        let main: Vec<usize> = of_kind().filter(|&i| length(i) >= longest * 0.5).collect();
+        let theirs: Vec<Format> = main.iter().map(|&i| formats[i].clone()).collect();
+        let Some(b) = best(&theirs, multi) else { return Vec::new() };
+        main.into_iter().filter(|&i| formats[i] == theirs[b]).collect()
+    };
+    let multi = pick(true);
+    let stereo = if prefs().both || multi.is_empty() { pick(false) } else { Vec::new() };
+    [multi, stereo]
 }
 
 /// Are all versions being listed: while reading again for a refresh (see `every`), or
@@ -466,7 +478,7 @@ pub fn library_discs() -> Vec<String> {
     let Some(c) = db() else { return Vec::new() };
     let Ok(mut st) = c.prepare("SELECT DISTINCT path FROM tracks WHERE subtrack > 0 ORDER BY path") else { return Vec::new() };
     let paths = st.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect::<Vec<_>>()).unwrap_or_default();
-    paths.into_iter().filter(|p| p.to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(p)).collect()
+    paths.into_iter().filter(|p| crate::metabase::is_iso(p)).collect()
 }
 
 /// Read every version of each disc (its table of contents, not the audio), noting their

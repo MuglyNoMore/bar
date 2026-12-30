@@ -12,8 +12,10 @@
 //! one long wait: six cycles each here. The loop in `rows` fills that time with the prediction, of
 //! all channels side by side, of a row read `BEHIND` rows earlier. The samples then go into
 //! columns, one for each channel, where matrices and output take eight rows at a time.
+//!
+//! `intel` has another loop for Intel's processors without AVX-512.
 
-use super::fast::{group, power, Fast, Part, WideMatrix, COLUMN, WIDE_TERMS};
+use super::fast::{group, power, Fast, Part, WideMatrix, COLUMN, ROOM};
 use super::*;
 use std::arch::x86_64::*;
 
@@ -90,6 +92,9 @@ pub struct Plan {
     lows: [u64; CHANNELS],
     orders: [u64; 2],
     run: Option<Run>,
+    /// For `intel`'s loop, and that when it is to be used.
+    lean: intel::Lean,
+    lean_run: Option<intel::Run>,
 }
 
 /// The last eight rows of `Work::outputs` and `Work::errors` of a substream's last block.
@@ -111,6 +116,13 @@ pub struct Work {
     errors: [[i64; 8]; MAX_UNIT + 16],
     /// The window with the row's bypassed bits on top.
     aside: [[u64; 8]; MAX_UNIT + 2],
+    /// The substream's bytes as `intel` reads them.
+    pub turned: intel::Turned,
+}
+
+/// Whether to use `intel`'s loop where there is no AVX-512.
+pub fn lean() -> bool {
+    crate::flac::slow_vpmulld()
 }
 
 /// Read, predict, or read a row and predict the one `BEHIND` before it.
@@ -478,37 +490,49 @@ fn chosen(n: usize, group: usize, wide: bool) -> Run {
 }
 
 impl Plan {
-    fn make(&mut self, s: &Part, wide: bool) {
+    /// Bring it up to date after a header. What nobody has changed for a channel stays.
+    fn make(&mut self, s: &mut Part, wide: bool, lean: bool) {
         let n = s.channels.len();
-        self.bypass = s.bypass as u64;
+        let bypass = s.bypass as u64;
         let mut most = [0; CHANNELS];
         let mut orders = [0; 2];
-        for (k, (ch, quantiser)) in s.channels.iter().zip(s.quantiser).enumerate() {
+        for (k, (ch, quantiser)) in s.channels.iter_mut().zip(s.quantiser).enumerate() {
+            let news = std::mem::take(&mut ch.news);
             let low = ch.lsbs - quantiser;
             most[k] = low as usize + if ch.huffman > 0 { 9 } else { 0 };
+            orders = [ch.orders[0].max(orders[0]), ch.orders[1].max(orders[1])];
+            if news & news::FILTER != 0 {
+                self.shift[k] = ch.shifts[(ch.orders[0] == 0) as usize] as i64;
+                for i in 0..8 {
+                    self.a[i][k] = ch.a[i] as i64;
+                }
+                for i in 0..4 {
+                    self.b[i][k] = ch.b[i] as i64;
+                }
+            }
+            let last = k + 1 == n;
+            if news == 0 && self.quantiser[k] == *quantiser as i64 && !(last && self.bypass != bypass) {
+                continue;
+            }
             // What follows a row's last residual are the next row's bypassed bits.
-            let ahead = low + if k + 1 == n { s.bypass } else { 0 };
+            let ahead = low + if last { s.bypass } else { 0 };
             self.readings[k] = Reading { codes: &CODES[ch.huffman & 3], low: low as u64, next: 55u64.wrapping_sub(ahead as u64) & 63 | 9 << 8 };
-            let middle = match (ch.huffman, low) {
-                (0, 0) => 0,
-                (0, _) => 1 << (low - 1),
-                (kind, _) => ((4i64 << low) >> kind) as i32,
-            };
             self.down[k] = 64 - low as i64;
             self.low[k] = low as i64;
-            self.add[k] = ch.offset.wrapping_sub(middle) as i64;
+            self.add[k] = ch.add(low) as i64;
             self.quantiser[k] = *quantiser as i64;
             self.mask[k] = -1i64 << quantiser;
-            self.shift[k] = ch.shifts[(ch.orders[0] == 0) as usize] as i64;
-            orders = [ch.orders[0].max(orders[0]), ch.orders[1].max(orders[1])];
-            for i in 0..8 {
-                self.a[i][k] = ch.a[i] as i64;
-            }
-            for i in 0..4 {
-                self.b[i][k] = ch.b[i] as i64;
+            if lean {
+                // SAFETY: who makes a plan has AVX2.
+                unsafe { self.lean.channel(k, n, ch.huffman & 3, low, ahead, self.add[k]) };
             }
         }
+        self.bypass = bypass;
         self.orders = orders.map(|o| o as u64);
+        self.lean_run = if lean && !wide { intel::chosen(&most[..n], s.bypass as usize, s.quantiser) } else { None };
+        if self.lean_run.is_some() {
+            return;
+        }
         let group = group(&most[..n], s.bypass as usize);
         self.lows = [0; CHANNELS];
         self.lows[0] = self.bypass;
@@ -519,16 +543,19 @@ impl Plan {
     }
 }
 
+// Here, as it takes `register!` from above.
+mod intel;
+
 /// `read_and_predict` with rows of eight numbers or four.
 ///
 /// # Safety
 /// `usable()`, and `bits` over what `Fast::load` was given.
 #[target_feature(enable = "avx2,bmi1,bmi2,movbe")]
-unsafe fn go<const WIDE: bool>(s: Part, which: usize, fast: &mut Fast, bits: &mut Bits, done: usize, rows: usize) {
+unsafe fn go<const WIDE: bool>(mut s: Part, which: usize, fast: &mut Fast, bits: &mut Bits, done: usize, rows: usize) {
     let lanes = if WIDE { 8 } else { 4 };
     let (plan, work, past) = (&mut fast.plans[which], &mut fast.work, &mut fast.past[which]);
     if s.changed {
-        plan.make(&s, fast.wide);
+        plan.make(&mut s, fast.wide, fast.lean);
     }
     if s.fresh {
         *past = [[0; 8]; 16];
@@ -545,11 +572,30 @@ unsafe fn go<const WIDE: bool>(s: Part, which: usize, fast: &mut Fast, bits: &mu
     copy(past, work.outputs.as_mut_ptr().cast(), 2 * lanes);
     copy(past.add(8 * lanes), work.errors.as_mut_ptr().cast(), 2 * lanes);
 
+    if let Some(run) = plan.lean_run {
+        intel::go(run, &s, plan, work, &fast.data, bits, &mut fast.bypassed, rows);
+    } else {
+        loops::<WIDE>(&s, plan, work, &fast.data, bits, &mut fast.bypassed, rows);
+    }
+    let work = &fast.work;
+    copy(work.outputs.as_ptr().cast::<i64>().add(rows * lanes), past, 2 * lanes);
+    copy(work.errors.as_ptr().cast::<i64>().add(rows * lanes), past.add(8 * lanes), 2 * lanes);
+    columns::<WIDE>(work.outputs.as_ptr().cast::<i64>().add(8 * lanes), &mut fast.columns[s.min..s.min + s.channels.len()], done, rows);
+}
+
+/// Read and predict a block with the loop of `rows`.
+///
+/// # Safety
+/// As for `go`.
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,movbe")]
+unsafe fn loops<const WIDE: bool>(s: &Part, plan: &Plan, work: &mut Work, data: &[u8; ROOM], bits: &mut Bits, bypassed: &mut [i32], rows: usize) {
+    let lanes = if WIDE { 8 } else { 4 };
     let (byte, bit) = (bits.at() / 8, bits.at() as u64 % 8);
-    let load = |from: usize| u64::from_be_bytes(*fast.data[from..].first_chunk().unwrap());
+    let load = |from: usize| u64::from_be_bytes(*data[from..].first_chunk().unwrap());
     let used = 7 + bit;
     let window = load(byte) << bit | load(byte + 7) >> (63 - used);
-    let start = fast.data.as_ptr();
+    let start = data.as_ptr();
     work.aside.as_flattened_mut()[0] = window;
     let window = window << s.bypass;
     let mut at = Place { data: start.add(byte + 7 + (used as usize >> 3)), window, used: used & 7, index: window >> 55 };
@@ -558,16 +604,12 @@ unsafe fn go<const WIDE: bool>(s: Part, which: usize, fast: &mut Fast, bits: &mu
     }
     bits.go_to(8 * at.data.offset_from(start) as usize - 63 + at.used as usize);
 
-    let work = &fast.work;
-    copy(work.outputs.as_ptr().cast::<i64>().add(rows * lanes), past, 2 * lanes);
-    copy(work.errors.as_ptr().cast::<i64>().add(rows * lanes), past.add(8 * lanes), 2 * lanes);
     if s.bypass > 0 {
         let saved = work.aside.as_flattened();
-        for (i, to) in fast.bypassed[..rows].iter_mut().enumerate() {
+        for (i, to) in bypassed[..rows].iter_mut().enumerate() {
             *to = (saved[i * lanes] >> (64 - s.bypass)) as i32;
         }
     }
-    columns::<WIDE>(work.outputs.as_ptr().cast::<i64>().add(8 * lanes), &mut fast.columns[s.min..s.min + s.channels.len()], done, rows);
 }
 
 #[inline]
@@ -645,11 +687,11 @@ macro_rules! term {
     };
 }
 
-/// `matrix` with `N` terms. In assembly, as the compiler makes something else of the
-/// multiplications.
+/// `matrix` with `N` terms, which takes a bit of the stream if `BIT`. In assembly, as the compiler makes something else
+/// of the multiplications.
 #[target_feature(enable = "avx2")]
-unsafe fn matrix_of<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
-    let (coeffs, one) = (m.coeffs.map(|c| c as i64), (m.bit != NO_BIT) as i32);
+unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
+    let coeffs = m.coeffs.map(|c| c as i64);
     std::arch::asm!(
         "2:
         vpxor xmm0, xmm0, xmm0
@@ -667,15 +709,18 @@ unsafe fn matrix_of<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to: 
         "vpsrlq ymm0, ymm0, 14
         vpsllq ymm1, ymm1, 18
         vpblendd ymm0, ymm0, ymm1, 0xaa
-        vpand ymm0, ymm0, ymm4
+        vpand ymm0, ymm0, ymm4",
+        ".if {BIT}
         vmovdqu ymm2, [{bits} + {at}]
         vpsrld ymm2, ymm2, xmm5
         vpand ymm2, ymm2, ymm6
         vpaddd ymm0, ymm0, ymm2
-        vmovdqu [{to} + {at}], ymm0
+        .endif",
+        "vmovdqu [{to} + {at}], ymm0
         add {at}, 32
         js 2b",
         N = const N,
+        BIT = const BIT as usize,
         f0 = in(reg) from[0].add(rows),
         f1 = in(reg) from[1].add(rows),
         f2 = in(reg) from[2].add(rows),
@@ -689,7 +734,7 @@ unsafe fn matrix_of<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to: 
         bits = in(reg) bits.add(rows),
         in("ymm4") _mm256_set1_epi32(mask),
         in("xmm5") _mm_cvtsi32_si128(m.bit as i32),
-        in("ymm6") _mm256_set1_epi32(one),
+        in("ymm6") _mm256_set1_epi32(1),
         in("ymm7") _mm256_set1_epi64x(coeffs[8]),
         in("ymm8") _mm256_set1_epi64x(coeffs[0]),
         in("ymm9") _mm256_set1_epi64x(coeffs[1]),
@@ -736,8 +781,11 @@ unsafe fn many_terms<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to:
 #[target_feature(enable = "avx2")]
 pub unsafe fn matrix(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
     type Way = unsafe fn(&Matrix, &[*const i32; TERMS], *mut i32, usize, i32, *const i32);
-    static WAYS: [Way; TERMS + 1] = [matrix_of::<0>, matrix_of::<1>, matrix_of::<2>, matrix_of::<3>, matrix_of::<4>, matrix_of::<5>, matrix_of::<6>, matrix_of::<7>, matrix_of::<8>, matrix_of::<9>, many_terms::<10>];
-    WAYS[m.terms](m, from, to, rows, mask, bits)
+    macro_rules! ways {
+        ($($n:literal)*) => { [$([matrix_of::<$n, false>, matrix_of::<$n, true>],)* [many_terms::<10>; 2]] };
+    }
+    static WAYS: [[Way; 2]; TERMS + 1] = ways!(0 1 2 3 4 5 6 7 8 9);
+    WAYS[m.terms][(m.bit != NO_BIT) as usize](m, from, to, rows, mask, bits)
 }
 
 /// Shift the samples of `N` columns to where they belong, by the number beside each, and put them
@@ -859,11 +907,12 @@ unsafe fn shifted<const N: usize, const SHIFTED: bool>(from: &[(*const i32, i32)
     _mm256_testz_si256(range, _mm256_set1_epi32(-1 << 24)) != 0
 }
 
-/// `bits::sums`: the data is folded onto its last 16 bytes, which the tables finish.
+/// `bits::sums` of 16 bytes or more: the data is folded onto its last 16 bytes, which the tables finish.
+/// What the length has beyond whole blocks is taken first, after the checksum's start, as what is 0 before a number
+/// doesn't count.
 #[target_feature(enable = "avx2,pclmulqdq")]
 fn folded_sums(data: &[u8]) -> (u8, u8) {
     let turn = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
-    let (fours, rest) = data.as_chunks::<64>();
     macro_rules! load {
         ($from:expr) => {
             // SAFETY: 16 bytes of a slice's array.
@@ -878,10 +927,31 @@ fn folded_sums(data: &[u8]) -> (u8, u8) {
     }
     const NEXT: [i64; 2] = [power(128), power(192)];
     const FOUR: [i64; 2] = [power(512), power(576)];
+    // Read from the sixteenth less `n` on, the one takes the first `n` of 16 bytes in opposite order, and the other has the
+    // checksum's start above them.
+    static START: [u8; 32] = {
+        let mut t = [0; 32];
+        t[16] = 0xa2;
+        t
+    };
+    static FIRST: [u8; 32] = {
+        let mut t = [0x80; 32];
+        let mut i = 0;
+        while i < 16 {
+            t[i] = 15 - i as u8;
+            i += 1;
+        }
+        t
+    };
     let next = _mm_set_epi64x(NEXT[1], NEXT[0]);
-    let mut parity = _mm_setzero_si128();
-    // The checksum so far, as the bits before what is left.
-    let mut v = _mm_cvtsi32_si128(0xa2);
+    let (first, data) = data.split_at(data.len() % 16);
+    // SAFETY: the first bytes have others after them, sixteen in all; the table has 16 from any of these places on.
+    let mut v = unsafe { _mm_shuffle_epi8(_mm_loadu_si128(first.as_ptr().cast()), _mm_loadu_si128(FIRST.as_ptr().add(16 - first.len()).cast())) };
+    let mut parity = v;
+    // The checksum so far, as the byte before those.
+    // SAFETY: as above.
+    v = _mm_or_si128(v, unsafe { _mm_loadu_si128(START.as_ptr().add(16 - first.len()).cast()) });
+    let (fours, rest) = data.as_chunks::<64>();
     if let Some((first, more)) = fours.split_first() {
         let four = _mm_set_epi64x(FOUR[1], FOUR[0]);
         macro_rules! each {
@@ -901,8 +971,7 @@ fn folded_sums(data: &[u8]) -> (u8, u8) {
         }
         v = fold!(fold!(fold!(a, next, b), next, c), next, d);
     }
-    let (blocks, rest) = rest.as_chunks::<16>();
-    for b in blocks {
+    for b in rest.as_chunks::<16>().0 {
         let b = load!(b);
         parity = _mm_xor_si128(parity, b);
         v = fold!(v, next, _mm_shuffle_epi8(b, turn));
@@ -915,7 +984,7 @@ fn folded_sums(data: &[u8]) -> (u8, u8) {
     let high = _mm_clmulepi64_si128::<0x01>(v, _mm_cvtsi64_si128(const { power(64) }));
     let v = _mm_xor_si128(high, _mm_move_epi64(v));
     let crc = bits::remainder(_mm_extract_epi64::<1>(v) as u8, (_mm_cvtsi128_si64(v) as u64).to_be_bytes());
-    bits::sums_from((p ^ p >> 8) as u8, crc, rest)
+    ((p ^ p >> 8) as u8, crc)
 }
 
 /// `bits::sums`, by carry-less multiplication where there is any.
@@ -944,33 +1013,39 @@ pub fn move_past(channels: &mut [Channel], past: &mut Past, back: bool) {
     }
 }
 
-/// `wide_matrix` with `N` terms, whose numbers change over the access unit if it is `MOVING`.
+/// One of Atmos's matrices with `N` terms on `rows` rows, whose numbers change over the access unit if it is `MOVING`. Up to
+/// seven rows more are written.
+///
+/// # Safety
+/// `usable()`, and room for whole vectors in all columns.
 #[target_feature(enable = "avx2")]
-unsafe fn wide_matrix_of<const N: usize, const MOVING: bool>(m: &WideMatrix, rows: usize) {
-    // The sums of eight rows, the even and the odd ones. In assembly, as the compiler makes something
-    // else of the multiplications.
+pub unsafe fn wide_matrix_of<const N: usize, const MOVING: bool>(m: &WideMatrix, rows: usize) {
+    // The sums of some vectors of rows, for each the even and the odd ones. In assembly, as the compiler makes something
+    // else of the multiplications. One term after the other: with up to sixteen of them there are no registers for
+    // their numbers and places, and loading those again for each vector took longer than multiplying.
     macro_rules! sums {
-        ($by:expr, $at:expr) => {{
-            let (mut even, mut odd) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        ($by:expr, $at:expr, $($n:literal $even:ident $odd:ident)*) => {{
+            $(let (mut $even, mut $odd) = (_mm256_setzero_si256(), _mm256_setzero_si256());)*
             for i in 0..N {
                 std::arch::asm!(
-                    "vpbroadcastd {c}, dword ptr [{by}]
-                    vpmuldq {x}, {c}, [{from}]
-                    vmovshdup {y}, [{from}]
-                    vpmuldq {y}, {y}, {c}
-                    vpaddq {even}, {even}, {x}
-                    vpaddq {odd}, {odd}, {y}",
+                    "vpbroadcastd {c}, dword ptr [{by}]",
+                    $(concat!(
+                        "vpmuldq {x}, {c}, [{from} + 32*", $n, "]
+                        vmovshdup {y}, [{from} + 32*", $n, "]
+                        vpmuldq {y}, {y}, {c}
+                        vpaddq {", stringify!($even), "}, {", stringify!($even), "}, {x}
+                        vpaddq {", stringify!($odd), "}, {", stringify!($odd), "}, {y}"
+                    ),)*
                     by = in(reg) $by.as_ptr().add(i),
                     from = in(reg) m.from[i].add($at),
                     c = out(ymm_reg) _,
                     x = out(ymm_reg) _,
                     y = out(ymm_reg) _,
-                    even = inout(ymm_reg) even,
-                    odd = inout(ymm_reg) odd,
+                    $($even = inout(ymm_reg) $even, $odd = inout(ymm_reg) $odd,)*
                     options(nostack, readonly, preserves_flags),
                 );
             }
-            (even, odd)
+            [$([$even, $odd]),*]
         }};
     }
     let (mask, ones) = (_mm256_set1_epi32(m.mask), _mm256_set1_epi32(m.bits));
@@ -978,39 +1053,43 @@ unsafe fn wide_matrix_of<const N: usize, const MOVING: bool>(m: &WideMatrix, row
     let part = |row: i64| m.part + row * m.step;
     let mut parts = [_mm256_setr_epi64x(part(0), part(2), part(4), part(6)), _mm256_setr_epi64x(part(1), part(3), part(5), part(7))];
     let on = _mm256_set1_epi64x(8 * m.step);
-    for at in (0..rows).step_by(8) {
-        let (mut even, mut odd) = sums!(m.coeffs, at);
-        if MOVING {
-            let changes = sums!(m.deltas, at);
-            // A shift by 18 with the sign, which there is none of for 64 bits.
-            let high = _mm256_set1_epi64x(i64::MIN);
-            let less = _mm256_set1_epi64x(1 << 45);
-            for ((sum, change), part) in [&mut even, &mut odd].into_iter().zip([changes.0, changes.1]).zip(&mut parts) {
-                let change = _mm256_sub_epi64(_mm256_srli_epi64::<18>(_mm256_xor_si256(change, high)), less);
-                let low = _mm256_mul_epu32(change, *part);
-                let up = _mm256_slli_epi64::<32>(_mm256_mul_epu32(_mm256_srli_epi64::<32>(change), *part));
-                *sum = _mm256_add_epi64(*sum, _mm256_add_epi64(low, up));
-                *part = _mm256_add_epi64(*part, on);
+    macro_rules! rows {
+        ($at:expr, $($which:tt)*) => {
+            let mut sums = sums!(m.coeffs, $at, $($which)*);
+            if MOVING {
+                let changes = sums!(m.deltas, $at, $($which)*);
+                // A shift by 18 with the sign, which there is none of for 64 bits.
+                let high = _mm256_set1_epi64x(i64::MIN);
+                let less = _mm256_set1_epi64x(1 << 45);
+                for (sums, changes) in sums.iter_mut().zip(&changes) {
+                    for ((sum, change), part) in sums.iter_mut().zip(changes).zip(&mut parts) {
+                        let change = _mm256_sub_epi64(_mm256_srli_epi64::<18>(_mm256_xor_si256(*change, high)), less);
+                        let low = _mm256_mul_epu32(change, *part);
+                        let up = _mm256_slli_epi64::<32>(_mm256_mul_epu32(_mm256_srli_epi64::<32>(change), *part));
+                        *sum = _mm256_add_epi64(*sum, _mm256_add_epi64(low, up));
+                        *part = _mm256_add_epi64(*part, on);
+                    }
+                }
             }
-        }
-        // Only 32 bits of each sum are wanted, so the sign needn't be shifted in.
-        let sum = _mm256_blend_epi32::<0xaa>(_mm256_srli_epi64::<18>(even), _mm256_slli_epi64::<14>(odd));
-        let bits = _mm256_and_si256(_mm256_srl_epi32(_mm256_loadu_si256(m.bypassed.add(at).cast()), bit), ones);
-        _mm256_storeu_si256(m.to.add(at).cast(), _mm256_add_epi32(_mm256_and_si256(sum, mask), bits));
+            for (n, [even, odd]) in sums.iter().enumerate() {
+                let at = $at + 8 * n;
+                // Only 32 bits of each sum are wanted, so the sign needn't be shifted in.
+                let sum = _mm256_blend_epi32::<0xaa>(_mm256_srli_epi64::<18>(*even), _mm256_slli_epi64::<14>(*odd));
+                let bits = _mm256_and_si256(_mm256_srl_epi32(_mm256_loadu_si256(m.bypassed.add(at).cast()), bit), ones);
+                _mm256_storeu_si256(m.to.add(at).cast(), _mm256_add_epi32(_mm256_and_si256(sum, mask), bits));
+            }
+        };
     }
-}
-
-/// Work out one of Atmos's matrices on `rows` rows. Up to seven more are written.
-///
-/// # Safety
-/// `usable()`, and room for whole vectors in all columns.
-pub unsafe fn wide_matrix(m: &WideMatrix, rows: usize) {
-    type Way = unsafe fn(&WideMatrix, usize);
-    macro_rules! ways {
-        ($($n:literal)*) => { [$([wide_matrix_of::<$n, false>, wide_matrix_of::<$n, true>]),*] };
+    let mut at = 0;
+    // As many as an access unit has at 48 kHz.
+    while at + 32 < rows {
+        rows!(at, 0 a0 b0 1 a1 b1 2 a2 b2 3 a3 b3 4 a4 b4);
+        at += 40;
     }
-    static WAYS: [[Way; 2]; WIDE_TERMS + 1] = ways!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17);
-    WAYS[m.terms][m.moving as usize](m, rows)
+    while at < rows {
+        rows!(at, 0 a0 b0);
+        at += 8;
+    }
 }
 
 /// Shift a column's samples to where they belong and give them to `to`, clipped to 24 bits. Gives all

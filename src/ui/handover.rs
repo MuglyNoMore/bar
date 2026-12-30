@@ -151,16 +151,14 @@ mod tests {
 
     #[test]
     fn files_reach_the_first() {
-        let dir = std::env::temp_dir().join(format!("barfoo-handover-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::Folder::new("handover");
         let secs = Duration::from_secs;
         let first = begin(&dir, &[], secs(5)).unwrap().expect("nobody else");
         assert!(first.take().is_none());
         // Twelve at once, one without a file.
         let others: Vec<_> = (0..12)
             .map(|i| {
-                let dir = dir.clone();
+                let dir = dir.to_path_buf();
                 std::thread::spawn(move || {
                     let files: Vec<PathBuf> = if i == 0 { vec![] } else { vec![format!("C:\\Müsic\\{i} \"q\".flac").into(), "b".into()] };
                     begin(&dir, &files, Duration::from_secs(20)).unwrap().is_none()
@@ -178,7 +176,7 @@ mod tests {
             assert!(got.contains(&format!("C:\\Müsic\\{i} \"q\".flac").into()));
         }
         // The first closes without taking it: the next takes over, and no note is left.
-        let d = dir.clone();
+        let d = dir.to_path_buf();
         let next = std::thread::spawn(move || begin(&d, &["x".into()], Duration::from_secs(20)).unwrap());
         std::thread::sleep(Duration::from_millis(300));
         drop(first);
@@ -188,6 +186,5 @@ mod tests {
         assert!(begin(&dir, &["y".into()], Duration::from_millis(100)).unwrap().is_none());
         assert_eq!(next.take(), Some(vec![PathBuf::from("y")]));
         drop(next);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

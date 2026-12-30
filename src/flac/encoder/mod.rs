@@ -18,13 +18,13 @@
 //! config.tags.push("TITLE=Example".into());
 //! let mut encoder = Encoder::new_seekable(file, config)?;
 //! let samples: Vec<i32> = vec![0; 2 * 44100]; // interleaved: left, right, left, right...
-//! encoder.write_interleaved(&samples)?;
+//! encoder.write_interleaved_left_justified(&samples)?;
 //! encoder.finish()?;
 //! ```
 //!
 //! This is a port of libFLAC's single-threaded encoder and makes the same decisions: for the
 //! same samples and settings it writes the same bytes as the reference encoder built with
-//! strict floating point, apart from the vendor string (see [`Config::vendor`]). Compression
+//! strict floating point, apart from the vendor string ([`VENDOR_STRING`]). Compression
 //! levels 0 to 8 are libFLAC's.
 //!
 //! Not ported: multithreaded encoding, Ogg FLAC, the built-in verify decoder, and escaped
@@ -36,13 +36,14 @@
 //! `x86.rs`, found at run time, or on a 64-bit ARM processor with those in `arm.rs`. All write
 //! the same bytes; [`Config::portable_code_only`] keeps to the portable ones.
 
-mod apodization;
 mod frame;
 mod framing;
 #[cfg(target_arch = "aarch64")]
 mod arm;
 #[cfg(target_arch = "aarch64")]
 mod sve;
+#[cfg(target_arch = "x86_64")]
+mod sums;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -51,25 +52,29 @@ use std::io::{self, Seek, SeekFrom, Write};
 use super::bitwriter::BitWriter;
 use super::error::{Error, Result};
 use super::format::{
-    MetadataBlock, Picture, SeekPoint, StreamInfo, VorbisComment, BLOCK_SEEKTABLE, MAX_BITS_PER_SAMPLE, MAX_BLOCK_SIZE,
-    MAX_CHANNELS, MAX_LPC_ORDER, MAX_QLP_COEFF_PRECISION, MAX_SAMPLE_RATE, MIN_BITS_PER_SAMPLE, MIN_BLOCK_SIZE,
-    MIN_QLP_COEFF_PRECISION, SEEKPOINT_PLACEHOLDER, STREAM_MARKER, SUBSET_MAX_BLOCK_SIZE_48000HZ,
-    SUBSET_MAX_LPC_ORDER_48000HZ, SUBSET_MAX_RICE_PARTITION_ORDER,
+    Picture, StreamInfo, BLOCK_PADDING, BLOCK_PICTURE, BLOCK_STREAMINFO, BLOCK_VORBIS_COMMENT, MAX_BITS_PER_SAMPLE,
+    MAX_BLOCK_SIZE, MAX_CHANNELS, MAX_QLP_COEFF_PRECISION, MAX_SAMPLE_RATE, MIN_BITS_PER_SAMPLE, MIN_BLOCK_SIZE,
+    MIN_QLP_COEFF_PRECISION, STREAM_MARKER,
 };
 use super::md5::Md5;
 use super::metadata_write;
 use frame::{Buffers, Kernels, Settings, Shared, OVERREAD, SIGNAL_PREFIX};
 
-/// The vendor string written when [`Config::vendor`] is not set.
+/// The vendor string in the Vorbis comment block.
 pub const VENDOR_STRING: &str = "barfoo (Rust port of reference libFLAC 1.5.0)";
 
-/// What one compression level sets (`compression_levels_` in stream_encoder.c).
+/// What one compression level sets (`compression_levels_` in stream_encoder.c). What the levels
+/// have in common is not here: the precision of the predictors' coefficients is chosen by the
+/// encoder, only the order guessed to be the best is tried, and the smallest partition order is 0.
 struct CompressionLevel {
     do_mid_side_stereo: bool,
+    /// Choose between left-right and mid-side by a quick estimate instead of encoding both ways.
     loose_mid_side_stereo: bool,
+    /// 0: only fixed predictors.
     max_lpc_order: u32,
     max_residual_partition_order: u32,
-    apodization: &'static str,
+    /// 1: `tukey(0.5)`; more: `subdivide_tukey` with so many parts.
+    window_parts: u32,
 }
 
 const fn level(
@@ -77,30 +82,27 @@ const fn level(
     loose_mid_side_stereo: bool,
     max_lpc_order: u32,
     max_residual_partition_order: u32,
-    apodization: &'static str,
+    window_parts: u32,
 ) -> CompressionLevel {
-    CompressionLevel { do_mid_side_stereo, loose_mid_side_stereo, max_lpc_order, max_residual_partition_order, apodization }
+    CompressionLevel { do_mid_side_stereo, loose_mid_side_stereo, max_lpc_order, max_residual_partition_order, window_parts }
 }
 
-/// The settings the levels do not vary are the same for all: QLP precision chosen by the
-/// encoder, no precision search, no exhaustive model search, minimum partition order 0.
 const COMPRESSION_LEVELS: [CompressionLevel; 9] = [
-    level(false, false, 0, 3, "tukey(5e-1)"),
-    level(true, true, 0, 3, "tukey(5e-1)"),
-    level(true, false, 0, 3, "tukey(5e-1)"),
-    level(false, false, 6, 4, "tukey(5e-1)"),
-    level(true, true, 8, 4, "tukey(5e-1)"),
-    level(true, false, 8, 5, "tukey(5e-1)"),
-    level(true, false, 8, 6, "subdivide_tukey(2)"),
-    level(true, false, 12, 6, "subdivide_tukey(2)"),
-    level(true, false, 12, 6, "subdivide_tukey(3)"),
+    level(false, false, 0, 3, 1),
+    level(true, true, 0, 3, 1),
+    level(true, false, 0, 3, 1),
+    level(false, false, 6, 4, 1),
+    level(true, true, 8, 4, 1),
+    level(true, false, 8, 5, 1),
+    level(true, false, 8, 6, 2),
+    level(true, false, 12, 6, 2),
+    level(true, false, 12, 6, 3),
 ];
 
 /// How to encode a stream.
 ///
 /// `sample_rate`, `channels` and `bits_per_sample` describe the audio. `level` chooses the
-/// trade between speed and size; the fields from `block_size` on override single settings of
-/// the level and are `None` (use the level's value) by default, mirroring libFLAC's setters.
+/// trade between speed and size.
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Sample rate in Hz, at most 1 048 575.
@@ -112,11 +114,6 @@ pub struct Config {
     /// Compression level, 0 (fastest) to 8 (smallest), default 5: the same settings as
     /// libFLAC's levels. Values above 8 mean 8.
     pub level: u32,
-    /// The number of samples per channel that will be written, if known in advance. It goes
-    /// into the stream info up front, which is all a stream that cannot be rewound gets; it is
-    /// also needed for a seek table. On a seekable output the true total replaces it at the
-    /// end.
-    pub total_samples: Option<u64>,
     /// Vorbis comments, each `NAME=value`. The name is printable ASCII without `=`.
     pub tags: Vec<String>,
     /// The speaker positions of the channels as a `WAVEFORMATEXTENSIBLE` channel mask. Written
@@ -128,53 +125,14 @@ pub struct Config {
     /// Bytes of padding to leave after the other metadata, for tags to be edited in place
     /// later. `None` or 0 writes no padding block.
     pub padding: Option<u32>,
-    /// Put a seek point every this many samples. Used only by
-    /// [`Encoder::new_seekable`] and only when `total_samples` is set, since the table has to
-    /// be laid out before the audio and filled in afterwards. (The `flac` program's default is
-    /// one point every ten seconds.) At most 32768 points are made; beyond that the interval
-    /// is widened.
-    pub seek_point_interval: Option<u64>,
-    /// The vendor string in the Vorbis comment block. Default: [`VENDOR_STRING`]. Tests set
-    /// this to the reference encoder's string to compare whole files.
-    pub vendor: Option<String>,
-
     /// Block size in samples, 16 to 65535. Default: 1152 when the maximum LPC order is 0,
     /// otherwise 4096.
     pub block_size: Option<u32>,
-    /// Maximum LPC order, 0 to 32. 0 means fixed predictors only.
-    pub max_lpc_order: Option<u32>,
-    /// Precision in bits of the quantised predictor coefficients, 5 to 15, or 0 to let the
-    /// encoder choose from the sample size and block size.
-    pub qlp_coeff_precision: Option<u32>,
-    /// Try every coefficient precision (slow).
-    pub qlp_coeff_precision_search: Option<bool>,
-    /// The windows to try before linear prediction: libFLAC's apodization specification, a
-    /// list separated by `;`, for example `tukey(0.5);partial_tukey(2)`. Unknown functions
-    /// are skipped, as in libFLAC.
-    pub apodization: Option<String>,
-    /// Try mid-side coding of stereo (ignored unless there are two channels).
-    pub mid_side: Option<bool>,
-    /// With `mid_side`: choose between left-right and mid-side by a quick estimate instead of
-    /// encoding both ways.
-    pub loose_mid_side: Option<bool>,
-    /// Try every predictor order instead of the estimated best one (slow).
-    pub exhaustive_model_search: Option<bool>,
-    /// Minimum Rice partition order, 0 to 15.
-    pub min_residual_partition_order: Option<u32>,
-    /// Maximum Rice partition order, 0 to 15.
-    pub max_residual_partition_order: Option<u32>,
-
     /// Refuse settings outside the FLAC "subset" that every decoder is expected to play
     /// (default true, as in libFLAC). Outside it are, for example, sample sizes other than 8,
-    /// 12, 16, 20, 24 and 32 bits, block sizes above 4608 at 48 kHz or less, and LPC orders
-    /// above 12 at 48 kHz or less. Set to false to allow them (`flac --lax`).
+    /// 12, 16, 20, 24 and 32 bits, and block sizes above 4608 at 48 kHz or less. Set to false
+    /// to allow them (`flac --lax`).
     pub streamable_subset: bool,
-    /// Do not let a frame consist of constant subframes only, so that the bit rate never drops
-    /// below one bit per sample (for internet radio).
-    pub limit_min_bitrate: bool,
-    /// Compute the MD5 of the audio and store it in the stream info (default true). It can
-    /// only be stored on a seekable output, so on others it is not computed at all.
-    pub md5: bool,
     /// Use only the code written for the processor family's baseline instruction set, not the
     /// versions for newer processors that are otherwise chosen at run time (default false).
     /// The stream is the same bytes either way; this is for testing that, and for timing.
@@ -182,33 +140,19 @@ pub struct Config {
 }
 
 impl Config {
-    /// Level 5 with no tags, pictures, padding or seek table.
+    /// Level 5 with no tags, pictures or padding.
     pub fn new(sample_rate: u32, channels: u32, bits_per_sample: u32) -> Config {
         Config {
             sample_rate,
             channels,
             bits_per_sample,
             level: 5,
-            total_samples: None,
             tags: Vec::new(),
             channel_mask: None,
             pictures: Vec::new(),
             padding: None,
-            seek_point_interval: None,
-            vendor: None,
             block_size: None,
-            max_lpc_order: None,
-            qlp_coeff_precision: None,
-            qlp_coeff_precision_search: None,
-            apodization: None,
-            mid_side: None,
-            loose_mid_side: None,
-            exhaustive_model_search: None,
-            min_residual_partition_order: None,
-            max_residual_partition_order: None,
             streamable_subset: true,
-            limit_min_bitrate: false,
-            md5: true,
             portable_code_only: false,
         }
     }
@@ -221,29 +165,19 @@ impl Default for Config {
     }
 }
 
-/// What `finish` needs to complete the metadata of a seekable stream.
-struct MetadataUpdate<'a> {
-    /// Position of the stream's first byte in the output.
-    stream_start: u64,
-    /// Offset of the stream info block's header from the start of the stream.
-    streaminfo_offset: u64,
-    streaminfo: &'a StreamInfo,
-    /// Offset of the seek table block's header, 0 if there is none.
-    seektable_offset: u64,
-    seek_table: &'a [SeekPoint],
-    /// Length of the stream.
-    stream_end: u64,
-}
+/// `(writer, stream_start, streaminfo, length)`: see [`update_metadata`].
+type UpdateFn<W> = fn(&mut W, u64, &StreamInfo, u64) -> io::Result<()>;
 
 /// Encodes one FLAC stream to a writer. See the [module documentation](self).
 ///
-/// Samples go in with [`write_interleaved`](Encoder::write_interleaved); [`finish`](Encoder::finish)
+/// Samples go in with [`write_interleaved_left_justified`](Encoder::write_interleaved_left_justified); [`finish`](Encoder::finish)
 /// must be called at the end, or the last block is lost. After any error the encoder refuses
 /// further work.
 pub struct Encoder<W: Write> {
     writer: W,
-    /// Set for a seekable output: completes the stream info and the seek table at the end.
-    update_metadata: Option<fn(&mut W, &MetadataUpdate<'_>) -> io::Result<()>>,
+    /// Set for a seekable output, where the stream starts at this position: writes the stream info again at
+    /// the end.
+    update_metadata: Option<(u64, UpdateFn<W>)>,
     shared: Shared,
     bufs: Buffers,
     /// the current frame being worked on
@@ -258,14 +192,7 @@ pub struct Encoder<W: Write> {
     md5: Option<Md5>,
     /// The block as the bytes the MD5 is taken over.
     md5_buf: Vec<u8>,
-    seek_table: Vec<SeekPoint>,
-    first_seekpoint_to_check: usize,
-    stream_start: u64,
-    streaminfo_offset: u64,
-    seektable_offset: u64,
-    audio_offset: u64,
     bytes_written: u64,
-    samples_written: u64,
     sample_min: i32,
     sample_max: i32,
     failed: bool,
@@ -273,35 +200,18 @@ pub struct Encoder<W: Write> {
 
 impl<W: Write> Encoder<W> {
     /// Starts a stream on an output that cannot be rewound (a pipe, a socket). The stream
-    /// info is written once, at the start: it carries `config.total_samples` if given, but no
-    /// frame sizes and no MD5, and there is no seek table. Players cope with all of that.
+    /// info is written once, at the start: it has no length, no frame sizes and no MD5. Players
+    /// cope with all of that.
     ///
     /// The stream header and metadata are written before this returns.
     pub fn new(writer: W, config: Config) -> Result<Self> {
-        Self::init(writer, config, None, 0)
+        Self::init(writer, config, None)
     }
 
-    fn init(
-        writer: W,
-        config: Config,
-        update_metadata: Option<fn(&mut W, &MetadataUpdate<'_>) -> io::Result<()>>,
-        stream_start: u64,
-    ) -> Result<Self> {
-        let seekable = update_metadata.is_some();
-
-        // FLAC__stream_encoder_set_compression_level, then the caller's overrides
-        let preset = &COMPRESSION_LEVELS[config.level.min(8) as usize];
-        let mut do_mid_side_stereo = config.mid_side.unwrap_or(preset.do_mid_side_stereo);
-        let mut loose_mid_side_stereo = config.loose_mid_side.unwrap_or(preset.loose_mid_side_stereo);
-        let max_lpc_order = config.max_lpc_order.unwrap_or(preset.max_lpc_order);
-        let mut qlp_coeff_precision = config.qlp_coeff_precision.unwrap_or(0);
-        let do_qlp_coeff_prec_search = config.qlp_coeff_precision_search.unwrap_or(false);
-        let do_exhaustive_model_search = config.exhaustive_model_search.unwrap_or(false);
-        let mut min_residual_partition_order = config.min_residual_partition_order.unwrap_or(0);
-        let mut max_residual_partition_order =
-            config.max_residual_partition_order.unwrap_or(preset.max_residual_partition_order);
-        let apodizations = apodization::parse_apodization(config.apodization.as_deref().unwrap_or(preset.apodization));
-        let mut blocksize = config.block_size.unwrap_or(0);
+    fn init(writer: W, config: Config, update_metadata: Option<(u64, UpdateFn<W>)>) -> Result<Self> {
+        // FLAC__stream_encoder_set_compression_level
+        let level = &COMPRESSION_LEVELS[config.level.min(8) as usize];
+        let max_lpc_order = level.max_lpc_order;
 
         // init_stream_internal_
         let channels = config.channels;
@@ -312,13 +222,6 @@ impl<W: Write> Encoder<W> {
             return Err(Error::Encode("invalid number of channels (must be 1 to 8)"));
         }
 
-        if channels != 2 {
-            do_mid_side_stereo = false;
-            loose_mid_side_stereo = false;
-        } else if !do_mid_side_stereo {
-            loose_mid_side_stereo = false;
-        }
-
         if !(MIN_BITS_PER_SAMPLE..=MAX_BITS_PER_SAMPLE).contains(&bits_per_sample) {
             return Err(Error::Encode("invalid bits per sample (must be 4 to 32)"));
         }
@@ -327,47 +230,33 @@ impl<W: Write> Encoder<W> {
             return Err(Error::Encode("invalid sample rate (must be at most 1048575 Hz)"));
         }
 
-        if blocksize == 0 {
-            blocksize = if max_lpc_order == 0 { 1152 } else { 4096 };
-        }
+        let blocksize = config.block_size.unwrap_or(if max_lpc_order == 0 { 1152 } else { 4096 });
 
         if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&blocksize) {
             return Err(Error::Encode("invalid block size (must be 16 to 65535)"));
         }
 
-        if max_lpc_order > MAX_LPC_ORDER {
-            return Err(Error::Encode("invalid maximum LPC order (must be at most 32)"));
-        }
-
-        if blocksize < max_lpc_order {
-            return Err(Error::Encode("block size too small for the maximum LPC order"));
-        }
-
-        if qlp_coeff_precision == 0 {
-            if bits_per_sample < 16 {
-                // @@@ need some data about how to set this here w.r.t. blocksize and sample rate
-                // @@@ until then we'll make a guess
-                qlp_coeff_precision = MIN_QLP_COEFF_PRECISION.max(2 + bits_per_sample / 2);
-            } else if bits_per_sample == 16 {
-                qlp_coeff_precision = match blocksize {
-                    0..=192 => 7,
-                    193..=384 => 8,
-                    385..=576 => 9,
-                    577..=1152 => 10,
-                    1153..=2304 => 11,
-                    2305..=4608 => 12,
-                    _ => 13,
-                };
-            } else {
-                qlp_coeff_precision = match blocksize {
-                    0..=384 => MAX_QLP_COEFF_PRECISION - 2,
-                    385..=1152 => MAX_QLP_COEFF_PRECISION - 1,
-                    _ => MAX_QLP_COEFF_PRECISION,
-                };
+        let qlp_coeff_precision = if bits_per_sample < 16 {
+            // @@@ need some data about how to set this here w.r.t. blocksize and sample rate
+            // @@@ until then we'll make a guess
+            MIN_QLP_COEFF_PRECISION.max(2 + bits_per_sample / 2)
+        } else if bits_per_sample == 16 {
+            match blocksize {
+                0..=192 => 7,
+                193..=384 => 8,
+                385..=576 => 9,
+                577..=1152 => 10,
+                1153..=2304 => 11,
+                2305..=4608 => 12,
+                _ => 13,
             }
-        } else if !(MIN_QLP_COEFF_PRECISION..=MAX_QLP_COEFF_PRECISION).contains(&qlp_coeff_precision) {
-            return Err(Error::Encode("invalid QLP coefficient precision (must be 0 or 5 to 15)"));
-        }
+        } else {
+            match blocksize {
+                0..=384 => MAX_QLP_COEFF_PRECISION - 2,
+                385..=1152 => MAX_QLP_COEFF_PRECISION - 1,
+                _ => MAX_QLP_COEFF_PRECISION,
+            }
+        };
 
         if config.streamable_subset {
             const NOT_STREAMABLE: Error = Error::Encode(
@@ -381,37 +270,6 @@ impl<W: Write> Encoder<W> {
             }
             if !matches!(bits_per_sample, 8 | 12 | 16 | 20 | 24 | 32) {
                 return Err(NOT_STREAMABLE);
-            }
-            if max_residual_partition_order > SUBSET_MAX_RICE_PARTITION_ORDER {
-                return Err(NOT_STREAMABLE);
-            }
-            if sample_rate <= 48000
-                && (blocksize > SUBSET_MAX_BLOCK_SIZE_48000HZ || max_lpc_order > SUBSET_MAX_LPC_ORDER_48000HZ)
-            {
-                return Err(NOT_STREAMABLE);
-            }
-        }
-
-        if max_residual_partition_order > frame::MAX_RICE_PARTITION_ORDER {
-            max_residual_partition_order = frame::MAX_RICE_PARTITION_ORDER;
-        }
-        if min_residual_partition_order >= max_residual_partition_order {
-            min_residual_partition_order = max_residual_partition_order;
-        }
-
-        // The metadata, in the order the flac program gives its blocks to libFLAC: seek table,
-        // Vorbis comment, pictures, padding.
-        let total_samples_estimate = config.total_samples.unwrap_or(0).min((1u64 << 36) - 1);
-        let mut seek_table: Vec<SeekPoint> = Vec::new();
-        if seekable {
-            if let Some(interval) = config.seek_point_interval {
-                if !metadata_write::seektable_template_append_spaced_points_by_samples(
-                    &mut seek_table,
-                    interval,
-                    total_samples_estimate,
-                ) {
-                    return Err(Error::Encode("too many seek points"));
-                }
             }
         }
 
@@ -428,56 +286,24 @@ impl<W: Write> Encoder<W> {
             comments.push(format!("WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x{mask:04X}"));
         }
 
-        let mut metadata: Vec<MetadataBlock> = Vec::new();
-        if !seek_table.is_empty() {
-            metadata.push(MetadataBlock::SeekTable(seek_table.clone()));
-        }
-        metadata.push(MetadataBlock::VorbisComment(VorbisComment {
-            vendor: config.vendor.unwrap_or_else(|| VENDOR_STRING.to_string()),
-            comments,
-        }));
-        metadata.extend(config.pictures.into_iter().map(MetadataBlock::Picture));
-        if let Some(padding) = config.padding {
-            if padding > 0 {
-                metadata.push(MetadataBlock::Padding(padding));
+        // The metadata, in the order the flac program gives its blocks to libFLAC: Vorbis comment,
+        // pictures, padding.
+        let mut metadata = vec![(BLOCK_VORBIS_COMMENT, metadata_write::vorbis_comment(VENDOR_STRING, &comments)?)];
+        for (i, picture) in config.pictures.iter().enumerate() {
+            metadata_write::picture_is_legal(picture).map_err(Error::Encode)?;
+            // The two kinds of file icon, of each of which there may be one.
+            if matches!(picture.picture_type, 1 | 2) && config.pictures[..i].iter().any(|p| p.picture_type == picture.picture_type) {
+                return Err(Error::Encode("there may be only one picture of type 1 and one of type 2 (file icons)"));
             }
-        }
-
-        // validate metadata
-        let mut metadata_picture_has_type1 = false;
-        let mut metadata_picture_has_type2 = false;
-        for m in &metadata {
-            match m {
-                MetadataBlock::SeekTable(points) => {
-                    if !metadata_write::seektable_is_legal(points) {
-                        return Err(Error::Encode("invalid seek table"));
-                    }
-                }
-                MetadataBlock::Picture(picture) => {
-                    metadata_write::picture_is_legal(picture).map_err(Error::Encode)?;
-                    if picture.picture_type == 1 {
-                        // FLAC__STREAM_METADATA_PICTURE_TYPE_FILE_ICON_STANDARD
-                        if metadata_picture_has_type1 {
-                            return Err(Error::Encode("there may be only one picture of type 1 (32x32 file icon)"));
-                        }
-                        metadata_picture_has_type1 = true;
-                        // standard icon must be 32x32 pixel PNG
-                        if (picture.mime_type != "image/png" && picture.mime_type != "-->")
-                            || picture.width != 32
-                            || picture.height != 32
-                        {
-                            return Err(Error::Encode("a picture of type 1 must be a 32x32 pixel PNG"));
-                        }
-                    } else if picture.picture_type == 2 {
-                        // FLAC__STREAM_METADATA_PICTURE_TYPE_FILE_ICON
-                        if metadata_picture_has_type2 {
-                            return Err(Error::Encode("there may be only one picture of type 2 (file icon)"));
-                        }
-                        metadata_picture_has_type2 = true;
-                    }
-                }
-                _ => {}
+            if picture.picture_type == 1
+                && (!matches!(&picture.mime_type[..], "image/png" | "-->") || picture.width != 32 || picture.height != 32)
+            {
+                return Err(Error::Encode("a picture of type 1 must be a 32x32 pixel PNG"));
             }
+            metadata.push((BLOCK_PICTURE, metadata_write::picture(picture)?));
+        }
+        if let Some(padding @ 1..) = config.padding {
+            metadata.push((BLOCK_PADDING, vec![0; padding as usize]));
         }
 
         let settings = Settings {
@@ -485,26 +311,20 @@ impl<W: Write> Encoder<W> {
             bits_per_sample,
             sample_rate,
             blocksize,
-            do_mid_side_stereo,
-            loose_mid_side_stereo,
+            do_mid_side_stereo: channels == 2 && level.do_mid_side_stereo,
+            loose_mid_side_stereo: channels == 2 && level.loose_mid_side_stereo,
             max_lpc_order,
             qlp_coeff_precision,
-            do_qlp_coeff_prec_search,
-            do_exhaustive_model_search,
-            min_residual_partition_order,
-            max_residual_partition_order,
-            limit_min_bitrate: config.limit_min_bitrate,
-            apodizations,
+            max_residual_partition_order: level.max_residual_partition_order,
+            window_parts: level.window_parts,
         };
 
         let bufs = Buffers::new(&settings);
-        let window =
-            settings.apodizations.iter().map(|_| vec![0.0f32; if max_lpc_order > 0 { blocksize as usize } else { 0 }]);
-        let window = window.collect();
         let shared = Shared {
             k: Kernels::new(max_lpc_order, config.portable_code_only),
-            window,
+            window: vec![0.0; if max_lpc_order > 0 { blocksize as usize } else { 0 }],
             autocorrelation_tasks: Vec::new(),
+            steps: Vec::new(),
             s: settings,
         };
 
@@ -513,7 +333,6 @@ impl<W: Write> Encoder<W> {
 
         let mut encoder = Encoder {
             writer,
-            update_metadata,
             shared,
             bufs,
             frame,
@@ -528,20 +347,14 @@ impl<W: Write> Encoder<W> {
                 sample_rate,
                 channels,
                 bits_per_sample,
-                total_samples: total_samples_estimate, // we will replace this later with the real total
-                md5: [0; 16],                          // we don't know this yet; have to fill it in later
+                total_samples: 0,
+                md5: [0; 16],
             },
             // On an output that cannot be rewound the sum could not be stored.
-            md5: (config.md5 && seekable).then(Md5::new),
+            md5: update_metadata.is_some().then(Md5::new),
+            update_metadata,
             md5_buf: Vec::new(),
-            seek_table,
-            first_seekpoint_to_check: 0,
-            stream_start,
-            streaminfo_offset: 0,
-            seektable_offset: 0,
-            audio_offset: 0,
             bytes_written: 0,
-            samples_written: 0,
             sample_min: i32::MIN >> (32 - bits_per_sample),
             sample_max: i32::MAX >> (32 - bits_per_sample),
             failed: false,
@@ -551,64 +364,48 @@ impl<W: Write> Encoder<W> {
         // write the stream header, the STREAMINFO block and the other metadata blocks
         let mut header = Vec::new();
         header.extend_from_slice(&STREAM_MARKER);
-        encoder.streaminfo_offset = header.len() as u64;
-        metadata_write::add_metadata_block(&MetadataBlock::StreamInfo(encoder.streaminfo.clone()), false, &mut header)?;
-        let last = metadata.len() - 1;
-        for (i, m) in metadata.iter().enumerate() {
-            if m.block_type() == BLOCK_SEEKTABLE && encoder.seektable_offset == 0 {
-                encoder.seektable_offset = header.len() as u64;
-            }
-            metadata_write::add_metadata_block(m, i == last, &mut header)?;
+        metadata_write::add_block(&mut header, false, BLOCK_STREAMINFO, &encoder.streaminfo.to_bytes())?;
+        for (i, (block_type, body)) in metadata.iter().enumerate() {
+            metadata_write::add_block(&mut header, i + 1 == metadata.len(), *block_type, body)?;
         }
         encoder.writer.write_all(&header)?;
         encoder.bytes_written = header.len() as u64;
-        // now that all the metadata is written, we save the stream offset
-        encoder.audio_offset = encoder.bytes_written;
 
         // Now that the STREAMINFO block is written, we can init this to an
-        // absurdly-high value...
+        // absurdly-high value.
         encoder.streaminfo.min_framesize = (1u32 << 24) - 1;
-        // ... and clear this to 0
-        encoder.streaminfo.total_samples = 0;
 
         Ok(encoder)
     }
 
     /// `resize_buffers_`, less the allocation (the buffers are made once, for the configured
     /// block size, and the only other size is that of a shorter last block): computes the
-    /// windows for a block size.
+    /// window for a block size.
     fn resize_buffers(&mut self, new_blocksize: u32) {
         debug_assert!(new_blocksize > 0 && new_blocksize <= self.input_capacity);
-        let s = &self.shared.s;
-        // now adjust the windows if the blocksize has changed
-        if s.max_lpc_order > 0 && new_blocksize > 1 {
-            for (apodization, window) in s.apodizations.iter().zip(self.shared.window.iter_mut()) {
-                apodization.fill(&mut window[..new_blocksize as usize]);
-            }
+        let Shared { s, window, autocorrelation_tasks, steps, .. } = &mut self.shared;
+        if s.max_lpc_order > 0 {
+            super::window::tukey(&mut window[..new_blocksize as usize], 0.5 / s.window_parts as f32);
+            // (C switches to its plain autocorrelation routine for a block of 32 samples or fewer,
+            // because not all of its others cope with a lag above the length. The ones here do.)
+            (*autocorrelation_tasks, *steps) = frame::windows(s.window_parts, new_blocksize);
         }
-        // (C switches to its plain autocorrelation routine for a block of 32 samples or fewer,
-        // because not all of its others cope with a lag above the length. The ones here do.)
-        self.shared.autocorrelation_tasks = if s.max_lpc_order > 0 {
-            frame::autocorrelation_tasks(&s.apodizations, new_blocksize)
-        } else {
-            Vec::new()
-        };
     }
 
     /// Encodes samples given interleaved (for stereo: left, right, left, right...) and
-    /// right-justified: a 16-bit sample is a value from -32768 to 32767. Any number of whole
-    /// frames may be given at a time (the length must be a multiple of the channel count).
-    ///
-    /// A sample outside the range of the configured bits per sample is an error.
-    pub fn write_interleaved(&mut self, samples: &[i32]) -> Result<()> {
-        self.process_interleaved(samples, 0)
-    }
-
-    /// As [`write_interleaved`](Encoder::write_interleaved) for samples that are left-justified
-    /// in the `i32`: a 16-bit sample is in the top 16 bits. The bits below are dropped.
+    /// left-justified in the `i32`: a 16-bit sample is in the top 16 bits. The bits below are
+    /// dropped. Any number of whole frames may be given at a time (the length must be a multiple
+    /// of the channel count).
     pub fn write_interleaved_left_justified(&mut self, samples: &[i32]) -> Result<()> {
         let shift = 32 - self.shared.s.bits_per_sample;
         self.process_interleaved(samples, shift)
+    }
+
+    /// The same for right-justified samples: a 16-bit sample is a value from -32768 to 32767.
+    /// One outside the range of the configured bits per sample is an error.
+    #[cfg(test)]
+    pub fn write_interleaved(&mut self, samples: &[i32]) -> Result<()> {
+        self.process_interleaved(samples, 0)
     }
 
     /// `FLAC__stream_encoder_process_interleaved`
@@ -645,10 +442,13 @@ impl<W: Write> Encoder<W> {
                 [left, right] => {
                     (self.shared.k.deinterleave_stereo)(chunk, shift, &mut left[at..at + n], &mut right[at..at + n])
                 }
-                signals => {
-                    frame::deinterleave(chunk, shift, signals, at);
-                    sample_range(chunk, shift)
-                }
+                signals => match self.shared.k.deinterleave {
+                    Some(deinterleave) => deinterleave(chunk, shift, signals, at),
+                    None => {
+                        frame::deinterleave(chunk, shift, signals, at);
+                        sample_range(chunk, shift)
+                    }
+                },
             };
             if smallest < sample_min || largest > sample_max {
                 self.failed = true;
@@ -690,8 +490,9 @@ impl<W: Write> Encoder<W> {
         let mut hashing = match &mut self.md5 {
             Some(md5) => {
                 let bytes_per_sample = (self.shared.s.bits_per_sample as usize + 7) / 8;
+                let kernel = self.shared.k.pack_frames;
                 let len =
-                    pack_for_md5(&self.bufs.integer_signal, blocksize as usize, bytes_per_sample, &mut self.md5_buf);
+                    pack_for_md5(&self.bufs.integer_signal, blocksize as usize, bytes_per_sample, &mut self.md5_buf, kernel);
                 Some(md5.defer(&self.md5_buf[..len]))
             }
             None => None,
@@ -721,7 +522,7 @@ impl<W: Write> Encoder<W> {
         }
 
         // Write it
-        self.write_frame(blocksize)?;
+        self.write_frame()?;
 
         // Get ready for the next frame
         self.current_sample_number = 0;
@@ -730,41 +531,12 @@ impl<W: Write> Encoder<W> {
         Ok(())
     }
 
-    /// `write_bitbuffer_` and `write_frame_` for an audio frame: notes the frame in the seek
-    /// table if a seek point falls in it, writes it, and keeps the frame size statistics.
-    fn write_frame(&mut self, samples: u32) -> Result<()> {
+    /// `write_bitbuffer_` and `write_frame_` for an audio frame: writes it, and keeps the frame
+    /// size statistics.
+    fn write_frame(&mut self) -> Result<()> {
         let bytes = self.frame.bytes().len();
-
-        // Mark the current seek point if hit
-        if !self.seek_table.is_empty() {
-            let blocksize = self.shared.s.blocksize;
-            let frame_first_sample = self.samples_written;
-            let frame_last_sample = frame_first_sample + u64::from(blocksize) - 1;
-            let output_position = self.bytes_written;
-            for i in self.first_seekpoint_to_check..self.seek_table.len() {
-                let test_sample = self.seek_table[i].sample_number;
-                if test_sample > frame_last_sample {
-                    break;
-                } else if test_sample >= frame_first_sample {
-                    self.seek_table[i].sample_number = frame_first_sample;
-                    self.seek_table[i].stream_offset = output_position - self.audio_offset;
-                    self.seek_table[i].frame_samples = blocksize;
-                    self.first_seekpoint_to_check += 1;
-                    // DO NOT: "break;" and here's why:
-                    // The seektable template may contain more than one target
-                    // sample for any given frame; we will keep looping, generating
-                    // duplicate seekpoints for them, and we'll clean it up later,
-                    // just before writing the seektable back to the metadata.
-                } else {
-                    self.first_seekpoint_to_check += 1;
-                }
-            }
-        }
-
         self.writer.write_all(self.frame.bytes())?;
         self.bytes_written += bytes as u64;
-        self.samples_written += u64::from(samples);
-
         self.streaminfo.min_framesize = (bytes as u64).min(u64::from(self.streaminfo.min_framesize)) as u32;
         self.streaminfo.max_framesize = (bytes as u64).max(u64::from(self.streaminfo.max_framesize)) as u32;
         Ok(())
@@ -790,27 +562,8 @@ impl<W: Write> Encoder<W> {
             self.streaminfo.md5 = md5.finalize();
         }
 
-        if let Some(update_metadata) = self.update_metadata {
-            // update_metadata_: the seek table part
-            let samples = self.streaminfo.total_samples;
-            if !self.seek_table.is_empty() && self.seektable_offset > 0 {
-                // Convert unused seekpoints to placeholders
-                for p in self.seek_table.iter_mut() {
-                    if p.sample_number > samples {
-                        p.sample_number = SEEKPOINT_PLACEHOLDER;
-                    }
-                }
-                metadata_write::seektable_sort(&mut self.seek_table);
-            }
-            let update = MetadataUpdate {
-                stream_start: self.stream_start,
-                streaminfo_offset: self.streaminfo_offset,
-                streaminfo: &self.streaminfo,
-                seektable_offset: self.seektable_offset,
-                seek_table: &self.seek_table,
-                stream_end: self.bytes_written,
-            };
-            update_metadata(&mut self.writer, &update)?;
+        if let Some((stream_start, update_metadata)) = self.update_metadata {
+            update_metadata(&mut self.writer, stream_start, &self.streaminfo, self.bytes_written)?;
         }
 
         self.writer.flush()?;
@@ -821,51 +574,22 @@ impl<W: Write> Encoder<W> {
 impl<W: Write + Seek> Encoder<W> {
     /// Starts a stream on an output that can be rewound (a file). [`finish`](Encoder::finish)
     /// then goes back to complete the stream info (smallest and largest frame, total samples,
-    /// MD5) and the seek table.
+    /// MD5).
     ///
     /// The stream starts at the writer's current position. The stream header and metadata are
     /// written before this returns.
     pub fn new_seekable(mut writer: W, config: Config) -> Result<Self> {
         let stream_start = writer.stream_position()?;
-        Self::init(writer, config, Some(update_metadata::<W>), stream_start)
+        Self::init(writer, config, Some((stream_start, update_metadata::<W>)))
     }
 }
 
-/// `update_metadata_`: gets called when the encoding process has finished so that we can
-/// update the STREAMINFO and SEEKTABLE blocks.
-fn update_metadata<W: Write + Seek>(writer: &mut W, u: &MetadataUpdate<'_>) -> io::Result<()> {
-    // All this is based on intimate knowledge of the stream header
-    // layout, but a change to the header format that would break this
-    // would also break all streams encoded in the previous format.
-    let body = u.streaminfo.to_bytes();
-    let block = u.stream_start + u.streaminfo_offset + metadata_write::BLOCK_HEADER_LENGTH as u64;
-
-    // Write MD5 signature
-    writer.seek(SeekFrom::Start(block + 18))?;
-    writer.write_all(&body[18..34])?;
-
-    // Write total samples (with the low four bits of bits per sample, which share a byte)
-    writer.seek(SeekFrom::Start(block + 13))?;
-    writer.write_all(&body[13..18])?;
-
-    // Write min/max framesize
-    writer.seek(SeekFrom::Start(block + 4))?;
-    writer.write_all(&body[4..10])?;
-
-    // Write seektable
-    if !u.seek_table.is_empty() && u.seektable_offset > 0 {
-        writer.seek(SeekFrom::Start(
-            u.stream_start + u.seektable_offset + metadata_write::BLOCK_HEADER_LENGTH as u64,
-        ))?;
-        let mut bytes = Vec::with_capacity(u.seek_table.len() * 18);
-        for p in u.seek_table {
-            bytes.extend_from_slice(&metadata_write::seek_point_bytes(p));
-        }
-        writer.write_all(&bytes)?;
-    }
-
-    // Not in C, which closes the file: leave the output at the end of the stream.
-    writer.seek(SeekFrom::Start(u.stream_start + u.stream_end))?;
+/// `update_metadata_`: gets called when the encoding process has finished, to write the STREAMINFO
+/// block again. The output is left at the end of the stream.
+fn update_metadata<W: Write + Seek>(writer: &mut W, stream_start: u64, streaminfo: &StreamInfo, length: u64) -> io::Result<()> {
+    writer.seek(SeekFrom::Start(stream_start + (STREAM_MARKER.len() + metadata_write::BLOCK_HEADER_LENGTH) as u64))?;
+    writer.write_all(&streaminfo.to_bytes())?;
+    writer.seek(SeekFrom::Start(stream_start + length))?;
     Ok(())
 }
 
@@ -876,7 +600,15 @@ fn update_metadata<W: Write + Seek>(writer: &mut W, u: &MetadataUpdate<'_>) -> i
 /// Where a sample is not a whole word, it is still written as one: its bytes and then some of
 /// the sample after it, which that sample, written later, replaces. So `out` is a few bytes
 /// longer than the samples, for the word that overhangs the end.
-fn pack_for_md5(integer_signal: &[Vec<i32>], blocksize: usize, bytes_per_sample: usize, out: &mut Vec<u8>) -> usize {
+///
+/// `kernel` does what it can of it, if there is one.
+fn pack_for_md5(
+    integer_signal: &[Vec<i32>],
+    blocksize: usize,
+    bytes_per_sample: usize,
+    out: &mut Vec<u8>,
+    kernel: Option<frame::PackFn>,
+) -> usize {
     /// Spare bytes at the end: room for a frame of the widest kind.
     const SLACK: usize = 32;
     let channels = integer_signal.len();
@@ -885,20 +617,18 @@ fn pack_for_md5(integer_signal: &[Vec<i32>], blocksize: usize, bytes_per_sample:
     if out.len() < len + SLACK {
         out.resize(len + SLACK, 0);
     }
-    let block = |channel: usize| &integer_signal[channel][SIGNAL_PREFIX..SIGNAL_PREFIX + blocksize];
+    let planes: [&[i32]; 8] = std::array::from_fn(|channel| match integer_signal.get(channel) {
+        Some(signal) => &signal[SIGNAL_PREFIX..SIGNAL_PREFIX + blocksize],
+        None => &[],
+    });
+    let done = kernel.map_or(0, |kernel| kernel(&planes[..channels], bytes_per_sample, out));
+    let out = &mut out[done * frame..];
+    let block = |channel: usize| &planes[channel][done..];
 
-    /// One channel's samples, as exactly `B` bytes each, to their places in the frames (the
-    /// slice starts at the channel's place in the first frame).
+    /// One channel's samples to their places in the frames (the slice starts at the channel's place in
+    /// the first frame), each written as `W` bytes: those beyond its own are for a later channel to replace.
     #[inline(always)]
-    fn exact<const B: usize>(out: &mut [u8], frame: usize, samples: &[i32]) {
-        for (o, &v) in out.chunks_exact_mut(frame).zip(samples) {
-            o[..B].copy_from_slice(&v.to_le_bytes()[..B]);
-        }
-    }
-    /// The same, a sample written as `W` bytes: the bytes after the first `B` are for a later
-    /// channel to replace.
-    #[inline(always)]
-    fn wide<const W: usize>(out: &mut [u8], frame: usize, samples: &[i32]) {
+    fn put<const W: usize>(out: &mut [u8], frame: usize, samples: &[i32]) {
         for (o, &v) in out.chunks_exact_mut(frame).zip(samples) {
             o[..W].copy_from_slice(&v.to_le_bytes()[..W]);
         }
@@ -918,12 +648,11 @@ fn pack_for_md5(integer_signal: &[Vec<i32>], blocksize: usize, bytes_per_sample:
             // one channel may be shorter than a word.)
             let last = channel + 1 == channels;
             match (bytes_per_sample, last) {
-                (1, true) => exact::<1>(place, frame, samples),
-                (1, false) => wide::<2>(place, frame, samples),
-                (2, true) => exact::<2>(place, frame, samples),
-                (3, true) => exact::<3>(place, frame, samples),
+                (1, true) => put::<1>(place, frame, samples),
+                (1, false) | (2, true) => put::<2>(place, frame, samples),
+                (3, true) => put::<3>(place, frame, samples),
                 // two or three bytes and a later channel in the frame, or four bytes
-                _ => wide::<4>(place, frame, samples),
+                _ => put::<4>(place, frame, samples),
             }
         }
     }
@@ -949,6 +678,7 @@ fn format_sample_rate_is_subset(sample_rate: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::made::Rng;
     use super::*;
     use std::io::Cursor;
 
@@ -974,27 +704,30 @@ mod tests {
 
     #[test]
     fn md5_packing() {
-        let blocksize = 37;
         let mut out = Vec::new();
-        for bytes_per_sample in 1..=4usize {
-            for channels in 1..=8usize {
-                let signals: Vec<Vec<i32>> = (0..channels)
-                    .map(|c| {
-                        (0..SIGNAL_PREFIX + blocksize + OVERREAD)
-                            .map(|i| ((i * 0x0123_4567 + c * 0x0fed_cba9) as u32 ^ 0x8765_4321) as i32)
-                            .collect()
-                    })
-                    .collect();
-                let mut want = Vec::new();
-                for i in 0..blocksize {
-                    for signal in &signals {
-                        want.extend_from_slice(&signal[SIGNAL_PREFIX + i].to_le_bytes()[..bytes_per_sample]);
+        for blocksize in [37usize, 5, 40] {
+            for bytes_per_sample in 1..=4usize {
+                for channels in 1..=8usize {
+                    let signals: Vec<Vec<i32>> = (0..channels)
+                        .map(|c| {
+                            (0..SIGNAL_PREFIX + blocksize + OVERREAD)
+                                .map(|i| ((i * 0x0123_4567 + c * 0x0fed_cba9) as u32 ^ 0x8765_4321) as i32)
+                                .collect()
+                        })
+                        .collect();
+                    let mut want = Vec::new();
+                    for i in 0..blocksize {
+                        for signal in &signals {
+                            want.extend_from_slice(&signal[SIGNAL_PREFIX + i].to_le_bytes()[..bytes_per_sample]);
+                        }
+                    }
+                    // the buffer is used again and again, for whatever was in it before
+                    for kernel in [None, frame::Kernels::new(8, false).pack_frames] {
+                        let len = pack_for_md5(&signals, blocksize, bytes_per_sample, &mut out, kernel);
+                        assert_eq!(&out[..len], &want[..], "{channels} channels of {bytes_per_sample} bytes, {}", kernel.is_some());
+                        out.fill(0xa5);
                     }
                 }
-                // the buffer is used again and again, for whatever was in it before
-                let len = pack_for_md5(&signals, blocksize, bytes_per_sample, &mut out);
-                assert_eq!(&out[..len], &want[..], "{channels} channels of {bytes_per_sample} bytes");
-                out.fill(0xa5);
             }
         }
     }
@@ -1009,20 +742,9 @@ mod tests {
         assert!(bad(Config::new(1 << 20, 2, 16)));
         assert!(bad(Config { block_size: Some(15), ..Config::default() }));
         assert!(bad(Config { block_size: Some(65536), streamable_subset: false, ..Config::default() }));
-        assert!(bad(Config { max_lpc_order: Some(33), streamable_subset: false, ..Config::default() }));
-        assert!(bad(Config {
-            block_size: Some(16),
-            max_lpc_order: Some(32),
-            streamable_subset: false,
-            ..Config::default()
-        }));
-        assert!(bad(Config { qlp_coeff_precision: Some(4), ..Config::default() }));
-        assert!(bad(Config { qlp_coeff_precision: Some(16), ..Config::default() }));
         // outside the subset unless allowed
         assert!(bad(Config::new(44100, 2, 17)));
         assert!(bad(Config { block_size: Some(8192), ..Config::default() }));
-        assert!(bad(Config { max_lpc_order: Some(13), ..Config::default() }));
-        assert!(bad(Config { max_residual_partition_order: Some(9), ..Config::default() }));
         assert!(bad(Config::new(700_000, 2, 16)));
         assert!(!bad(Config { streamable_subset: false, ..Config::new(44100, 2, 17) }));
         assert!(!bad(Config { block_size: Some(8192), ..Config::new(96000, 2, 24) }));
@@ -1037,9 +759,7 @@ mod tests {
 
     #[test]
     fn header_of_an_empty_stream() {
-        let out = encode(Config { vendor: Some("v".into()), ..Config::default() }, &[]);
-        // fLaC, stream info, Vorbis comment with a one-byte vendor string and no comments
-        assert_eq!(out.len(), 4 + 4 + 34 + 4 + 4 + 1 + 4);
+        let out = encode(Config::default(), &[]);
         let si = stream_info(&out);
         assert_eq!((si.min_blocksize, si.max_blocksize), (4096, 4096));
         assert_eq!((si.sample_rate, si.channels, si.bits_per_sample), (44100, 2, 16));
@@ -1048,14 +768,10 @@ mod tests {
         assert_eq!((si.min_framesize, si.max_framesize), (0xff_ffff, 0));
         // MD5 of nothing
         assert_eq!(si.md5, [0xd4, 0x1d, 0x8c, 0xd9, 0x8f, 0x00, 0xb2, 0x04, 0xe9, 0x80, 0x09, 0x98, 0xec, 0xf8, 0x42, 0x7e]);
-        assert_eq!(&out[42..], &[0x84, 0, 0, 9, 1, 0, 0, 0, b'v', 0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn default_vendor_says_it_is_a_port() {
-        let out = encode(Config::default(), &[]);
-        let len = u32::from_le_bytes(out[46..50].try_into().unwrap()) as usize;
-        assert_eq!(&out[50..50 + len], VENDOR_STRING.as_bytes());
+        // Vorbis comment with the vendor string and no comments
+        let vendor = VENDOR_STRING.as_bytes();
+        let n = vendor.len() as u8;
+        assert_eq!(out[42..], [&[0x84, 0, 0, 8 + n, n, 0, 0, 0], vendor, &[0; 4]].concat());
         assert!(VENDOR_STRING.contains("port"));
     }
 
@@ -1077,84 +793,18 @@ mod tests {
     #[test]
     fn unseekable_output_keeps_its_unknowns() {
         let samples: Vec<i32> = (0..2 * 5000).map(|i| (i % 100) - 50).collect();
-        let mut config = Config::default();
-        config.total_samples = Some(5000);
-        config.seek_point_interval = Some(1000);
-        let mut e = Encoder::new(Vec::new(), config.clone()).unwrap();
+        let mut e = Encoder::new(Vec::new(), Config::default()).unwrap();
         e.write_interleaved(&samples).unwrap();
         let plain = e.finish().unwrap();
         let si = stream_info(&plain);
-        assert_eq!(si.total_samples, 5000);
+        assert_eq!(si.total_samples, 0);
         assert_eq!((si.min_framesize, si.max_framesize), (0, 0));
         assert_eq!(si.md5, [0; 16]);
-        // no seek table: the block after the stream info is the Vorbis comment
-        assert_eq!(plain[42] & 0x7f, 4);
 
         // The frames are the same as on a seekable output.
-        let seekable = encode(Config { seek_point_interval: None, ..config }, &samples);
+        let seekable = encode(Config::default(), &samples);
         assert_eq!(plain.len(), seekable.len());
         assert_eq!(&plain[42..], &seekable[42..]);
-    }
-
-    #[test]
-    fn seek_table_is_filled_in() {
-        let samples: Vec<i32> = (0..20_000).map(|i| (i % 300) - 150).collect();
-        let mut config = Config::new(8000, 1, 16);
-        config.total_samples = Some(20_000);
-        config.seek_point_interval = Some(5000);
-        config.vendor = Some(String::new());
-        let out = encode(config, &samples);
-        assert_eq!(out[42], 3);
-        assert_eq!(&out[43..46], &[0, 0, 72]);
-        let point = |i: usize| {
-            let p = &out[46 + 18 * i..46 + 18 * (i + 1)];
-            (
-                u64::from_be_bytes(p[..8].try_into().unwrap()),
-                u64::from_be_bytes(p[8..16].try_into().unwrap()),
-                u16::from_be_bytes(p[16..].try_into().unwrap()),
-            )
-        };
-        // targets 0, 5000, 10000, 15000 fall in the frames starting at 0, 4096, 8192, 12288
-        assert_eq!(point(0), (0, 0, 4096));
-        assert_eq!(point(1).0, 4096);
-        assert_eq!(point(2).0, 8192);
-        assert_eq!(point(3).0, 12288);
-        // the offsets point at frame headers
-        let audio = 46 + 72 + 4 + 8;
-        for i in 0..4 {
-            let at = audio + point(i).1 as usize;
-            assert_eq!(&out[at..at + 2], &[0xff, 0xf8], "point {i}");
-        }
-    }
-
-    #[test]
-    fn seek_table_with_a_wrong_length_up_front() {
-        let seek_points = |out: &[u8]| -> Vec<u64> {
-            assert_eq!(out[42] & 0x7f, 3);
-            let len = u32::from_be_bytes([0, out[43], out[44], out[45]]) as usize;
-            out[46..46 + len].chunks_exact(18).map(|p| u64::from_be_bytes(p[..8].try_into().unwrap())).collect()
-        };
-        let samples: Vec<i32> = (0..10_000).map(|i| (i % 200) - 100).collect();
-        let mut config = Config::new(8000, 1, 16);
-        config.seek_point_interval = Some(3000);
-        const PLACEHOLDER: u64 = u64::MAX;
-        // More samples promised than written. The targets are 0, 3000, ... 18000; the frames
-        // start at 0, 4096 and 8192. 0 and 3000 fall in the same frame, and one of the two
-        // becomes a placeholder; so do the three targets that were never reached. Placeholders
-        // sort to the end.
-        config.total_samples = Some(20_000);
-        let out = encode(config.clone(), &samples);
-        assert_eq!(seek_points(&out), [0, 4096, 8192, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER]);
-        assert_eq!(stream_info(&out).total_samples, 10_000);
-        // fewer promised than written: the table covers only the promised part
-        config.total_samples = Some(5000);
-        let out = encode(config.clone(), &samples);
-        assert_eq!(seek_points(&out), [0, PLACEHOLDER]);
-        // points closer together than the blocks
-        config.total_samples = Some(10_000);
-        config.seek_point_interval = Some(2500);
-        let out = encode(config, &samples);
-        assert_eq!(seek_points(&out), [0, 4096, PLACEHOLDER, PLACEHOLDER]);
     }
 
     #[test]
@@ -1215,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn levels_and_overrides_produce_streams() {
+    fn levels_and_block_sizes_produce_streams() {
         let samples: Vec<i32> = (0..2 * 9000)
             .map(|i| {
                 let t = (i / 2) as f64;
@@ -1232,50 +882,80 @@ mod tests {
         assert!(sizes[8] < sizes[0], "{sizes:?}");
         // level 9 and up mean 8
         assert_eq!(encode(Config { level: 99, ..Config::default() }, &samples).len(), sizes[8]);
-        let overrides = Config {
-            level: 8,
-            block_size: Some(1000),
-            max_lpc_order: Some(12),
-            qlp_coeff_precision_search: Some(true),
-            exhaustive_model_search: Some(true),
-            apodization: Some("tukey(0.5);partial_tukey(2);punchout_tukey(3)".into()),
-            min_residual_partition_order: Some(1),
-            max_residual_partition_order: Some(8),
-            mid_side: Some(true),
-            loose_mid_side: Some(false),
-            ..Config::default()
-        };
-        let out = encode(overrides, &samples);
+        let out = encode(Config { level: 8, block_size: Some(1000), ..Config::default() }, &samples);
         let si = stream_info(&out);
         assert_eq!((si.min_blocksize, si.total_samples), (1000, 9000));
+    }
+
+    /// Any block size, sample size and number of channels, with the loudest, quietest and roughest signals there are: all kernels
+    /// write the same, and it comes back. `BARFOO_FLAC_ROUNDS` runs more.
+    #[test]
+    fn odd_settings_come_back() {
+        use super::super::decoder::{Decoder, Justify, Options};
+        let rounds = std::env::var("BARFOO_FLAC_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(150);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % below
+        };
+        for round in 0..rounds {
+            let (channels, bits, level) = (random(8) + 1, random(29) as u32 + 4, random(9) as u32);
+            let block_size = [16 + random(100), 16 + random(9000), 64 * (1 + random(80)), 256 << random(6), 4096][random(5)] as u32;
+            let frames = [1 + random(40), random(3 * block_size as usize) + 1, 2 * block_size as usize][random(3)].min(20_000);
+            let mut samples = vec![0; frames * channels];
+            for channel in 0..channels {
+                let (kind, used, wasted) = (random(8), [bits, random(bits as usize) as u32 + 1][random(2)], [0, 0, random(4) as u32][random(3)]);
+                let (least, most) = (i32::MIN >> (32 - used), i32::MAX >> (32 - used));
+                let speed = [0.001, 0.03, 0.5, 3.0][random(4)];
+                for t in 0..frames {
+                    let noise = random(1 << 31) as i32;
+                    let x = match kind {
+                        0 => (noise << 1) >> (32 - used),
+                        1 => [least, most][t % 2],
+                        2 => [least, most, 0, -1][noise as usize % 4],
+                        3 => least,
+                        // The other channel of a pair, or its opposite.
+                        4 if channel > 0 => samples[t * channels + channel - 1],
+                        5 if channel > 0 => (!samples[t * channels + channel - 1]).clamp(i32::MIN >> (32 - bits), i32::MAX >> (32 - bits)),
+                        6 if noise % 64 != 0 => 0,
+                        _ => (f64::from(most) * 0.95 * (t as f64 * speed).sin()) as i32 ^ (noise & 1),
+                    };
+                    samples[t * channels + channel] = x >> wasted << wasted;
+                }
+            }
+            let config = Config { level, streamable_subset: false, block_size: Some(block_size), ..Config::new(48_000, channels as u32, bits) };
+            let what = format!("round {round}: {channels} channels of {frames}, {bits} bits, level {level}, blocks of {block_size}");
+            let file = encode(config, &samples);
+            let mut decoder = Decoder::with_options(Cursor::new(&file), Options { verify_md5: true, ..Options::default() }).unwrap();
+            let mut back = Vec::new();
+            while decoder.read_interleaved(&mut back, Justify::Right).expect(&what).is_some() {}
+            assert!(back == samples, "{what}");
+            assert!(decoder.take_errors().is_empty() && decoder.md5_matches() == Some(true), "{what}");
+        }
     }
 
     /// Whatever kernels the processor gets, and however the channels are grouped for them, the
     /// files are those of the portable code.
     #[test]
     fn the_processors_kernels_write_the_portable_files() {
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         for channels in [1u32, 2, 3, 6, 8] {
             for bits in [8u32, 16, 24, 32] {
                 let top = f64::from(i32::MAX >> (32 - bits));
                 let samples: Vec<i32> = (0..channels as usize * 9001)
                     .map(|i| {
-                        seed ^= seed << 13;
-                        seed ^= seed >> 7;
-                        seed ^= seed << 17;
                         let (t, channel) = ((i / channels as usize) as f64, (i % channels as usize) as f64);
-                        let noise = (seed >> 40) as f64 / (1u64 << 24) as f64 - 0.5;
+                        let noise = (rng.next() >> 40) as f64 / (1u64 << 24) as f64 - 0.5;
                         // the last block of the second channel is silent
                         let loud = if channel == 1.0 && t > 8192.0 { 0.0 } else { 0.6 };
                         (top * loud * ((t * (0.02 + 0.01 * channel)).sin() + 0.05 * noise)) as i32
                     })
                     .collect();
                 for level in 0..=8 {
-                    for limit_min_bitrate in [false, true] {
-                        let config = Config { level, limit_min_bitrate, streamable_subset: false, ..Config::new(48000, channels, bits) };
-                        let portable = encode(Config { portable_code_only: true, ..config.clone() }, &samples);
-                        assert!(encode(config, &samples) == portable, "{channels} channels of {bits} bits at level {level}");
-                    }
+                    let config = Config { level, streamable_subset: false, ..Config::new(48000, channels, bits) };
+                    encode(config, &samples); // compares the two
                 }
             }
         }

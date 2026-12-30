@@ -1,6 +1,7 @@
 //! PCM block writer based on WavPack 5.9.0 pack.c and pack_utils.c.
 //! Copyright (c) 1998 - 2025 David Bryant. See COPYING.WavPack.
 use super::{
+    finish,
     hybrid::{State, Wanted},
     search::Search,
     words::{Entropy, Writer},
@@ -11,11 +12,14 @@ use anyhow::{ensure, Result};
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
 
+/// The most audio that a WAV header can tell of, in bytes.
+const MOST_DATA: u32 = u32::MAX - 60;
+
 // Preserve the WAVEFORMATEXTENSIBLE wrapper used by the converter so that
 // wvunpack restores the exact sample format and channel mask.
 fn wav_header(channels: u16, rate: u32, bits: u8, mask: u32, frames: u64) -> Vec<u8> {
     let block = channels as u32 * (bits as u32 / 8);
-    let size = (frames * block as u64).min((u32::MAX - 60) as u64) as u32;
+    let size = (frames * block as u64).min(MOST_DATA as u64) as u32;
     let mut h = Vec::with_capacity(68);
     h.extend_from_slice(b"RIFF");
     h.extend_from_slice(&(size + 60).to_le_bytes());
@@ -135,24 +139,52 @@ pub(super) struct Stream {
     block: Vec<u8>,
 }
 
-// Strip redundant low bits, then store any remaining precision above
-// 24 bits in a separate stream, with its own checksum.
-#[inline(never)]
-pub(super) fn split(data: &mut [[i32; 2]], n: usize, bits: u8) -> (u32, [u8; 4], Vec<u8>) {
-    let (mut mag, mut any, mut all, mut diff) = (0u32, 0u32, !0u32, 0u32);
-    for frame in data.iter() {
-        for &x in &frame[..n] {
+compiled! {
+    fn look_1(frames: &[[i32; 2]], seen: &mut [u32; 4]) as look::<1>
+}
+compiled! {
+    fn look_2(frames: &[[i32; 2]], seen: &mut [u32; 4]) as look::<2>
+}
+/// Which bits any sample has below its sign, which are ones in any of them and in all, and which aren't as
+/// the lowest one.
+#[inline(always)]
+fn look<const N: usize>(frames: &[[i32; 2]], seen: &mut [u32; 4]) {
+    let [mut mag, mut any, mut all, mut diff] = *seen;
+    for frame in frames {
+        for &x in &frame[..N] {
             mag |= (x ^ (x >> 31)) as u32;
             any |= x as u32;
             all &= x as u32;
             diff |= (x ^ -(x & 1)) as u32;
         }
+    }
+    *seen = [mag, any, all, diff];
+}
+compiled! {
+    fn down(samples: &mut [i32], by: u32) as down_plain
+}
+#[inline(always)]
+fn down_plain(samples: &mut [i32], by: u32) {
+    for x in samples {
+        *x >>= by;
+    }
+}
+
+// Strip redundant low bits, then store any remaining precision above
+// 24 bits in a separate stream, with its own checksum.
+#[inline(never)]
+pub(super) fn split(data: &mut [[i32; 2]], n: usize, bits: u8) -> (u32, [u8; 4], Vec<u8>) {
+    let mut seen = [0, 0, !0, 0];
+    for frames in data.chunks(64) {
+        if n == 2 { look_2(frames, &mut seen) } else { look_1(frames, &mut seen) }
+        let [_, any, all, diff] = seen;
         // Once we have both LSBs and a non-duplicated bit, no low
         // bits can be stripped. Only 32-bit PCM still needs the magnitude.
         if bits <= 24 && (any & !all & (diff >> 1) & 1) != 0 {
             return (bits as u32 - 1, [0; 4], Vec::new());
         }
     }
+    let [mag, any, all, diff] = seen;
     let mut mag = 32 - mag.leading_zeros();
     let mut info = [0; 4];
     let mut ext = Vec::new();
@@ -175,23 +207,41 @@ pub(super) fn split(data: &mut [[i32; 2]], n: usize, bits: u8) -> (u32, [u8; 4],
     mag -= shift as u32;
     let sent = mag.saturating_sub(23);
     info[0] = sent as u8;
-    let mut writer = Writer::default();
+    if sent == 0 {
+        // (Where there is one channel the other is zeros.)
+        down(data.as_flattened_mut(), shift as u32);
+        return (mag, info, ext);
+    }
     let mut crc = u32::MAX;
-    for x in data.iter_mut().flat_map(|v| &mut v[..n]) {
-        if sent != 0 {
-            let v = *x as u32;
-            crc = crc
-                .wrapping_mul(9)
-                .wrapping_add((v & 65535) * 3 + (v >> 16));
-            writer.put(v >> shift, sent);
-        }
+    ext.extend_from_slice(&crc.to_le_bytes());
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if sent <= 14 && super::x86::avx2() {
+        let split = if n == 2 { super::x86::samples::split::<2> } else { super::x86::samples::split::<1> };
+        // SAFETY: the processor has what it takes.
+        done = unsafe { split(data, shift as u32, sent, &mut crc, &mut ext) };
+    }
+    let mut writer = Writer::after(ext);
+    for x in data[done..].iter_mut().flat_map(|v| &mut v[..n]) {
+        crc = crc.wrapping_mul(9).wrapping_add(finish::add(*x));
+        writer.put(*x as u32 >> shift, sent);
         *x >>= shift as u32 + sent;
     }
-    if sent != 0 {
-        ext.extend_from_slice(&crc.to_le_bytes());
-        ext.extend(writer.finish());
-    }
+    let mut ext = writer.finish();
+    ext[..4].copy_from_slice(&crc.to_le_bytes());
     (mag - sent, info, ext)
+}
+
+compiled! {
+    pub(super) fn side(frames: &mut [[i32; 2]]) as side_plain
+}
+/// Side and mid from left and right.
+#[inline(always)]
+fn side_plain(frames: &mut [[i32; 2]]) {
+    for v in frames {
+        v[0] -= v[1];
+        v[1] += v[0] >> 1;
+    }
 }
 
 /// The size that residuals must stay under, for samples of `mag` bits, without their sign.
@@ -199,7 +249,16 @@ pub(super) fn limit(mag: u32) -> u32 {
     if mag >= 16 { 1 << 28 } else { 1 << 20 }
 }
 fn too_large(residuals: &[[i32; 2]], mag: u32) -> bool {
-    residuals.iter().flatten().any(|v| (v ^ (v >> 31)) as u32 >= limit(mag))
+    // The limit is a power of two.
+    bits(residuals) >= limit(mag)
+}
+compiled! {
+    fn bits(residuals: &[[i32; 2]]) -> u32 as bits_plain
+}
+/// The bits that any of them has below its sign.
+#[inline(always)]
+fn bits_plain(residuals: &[[i32; 2]]) -> u32 {
+    residuals.as_flattened().iter().fold(0, |m, v| m | (v ^ (v >> 31)) as u32)
 }
 
 /// The fields that say what the audio is.
@@ -303,10 +362,7 @@ impl Stream {
             *data = samples;
         } else {
             if self.joint {
-                for v in data.iter_mut() {
-                    v[0] -= v[1];
-                    v[1] += v[0] >> 1;
-                }
+                side(data);
             }
             let backup = (self.passes.len() > SAFE).then(|| (self.passes.clone(), data.clone()));
             Pass::forward_all(&mut self.passes, data, n, md5);
@@ -462,11 +518,23 @@ impl Encoder {
             let mut data = std::mem::take(&mut self.data);
             data.clear();
             let down = 32 - fmt.bits;
+            let mut some = 0;
+            #[cfg(target_arch = "x86_64")]
+            if super::x86::avx2() {
+                let take = if stream.channels == 2 { super::x86::samples::take::<2> } else { super::x86::samples::take::<1> };
+                data.reserve(frames);
+                // SAFETY: the processor has what it takes, and there is room, of which that much is filled.
+                unsafe {
+                    some = take(pcm, offset, fmt.channels, down as u32, data.as_mut_ptr());
+                    data.set_len(some);
+                }
+            }
+            let left = &pcm[some * fmt.channels..];
             if fmt.channels == 2 && stream.channels == 2 {
                 // Shorn of the indexing below, this is done eight samples at a time.
-                data.extend(pcm.as_chunks::<2>().0.iter().map(|v| [v[0] >> down, v[1] >> down]));
+                data.extend(left.as_chunks::<2>().0.iter().map(|v| [v[0] >> down, v[1] >> down]));
             } else {
-                data.extend(pcm.chunks_exact(fmt.channels).map(|v| {
+                data.extend(left.chunks_exact(fmt.channels).map(|v| {
                     let second = if stream.channels == 2 { v[offset + 1] >> down } else { 0 };
                     [v[offset] >> down, second]
                 }));
@@ -529,7 +597,12 @@ impl Encoder {
             fmt.mask,
             self.index,
         );
-        self.first[start..start + wrapper.len()].copy_from_slice(&wrapper);
+        if self.index * (fmt.channels as u64 * u64::from(fmt.bits / 8)) <= u64::from(MOST_DATA) {
+            self.first[start..start + wrapper.len()].copy_from_slice(&wrapper);
+        } else {
+            // A WAV header can't tell the length. Id 0 is a field to pass over: wvunpack then makes a header of its own.
+            self.first[start - 2] = 0;
+        }
         let short = fmt.hybrid.is_some();
         close(&mut self.first, self.index, short);
         self.out.write_all(&self.first)?;
@@ -541,5 +614,28 @@ impl Encoder {
             out.flush()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A header that tells of less audio than there is would cut the unpacked file short.
+    #[test]
+    fn no_wav_header_beyond_4_gb() {
+        let path = std::env::temp_dir().join(format!("barfoo-long-{}.wv", std::process::id()));
+        for (frames, id) in [(1_073_741_808, 33), (1_073_741_809, 0)] {
+            let mut e = Encoder::new(File::create(&path).unwrap(), &[0, 1], 3, 16, 48_000, 0).unwrap();
+            e.write(&(0..2_000).map(|i| (i * 7_919 % 1_000) << 16).collect::<Vec<i32>>()).unwrap();
+            e.group(1_000).unwrap();
+            // As if all the others had been written.
+            e.index = frames;
+            e.finish().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap()[38], id);
+            let d = super::super::Decoder::open(path.to_str().unwrap()).unwrap().unwrap();
+            assert_eq!(d.frames(), Some(frames));
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }

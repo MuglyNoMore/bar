@@ -16,11 +16,11 @@ use std::ops::Range;
 pub const SYNC: u32 = 0x6458_2025;
 
 const CORE: u32 = 0x010;
-const XBR: u32 = 0x020;
-const XXCH: u32 = 0x040;
-const X96: u32 = 0x080;
-const LBR: u32 = 0x100;
-const XLL: u32 = 0x200;
+pub const XBR: u32 = 0x020;
+pub const XXCH: u32 = 0x040;
+pub const X96: u32 = 0x080;
+pub const LBR: u32 = 0x100;
+pub const XLL: u32 = 0x200;
 
 /// Where the parts lie, in bytes from the substream's start.
 #[derive(Clone, Debug, Default)]
@@ -46,13 +46,42 @@ pub struct Xll {
 pub struct Exss {
     /// This one has it all.
     full: bool,
+    /// One had. Before that it isn't known what the parts are.
+    pub known: bool,
     mixing: bool,
     mix_channels: Vec<usize>,
     speakers: bool,
     has_stereo: bool,
     has_six: bool,
     channels: usize,
+    content: Content,
 }
+
+/// What a substream says it has, for whoever only takes streams apart. 0 is what it leaves out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Content {
+    /// `XBR`, `XLL` and so on.
+    pub parts: u32,
+    pub rate: u32,
+    pub bits: u8,
+    pub channels: usize,
+    /// DTS's own bits of the speakers.
+    pub speakers: u32,
+    /// Where the first part begins, and how long it is.
+    pub first: (usize, usize),
+}
+
+/// What the substream at the start of `data` has. None if it is damaged or cut off.
+pub fn content(data: &[u8]) -> Option<Content> {
+    let mut e = Exss::default();
+    match e.read(data) {
+        // What isn't decoded here can still be told.
+        Ok(_) | Err(super::Error::Unsupported(_)) => Some(e.content),
+        Err(_) => None,
+    }
+}
+
+pub const RATES: [u32; 16] = [8_000, 16_000, 32_000, 64_000, 128_000, 22_050, 44_100, 88_200, 176_400, 352_800, 12_000, 24_000, 48_000, 96_000, 192_000, 384_000];
 
 /// The channels of a mask, some of whose bits mean two.
 fn channels(mask: u32) -> usize {
@@ -71,7 +100,9 @@ impl Exss {
         if size > data.len() || head > size || !sound(data, 40, 8 * head) {
             return damaged("extension substream's header");
         }
+        self.content = Content::default();
         self.full = b.flag();
+        self.known |= self.full;
         if self.full {
             b.skip(5);
             if b.flag() {
@@ -100,6 +131,7 @@ impl Exss {
         if b.overran() {
             return damaged("extension substream's description");
         }
+        self.content.first = (head, sizes.first().map_or(0, |(_, size)| *size));
         let mut place = head;
         let mut parts = Parts::default();
         for (what, size) in sizes {
@@ -137,8 +169,10 @@ impl Exss {
                 let text = b.get(10) as usize + 1;
                 b.skip(8 * text);
             }
-            b.skip(9);
+            self.content.bits = b.get(5) as u8 + 1;
+            self.content.rate = RATES[b.get(4) as usize];
             self.channels = b.get(8) as usize + 1;
+            self.content.channels = self.channels;
             self.speakers = b.flag();
             self.has_stereo = self.speakers && self.channels > 2 && b.flag();
             self.has_six = self.speakers && self.channels > 6 && b.flag();
@@ -146,7 +180,7 @@ impl Exss {
                 let mut bits = 0;
                 if b.flag() {
                     bits = 4 * (b.get(2) + 1);
-                    b.skip(bits as usize);
+                    self.content.speakers = b.get(bits);
                 }
                 let sets = b.get(3) as usize;
                 if sets > 0 && bits == 0 {
@@ -202,6 +236,7 @@ impl Exss {
             2 => LBR,
             _ => 0,
         };
+        self.content.parts = mask;
         let mut sizes = Vec::new();
         let mut xll = Xll { speakers: self.speakers, ..Xll::default() };
         for what in [CORE, XBR, XXCH, X96, LBR, XLL].into_iter().filter(|w| mask & w != 0) {

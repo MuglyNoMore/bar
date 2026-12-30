@@ -172,8 +172,7 @@ private fun volumes(context: Context): List<Pair<String, File>> {
 fun TvSearch(remote: Remote, close: () -> Unit) {
     val prefs = LocalContext.current.getSharedPreferences("barfoo", Context.MODE_PRIVATE)
     var all by remember { mutableStateOf(prefs.getBoolean("search.all", false)) }
-    var results by remember { mutableStateOf<Results?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
+    val (results, error) = found(remote, all)
     var mark by remember { mutableStateOf(0) }
     val playlist = remote.selected
     val query = remote.query
@@ -189,24 +188,7 @@ fun TvSearch(remote: Remote, close: () -> Unit) {
         delay(100)
         keyboard?.show()
     }
-    LaunchedEffect(query, all, playlist) {
-        mark = 0
-        if (query.isBlank()) {
-            results = null
-            error = null
-            return@LaunchedEffect
-        }
-        // Wait for a pause in the typing.
-        delay(250)
-        try {
-            results = remote.search(query.trim(), if (all) null else playlist)
-            error = null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = e.message ?: "Search failed"
-        }
-    }
+    LaunchedEffect(query, all, playlist) { mark = 0 }
     fun toResults() {
         keyboard?.hide()
         if (hits.isNotEmpty()) list.requestFocus()
@@ -231,12 +213,12 @@ fun TvSearch(remote: Remote, close: () -> Unit) {
         }
         Text(
             when {
-                error != null -> error!!
+                error != null -> error
                 query.isBlank() -> "Every word must match. artist:name, album:name or year:1973 look in one field; -word leaves matches out."
                 results == null -> ""
-                results!!.count == 0 -> "No matches"
-                results!!.count > hits.size -> "${results!!.count} matches, first ${hits.size}. OK plays one."
-                else -> "${results!!.count} ${if (results!!.count == 1) "match" else "matches"}. OK plays one."
+                results.count == 0 -> "No matches"
+                results.count > hits.size -> "${results.count} matches, first ${hits.size}. OK plays one."
+                else -> "${results.count} ${if (results.count == 1) "match" else "matches"}. OK plays one."
             },
             Modifier.padding(vertical = 6.dp), color = if (error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
         )

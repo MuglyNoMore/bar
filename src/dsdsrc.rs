@@ -1,26 +1,16 @@
 //! A track's DSD as it is, not turned into PCM: from SACD images, DSF, DFF and WavPack files, with
 //! DST unpacked. The converter reads it to keep DSD as DSD.
-use crate::decode::open_input;
 use crate::dst::DstFrames;
-use crate::sacd::{self, TrackFrames};
+use crate::sacd::{self, At, TrackFrames};
 use crate::track::Track;
 use anyhow::{Context, Result};
-use ffmpeg_next as ff;
 use std::collections::VecDeque;
 
 enum Source {
-    Sacd { frames: TrackFrames, next: u32, end: u32 },
-    File { ictx: ff::format::context::Input, stream: usize, how: How },
-    Native(Box<crate::dsdfile::Reader>),
+    /// `ended`: the area has no more, though the track should go on.
+    Sacd { frames: TrackFrames, next: u32, start: u32, end: u32, ended: bool },
+    File(Box<crate::dsdfile::Reader>),
     WavPack(Box<crate::wavpack::Decoder>),
-}
-
-/// How a file's packets hold their bytes.
-#[derive(Clone, Copy, PartialEq)]
-enum How {
-    /// `lsb`: the first sample is in the lowest bit. `planar`: one channel after the other.
-    Plain { lsb: bool, planar: bool },
-    Dst,
 }
 
 /// A piece of the source.
@@ -37,14 +27,10 @@ fn plain(mut data: Vec<u8>, channels: usize, lsb: bool, planar: bool) -> Piece {
     data.truncate(frames * channels);
     if planar {
         let mut out = vec![0; data.len()];
-        for (c, plane) in data.chunks_exact(frames.max(1)).enumerate() {
-            for (sample, &b) in out.iter_mut().skip(c).step_by(channels).zip(plane) {
-                *sample = b;
-            }
-        }
+        crate::dsdbytes::together(&data, channels, &mut out);
         data = out;
     }
-    if lsb { data.iter_mut().for_each(|b| *b = b.reverse_bits()); }
+    if lsb { crate::dsdbytes::reverse(&mut data); }
     Piece::Dsd(data)
 }
 
@@ -56,7 +42,7 @@ pub struct Dsd {
     /// Bytes a second for each channel: an eighth of the DSD rate.
     pub rate: u32,
     pub channels: usize,
-    /// FFmpeg's channel ids.
+    /// Speakers by the numbers of their bits in WAV's mask.
     pub chmap: Vec<i32>,
     /// Bytes of each channel still to pass over, and to give.
     skip: u64,
@@ -73,7 +59,7 @@ pub struct Dsd {
 }
 
 impl Dsd {
-    /// None when the track isn't DSD.
+    /// None when the track isn't DSD. An error says why DSD can't be read.
     pub fn open(t: &Track) -> Result<Option<Self>> {
         let path = t.path.as_str();
         let lower = path.to_ascii_lowercase();
@@ -81,18 +67,10 @@ impl Dsd {
             let Ok(disc) = sacd::open_disc(path) else { return Ok(None) };
             let (area, track) = disc.locate(t.subtrack)?;
             let ch = area.channels as usize;
-            let chmap: &[i32] = match ch {
-                1 => &[2],
-                2 => &[0, 1],
-                3 => &[0, 1, 2],
-                4 => &[0, 1, 4, 5],
-                5 => &[0, 1, 2, 4, 5],
-                6 => &[0, 1, 2, 3, 4, 5],
-                _ => return Ok(None),
-            };
+            let Some(chmap) = sacd::speakers(area.channels) else { return Ok(None) };
             let rate = area.dsd_rate / 8;
             let dst = area.dst.then(|| DstFrames::new(ch, (rate / sacd::FRAMES_PER_SEC) as usize));
-            let src = Source::Sacd { frames: TrackFrames::new(path, area, track)?, next: track.start, end: track.start + track.frames };
+            let src = Source::Sacd { frames: TrackFrames::new(path, area, track)?, next: track.start, start: track.start, end: track.start + track.frames, ended: false };
             (src, dst, rate, chmap.to_vec())
         } else if lower.ends_with(".wv") {
             match crate::wavpack::Decoder::open(path)? {
@@ -102,37 +80,15 @@ impl Dsd {
                 }
                 _ => return Ok(None),
             }
-        } else if let Some(f) = crate::dsdfile::Reader::open(path) {
+        } else if let Some(f) = crate::dsdfile::Reader::file(path).with_context(|| format!("can't read {path}"))? {
             let dst = f.packed().then(|| DstFrames::new(f.chmap.len(), (f.rate / sacd::FRAMES_PER_SEC) as usize));
             let (rate, chmap) = (f.rate, f.chmap.clone());
-            (Source::Native(Box::new(f)), dst, rate, chmap)
-        } else if crate::dsdfile::candidate(path) {
-            let (ictx, stream) = open_input(path)?;
-            let par = ictx.stream(stream).context("no audio")?.parameters();
-            let how = match par.id() {
-                ff::codec::Id::DSD_LSBF => How::Plain { lsb: true, planar: false },
-                ff::codec::Id::DSD_LSBF_PLANAR => How::Plain { lsb: true, planar: true },
-                ff::codec::Id::DSD_MSBF => How::Plain { lsb: false, planar: false },
-                ff::codec::Id::DSD_MSBF_PLANAR => How::Plain { lsb: false, planar: true },
-                ff::codec::Id::DST => How::Dst,
-                _ => return Ok(None),
-            };
-            // SAFETY: the parameters are the open file's.
-            let (rate, chmap) = unsafe {
-                let p = par.as_ptr();
-                ((*p).sample_rate as u32, crate::speakers::codec_order(&(*p).ch_layout))
-            };
-            if chmap.is_empty() || how == How::Dst && chmap.len() > 6 {
-                return Ok(None);
-            }
-            let dst = (how == How::Dst).then(|| DstFrames::new(chmap.len(), (rate / sacd::FRAMES_PER_SEC) as usize));
-            (Source::File { ictx, stream, how }, dst, rate, chmap)
+            (Source::File(Box::new(f)), dst, rate, chmap)
         } else {
             return Ok(None);
         };
-        // DSD's surround speakers are the back ones, as an SACD's are here; FFmpeg takes
-        // some for side ones.
-        if matches!(src, Source::Native(_) | Source::File { .. }) && !chmap.contains(&4) && !chmap.contains(&5) {
+        // DSD's surround speakers are the back ones, as an SACD's are here; a DFF's are read as the side ones.
+        if matches!(src, Source::File(_)) && !chmap.contains(&4) && !chmap.contains(&5) {
             for id in &mut chmap {
                 *id = match *id {
                     9 => 4,
@@ -146,13 +102,17 @@ impl Dsd {
         let left = (t.end > t.start).then(|| at(t.end) - at(t.start));
         let label = crate::errlog::source(path, t.subtrack);
         let length = match &src {
-            Source::Native(f) => Some(at(f.duration())),
-            Source::File { ictx, .. } => crate::decode::length_of(ictx).map(at),
+            Source::File(f) => Some(at(f.declared())),
             _ => None,
         };
         let from = at(t.start);
         let read = match &mut src {
-            Source::Native(f) if from > 0 => at(f.seek(t.start)?),
+            Source::File(f) if from > 0 => at(f.seek(t.start)?),
+            // To the byte itself.
+            Source::WavPack(w) if from > 0 => {
+                w.seek(from as f64 / rate as f64)?;
+                from
+            }
             _ => 0,
         };
         Ok(Some(Self { src, dst, ahead: VecDeque::new(), rate, channels: chmap.len(), chmap, skip: from - read, left, label, bad: 0, read, from, length }))
@@ -161,17 +121,30 @@ impl Dsd {
     fn piece(&mut self) -> Result<Option<Piece>> {
         Ok(Some(match &mut self.src {
             Source::Sacd { next, end, .. } if *next >= *end => return Ok(None),
-            Source::Sacd { frames, next, .. } => {
+            Source::Sacd { frames, next, start, end, ended } => {
+                let at = *next;
                 *next += 1;
-                match frames.frame_at(*next - 1)? {
-                    Some(f) if self.dst.is_some() => Piece::Dst(f.data),
-                    Some(mut f) => {
-                        // One that was cut short keeps its time.
-                        let whole = (self.rate / sacd::FRAMES_PER_SEC) as usize * self.channels;
-                        f.data.resize(whole, crate::wavpack::DSD_SILENCE);
-                        Piece::Dsd(f.data)
+                let whole = (self.rate / sacd::FRAMES_PER_SEC) as usize * self.channels;
+                match if *ended { At::End } else { frames.frame_at(at)? } {
+                    At::Frame { data, .. } if self.dst.is_some() => Piece::Dst(data),
+                    At::Frame { data, cut } => {
+                        self.bad += cut as u64;
+                        Piece::Dsd(data)
                     }
-                    None => Piece::Missing,
+                    At::Missing => Piece::Missing,
+                    At::End => {
+                        let left = *end - at;
+                        if !std::mem::replace(ended, true) {
+                            let secs = |frames: u32| frames as f64 / sacd::FRAMES_PER_SEC as f64;
+                            if left > sacd::FRAMES_PER_SEC {
+                                crate::errlog::report(&self.label, &crate::errlog::early_end(secs(at - *start), secs(*end - *start), 0.0));
+                            } else if left > 1 {
+                                // Some discs count one more than they have: nothing is lost then.
+                                self.bad += left as u64;
+                            }
+                        }
+                        Piece::Dsd(vec![crate::wavpack::DSD_SILENCE; whole])
+                    }
                 }
             }
             Source::WavPack(w) => {
@@ -182,25 +155,9 @@ impl Dsd {
                 }
                 Piece::Dsd(std::mem::take(&mut w.dsd))
             }
-            Source::Native(f) => {
+            Source::File(f) => {
                 let Some(data) = f.read()? else { return Ok(None) };
                 if f.packed() { Piece::Dst(data) } else { plain(data, self.channels, f.layout.lsb, f.layout.planar) }
-            }
-            Source::File { ictx, stream, how } => {
-                let mut packet = ff::Packet::empty();
-                loop {
-                    match packet.read(ictx) {
-                        Ok(()) if packet.stream() == *stream => break,
-                        Ok(()) => {}
-                        Err(ff::Error::Eof) => return Ok(None),
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                let data = packet.data().unwrap_or(&[]).to_vec();
-                match *how {
-                    How::Dst => Piece::Dst(data),
-                    How::Plain { lsb, planar } => plain(data, self.channels, lsb, planar),
-                }
             }
         }))
     }
@@ -285,18 +242,14 @@ impl Drop for Dsd {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsdfile::made;
+    use crate::testing::Temp;
 
-    struct Temp(std::path::PathBuf);
     impl Temp {
-        fn new(name: &str, bytes: &[u8]) -> Self {
-            let path = std::env::temp_dir().join(format!("barfoo-dsdsrc-{}-{name}", std::process::id()));
-            std::fs::write(&path, bytes).unwrap();
-            Temp(path)
-        }
         /// All its DSD between two times (0 and 0: the whole), and the reader.
         fn read(&self, start: f64, end: f64) -> (Dsd, Vec<u8>) {
             crate::decode::init();
-            let t = Track { path: self.0.to_string_lossy().into_owned(), start, end, ..Default::default() };
+            let t = Track { path: self.0.clone(), start, end, ..Default::default() };
             let mut d = Dsd::open(&t).unwrap().expect("DSD");
             let mut all = Vec::new();
             while let Some(data) = d.next().unwrap() {
@@ -305,12 +258,6 @@ mod tests {
             (d, all)
         }
     }
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
     const RATE: u32 = 352_800;
     const FRAME: usize = 4704;
 
@@ -346,7 +293,6 @@ mod tests {
         let (d, all) = file.read(0.0, 0.0);
         assert_eq!((d.rate, &d.chmap[..]), (RATE, &[0, 1][..]));
         assert!(all == data);
-        assert!(matches!(d.src, Source::Native(_)));
         // Tracks of a cue sheet: together they are the whole, each byte once.
         let cuts = [0.0, 0.07, 0.123_456, 0.2, 0.0];
         let mut joined = Vec::new();
@@ -355,12 +301,37 @@ mod tests {
             joined.extend(file.read(w[0], end).1);
         }
         assert!(joined == data);
-        // Surrounds are the back ones, whatever FFmpeg calls them.
+        // Surrounds are the back ones.
         let data = noise(30_000 * 5);
         let ids = [b"MLFT", b"MRGT", b"C   ", b"LS  ", b"RS  "];
         let (d, all) = Temp::new("five.dff", &dff(&ids, b"DSD ", &plain(&data))).read(0.0, 0.0);
         assert_eq!(d.chmap, [0, 1, 2, 4, 5]);
         assert!(all == data);
+    }
+
+    /// Tracks of a cue sheet begin at a block near them, and are, one after the other, the whole file.
+    #[test]
+    fn wavpack_and_parts_of_it() {
+        let data = noise(400_003 * 2);
+        let file = Temp::new("whole.wv", b"");
+        let mut e = crate::wavpack::DsdEncoder::new(std::fs::File::create(&file.0).unwrap(), &[0, 1], 3, RATE, false).unwrap();
+        e.write(&data).unwrap();
+        e.finish().unwrap();
+        assert!(file.read(0.0, 0.0).1 == data);
+        let cuts = [0.0, 0.3, 0.654_321, 0.9, 1.1, 0.0];
+        let mut joined = Vec::new();
+        for w in cuts.windows(2) {
+            let end = if w[1] == 0.0 { 9.0 } else { w[1] };
+            joined.extend(file.read(w[0], end).1);
+        }
+        assert!(joined == data);
+        // What is before a track isn't decoded.
+        let t = Track { path: file.path().into(), start: 0.9, end: 1.0, ..Default::default() };
+        let mut d = Dsd::open(&t).unwrap().unwrap();
+        assert_eq!((d.skip, d.read), (0, 317_520));
+        d.next().unwrap();
+        assert!(d.read < 400_003);
+        assert!(file.read(2.0, 0.0).1.is_empty());
     }
 
     // One-pixel PNGs so both readers see real images, with the back cover first.
@@ -395,10 +366,10 @@ mod tests {
         [&b"ID3"[..], &[version, 0, 0], &size(body.len()), &body].concat()
     }
 
-    fn check_id3(file: &Temp, ffmpeg_reads_tag: bool) {
+    fn check_id3(file: &Temp) {
         crate::decode::init();
-        let path = file.0.to_str().unwrap();
-        let (reader, native) = crate::tags::dsd_info(path, false).expect("native ID3 probe");
+        let path = file.path();
+        let (reader, _) = crate::tags::dsd_info(path, false).unwrap();
         let track = crate::decode::probe_file(path).unwrap().remove(0);
         assert_eq!(track.title, "Café");
         assert_eq!(track.artist, "Artist");
@@ -423,19 +394,14 @@ mod tests {
         assert_eq!(ext, "png");
         assert_eq!(cover, FRONT);
         assert_eq!(track.rate, reader.rate);
-        // Where FFmpeg recognises the tag, compare the shared dictionary fields.
-        let (ctx, _) = crate::decode::open_input(path).unwrap();
-        if ffmpeg_reads_tag {
-            assert_eq!(ctx.metadata().get("title"), Some(track.title.as_str()));
-            let attached = ff::format::stream::Disposition::ATTACHED_PIC;
-            assert_eq!(ctx.streams().filter(|s| s.disposition().contains(attached)).count(), pictures);
-        }
-        for (k, v) in ctx.metadata().iter() {
-            let key = k.to_lowercase();
-            if let Some((_, text)) = native.text.iter().find(|(name, _)| name == &key) {
-                assert_eq!(text, v, "{key}");
-            }
-        }
+    }
+
+    /// No tag, but sound all the same.
+    fn check_bad_id3(name: &str, bytes: &[u8], data: &[u8]) {
+        let file = Temp::new(name, bytes);
+        let (_, tags) = crate::tags::dsd_info(file.path(), false).unwrap();
+        assert!(tags.text.is_empty());
+        assert!(file.read(0.0, 0.0).1 == data);
     }
 
     #[test]
@@ -459,44 +425,20 @@ mod tests {
             let size = (bytes.len() - 12) as u64;
             bytes[4..12].copy_from_slice(&size.to_be_bytes());
             let file = Temp::new("id3.dff", &bytes);
-            check_id3(&file, nested);
+            check_id3(&file);
             assert!(file.read(0.0, 0.0).1 == data);
             let pos = bytes.windows(4).position(|w| w == b"ID3 ").unwrap() + 12;
             bytes[pos + 6] = 0x7f;
-            let bad = Temp::new("bad-id3.dff", &bytes);
-            assert!(crate::tags::dsd_info(bad.0.to_str().unwrap(), false).is_none());
-            assert!(bad.read(0.0, 0.0).1 == data);
+            check_bad_id3("bad-id3.dff", &bytes, &data);
         }
     }
 
     #[test]
     fn dsf_without_its_padding() {
         let (data, len) = (noise(10_001 * 2), 10_001usize);
-        let mut sound = Vec::new();
-        for group in data.chunks(4096 * 2) {
-            for c in 0..2 {
-                let mut block: Vec<u8> = group.iter().skip(c).step_by(2).map(|b| b.reverse_bits()).collect();
-                block.resize(4096, 0);
-                sound.extend(block);
-            }
-        }
-        let mut f = b"DSD ".to_vec();
-        for v in [28, 92 + sound.len() as u64, 0] {
-            f.extend(v.to_le_bytes());
-        }
-        f.extend(b"fmt ");
-        f.extend(52u64.to_le_bytes());
-        for v in [1, 0, 2, 2, RATE * 8, 1] {
-            f.extend(v.to_le_bytes());
-        }
-        f.extend((len as u64 * 8).to_le_bytes());
-        f.extend([4096u32.to_le_bytes(), [0; 4]].concat());
-        f.extend(b"data");
-        f.extend((12 + sound.len() as u64).to_le_bytes());
-        f.extend(&sound);
+        let mut f = made::dsf(2, 2, len as u64 * 8, &made::blocks(&data, 2));
         let file = Temp::new("plain.dsf", &f);
         let (d, all) = file.read(0.0, 0.0);
-        assert!(matches!(d.src, Source::Native(_)));
         for at in [15, 4095, 4096, 4097, 9001, len, len + 100] {
             let (_, tail) = file.read(at as f64 / RATE as f64, 0.0);
             assert_eq!(tail, data[at.min(len) * 2..]);
@@ -507,12 +449,10 @@ mod tests {
         let size = f.len() as u64;
         f[12..20].copy_from_slice(&size.to_le_bytes());
         let tagged = Temp::new("tagged.dsf", &f);
-        check_id3(&tagged, true);
+        check_id3(&tagged);
         assert!(tagged.read(0.0, 0.0).1 == data);
         f[20..28].copy_from_slice(&(end - 1).to_le_bytes());
-        let bad = Temp::new("bad-id3.dsf", &f);
-        assert!(crate::tags::dsd_info(bad.0.to_str().unwrap(), false).is_none());
-        assert!(bad.read(0.0, 0.0).1 == data);
+        check_bad_id3("bad-id3.dsf", &f, &data);
         assert_eq!((d.rate, &d.chmap[..]), (RATE, &[0, 1][..]));
         assert!(all == data, "{} {}", all.len(), data.len());
     }
@@ -532,7 +472,6 @@ mod tests {
         let mut expected = data.clone();
         expected[11 * FRAME * 2..12 * FRAME * 2].fill(crate::wavpack::DSD_SILENCE);
         let (d, all) = file.read(0.0, 0.0);
-        assert!(matches!(d.src, Source::Native(_)));
         assert_eq!(d.bad, 1);
         assert!(all == expected, "{}", all.len());
         let (_, part) = file.read(0.1, 0.21);
@@ -576,7 +515,7 @@ mod tests {
                 bytes[4..12].copy_from_slice(&length.to_be_bytes());
             }
             let file = Temp::new(&format!("{kind}.dff"), &bytes);
-            let (mut reader, _) = crate::dsdfile::Reader::probe(file.0.to_str().unwrap()).unwrap();
+            let (mut reader, _) = crate::dsdfile::Reader::probe(file.path()).unwrap();
             for i in [9, 2, 11, 0] {
                 reader.seek(i as f64 / 75.0).unwrap();
                 assert_eq!(reader.read().unwrap().unwrap(), frames[i]);
@@ -590,7 +529,7 @@ mod tests {
         let pos = bytes.windows(4).position(|id| id == b"CHNL").unwrap();
         bytes[pos+4..pos+12].copy_from_slice(&u64::MAX.to_be_bytes());
         let file = Temp::new("malformed.dff", &bytes);
-        assert!(crate::dsdfile::Reader::open(file.0.to_str().unwrap()).is_none());
+        assert!(crate::dsdfile::Reader::open(file.path()).is_none());
     }
 
     /// DST in a DFF plays as the same DSD does in a plain one, from the start and after a seek.
@@ -604,7 +543,7 @@ mod tests {
         let packed = Temp::new("dst-packed.dff", &dst_file(&ids, RATE * 8, &frames));
         let plain = Temp::new("dst-plain.dff", &dff(&ids, b"DSD ", &plain(&bits)));
         let play = |f: &Temp, from: f64| {
-            let mut d = crate::decode::Decoder::open(f.0.to_str().unwrap(), 0).unwrap();
+            let mut d = crate::decode::Decoder::open(f.path(), 0).unwrap();
             if from > 0.0 {
                 d.seek(from).unwrap();
             }
@@ -639,7 +578,7 @@ mod tests {
         let five = Temp::new("dsd-threads-5.dff", &dff(&[ids[0], ids[1], ids[2], ids[4], ids[5]], b"DSD ", &self::plain(&noise(30 * FRAME * 5))));
         for file in [&packed, &plain, &five] {
             let play = |threads: usize| {
-                let mut d = crate::decode::Decoder::open(file.0.to_str().unwrap(), 0).unwrap();
+                let mut d = crate::decode::Decoder::open(file.path(), 0).unwrap();
                 d.spread(threads);
                 let mut all = Vec::new();
                 for from in [None, Some(0.25), Some(0.1)] {
@@ -670,15 +609,26 @@ mod tests {
         }
     }
 
-    /// More channels than DST has, or a rate too low for it, is refused or an error, and no more.
+    /// More channels than DST has, or a rate too low for it, is refused, and why is said.
     #[test]
     fn impossible_dst_files() {
         let frames = vec![[&[0x80][..], &[0x55; 9]].concat(); 20];
-        let seven = Temp::new("dst-seven.dff", &dst_file(&[b"SLFT", b"SRGT", b"C   ", b"LFE ", b"LS  ", b"RS  ", b"X   "], RATE * 8, &frames));
-        let t = Track { path: seven.0.to_str().unwrap().into(), ..Default::default() };
+        let seven = [b"SLFT", b"SRGT", b"C   ", b"LFE ", b"LS  ", b"RS  ", b"X   "];
+        for (ids, freq, why) in [(&seven[..], RATE * 8, "DST with 7 channels"), (&seven[..2], 48_000, "DSD at 48000 Hz"), (&seven[..2], 2_048_000, "DST at 2048000 Hz")] {
+            let file = Temp::new("dst-impossible.dff", &dst_file(ids, freq, &frames));
+            let t = Track { path: file.path().into(), ..Default::default() };
+            let e = Dsd::open(&t).err().unwrap();
+            assert!(format!("{e:#}").ends_with(why), "{e:#}");
+        }
+    }
+
+    /// What isn't DSD by its contents, whatever its name, is for others.
+    #[test]
+    fn other_files_called_dsf() {
+        let wav = Temp::new("wave.dsf", &[&b"RIFF\x24\0\0\0WAVEfmt "[..], &[0; 30]].concat());
+        let t = Track { path: wav.path().into(), ..Default::default() };
         assert!(Dsd::open(&t).unwrap().is_none());
-        let slow = Temp::new("dst-slow.dff", &dst_file(&[b"SLFT", b"SRGT"], 48_000, &frames));
-        let (d, _) = slow.read(0.0, 0.0);
-        assert!(d.bad > 0);
+        let t = Track { path: "/nowhere/x.dsf".into(), ..Default::default() };
+        assert!(Dsd::open(&t).is_err());
     }
 }

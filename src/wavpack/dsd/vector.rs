@@ -4,7 +4,7 @@
 //!
 //! `read` is the loop in Rust. The assembly beside it takes its place where that is faster.
 
-use super::{Coder, High, HighReader, DECAY, DOWN, ONE, UP};
+use super::{Coder, Filter, High, HighReader, DECAY, DOWN, ONE, UP};
 
 /// How many blocks. With AVX-512 it could be sixteen, for a tenth less time.
 pub(super) const L: usize = 8;
@@ -84,6 +84,32 @@ impl<V: Lanes> Filters<V> {
     }
 }
 
+/// The blocks' bytes, with zeros after each, as the assembly reads past their ends, and where each begins.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
+pub(super) fn padded(blocks: &[HighReader; L]) -> (Vec<u8>, [usize; L]) {
+    let mut src = Vec::with_capacity(blocks.iter().map(|b| b.r.src.len() + 8).sum());
+    let places = blocks.each_ref().map(|b| {
+        let start = src.len();
+        src.extend_from_slice(b.r.src);
+        src.extend_from_slice(&[0; 8]);
+        start
+    });
+    (src, places)
+}
+
+/// A number of each of `$blocks`, in lanes of `V`.
+macro_rules! gather {
+    ($blocks:ident, $b:ident => $e:expr) => {{
+        let mut v = [0; L];
+        for (v, $b) in v.iter_mut().zip($blocks.iter()) {
+            *v = $e as i32;
+        }
+        V::load(&v)
+    }};
+}
+#[cfg(target_arch = "x86_64")]
+pub(super) use gather;
+
 /// Decodes the first `len` bytes of each of `N` channels.
 ///
 /// # Safety
@@ -91,28 +117,12 @@ impl<V: Lanes> Filters<V> {
 #[inline(always)]
 unsafe fn read<V: Tables, const N: usize>(blocks: &mut [HighReader; L], outs: &mut [&mut [u8]; L], len: usize) {
     assert!(outs.iter().all(|o| o.len() >= len * N));
-    macro_rules! gather {
-        ($b:ident => $e:expr) => {{
-            let mut v = [0; L];
-            for (v, $b) in v.iter_mut().zip(blocks.iter()) {
-                *v = $e as i32;
-            }
-            V::load(&v)
-        }};
-    }
     macro_rules! filter {
-        ($c:expr) => {
-            Filters {
-                f1: gather!(b => b.filters[$c].f1),
-                f2: gather!(b => b.filters[$c].f2),
-                f3: gather!(b => b.filters[$c].f3),
-                f4: gather!(b => b.filters[$c].f4),
-                f5: gather!(b => b.filters[$c].f5),
-                slope: gather!(b => b.filters[$c].slope),
-                factor: gather!(b => b.filters[$c].factor),
-                value: gather!(b => b.filters[$c].value),
-            }
-        };
+        ($c:expr) => {{
+            let n = blocks.each_ref().map(|b| b.filters[$c].numbers());
+            let row = |i: usize| V::load(&n.map(|n| n[i]));
+            Filters { f1: row(0), f2: row(1), f3: row(2), f4: row(3), f5: row(4), slope: row(5), factor: row(6), value: row(7) }
+        }};
     }
     let mut filters = [filter!(0); N];
     if N == 2 {
@@ -122,12 +132,12 @@ unsafe fn read<V: Tables, const N: usize>(blocks: &mut [HighReader; L], outs: &m
     for (t, b) in tables.iter_mut().zip(blocks.iter()) {
         *t = b.table;
     }
-    let mut low = gather!(b => b.r.low);
-    let mut range = gather!(b => b.r.range);
-    let mut value = gather!(b => b.r.value);
-    let mut crc = gather!(b => b.crc);
+    let mut low = gather!(blocks, b => b.r.low);
+    let mut range = gather!(blocks, b => b.r.range);
+    let mut value = gather!(blocks, b => b.r.value);
+    let mut crc = gather!(blocks, b => b.crc);
     // The next bytes of each block, the first highest, and how many there are.
-    let mut coming = gather!(b => b.r.ahead());
+    let mut coming = gather!(blocks, b => b.r.ahead());
     let mut left = V::all(4);
     let ones = V::all(-1);
     let first_byte = V::all(0xff_ffff);
@@ -193,14 +203,10 @@ unsafe fn read<V: Tables, const N: usize>(blocks: &mut [HighReader; L], outs: &m
         };
     }
     for (c, f) in filters.iter().enumerate() {
-        scatter!(f.f1, b => b.filters[c].f1);
-        scatter!(f.f2, b => b.filters[c].f2);
-        scatter!(f.f3, b => b.filters[c].f3);
-        scatter!(f.f4, b => b.filters[c].f4);
-        scatter!(f.f5, b => b.filters[c].f5);
-        scatter!(f.slope, b => b.filters[c].slope);
-        scatter!(f.factor, b => b.filters[c].factor);
-        scatter!(f.value, b => b.filters[c].value);
+        let n = [f.f1, f.f2, f.f3, f.f4, f.f5, f.slope, f.factor, f.value].map(|v| v.store());
+        for (l, b) in blocks.iter_mut().enumerate() {
+            b.filters[c] = Filter::of(n.map(|n| n[l]));
+        }
     }
     scatter!(low, b => b.r.low);
     scatter!(range, b => b.r.range);

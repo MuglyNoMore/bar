@@ -1,7 +1,7 @@
 //! ISO Track Loading: the Settings tab where the formats of SACD, DVD-Audio and Blu-ray discs are
 //! put in priority order (see `isoformat`), for discs added to a playlist from then on.
 
-use super::Ui;
+use super::parts::{heading, label, padded};
 use crate::isoformat::{self, Prefs};
 use gtk::prelude::*;
 use gtk4 as gtk;
@@ -184,7 +184,7 @@ impl Ranking {
             self.view.append(&l);
             return;
         }
-        for (i, label) in items.iter().enumerate() {
+        for (i, item) in items.iter().enumerate() {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             row.set_margin_top(4);
             row.set_margin_bottom(4);
@@ -195,8 +195,7 @@ impl Ranking {
             rank.set_width_chars(3);
             rank.set_xalign(1.0);
             row.append(&rank);
-            let name = gtk::Label::new(Some(label));
-            name.set_xalign(0.0);
+            let name = label(item);
             name.set_hexpand(true);
             row.append(&name);
             // A plain grip (the drag-handle icon isn't in every icon theme).
@@ -254,10 +253,7 @@ impl Ranking {
     fn panel(self: &Rc<Self>, title: &str) -> gtk::Box {
         let col = gtk::Box::new(gtk::Orientation::Vertical, 6);
         col.set_hexpand(true);
-        let head = gtk::Label::new(Some(title));
-        head.set_xalign(0.0);
-        head.add_css_class("heading");
-        col.append(&head);
+        col.append(&heading(title));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let scroll = gtk::ScrolledWindow::builder().child(&self.view).vexpand(true).hexpand(true).min_content_height(260).build();
         scroll.add_css_class("frame");
@@ -323,14 +319,13 @@ impl Tab {
         let multi = Ranking::new(isoformat::ordered(&p.multi, &known, true));
         let stereo = Ranking::new(isoformat::ordered(&p.stereo, &known, false));
 
-        let root = super::settings::page(10);
-        let about = gtk::Label::new(Some(
+        let root = padded(10);
+        let about = label(
             "Which version of an SACD, DVD or Blu-ray disc is loaded when it is added to a playlist: the format \
              highest in the list that the disc has. Discs already in a playlist stay as they are. Drag formats, or \
              select them and use the arrows, to change the order. Ctrl or Shift and a click select several.",
-        ));
+        );
         about.set_wrap(true);
-        about.set_xalign(0.0);
         about.set_max_width_chars(110);
         root.append(&about);
         let ask = gtk::CheckButton::with_label("Ask which versions to add");
@@ -403,7 +398,7 @@ impl Tab {
     }
 
     /// Keep the choices, for discs added from now on.
-    pub fn save(&self, _ui: &Ui) {
+    pub fn save(&self) {
         isoformat::save_ask(self.ask.is_active());
         isoformat::save(Prefs {
             all: self.all.is_active(),

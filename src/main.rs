@@ -1,21 +1,30 @@
 #![cfg_attr(target_arch = "arm", feature(stdarch_arm_neon_intrinsics))]
 // Some parts are only there for the vector code of other CPUs.
 #![cfg_attr(target_arch = "arm", allow(dead_code))]
+// And some variables only change where x86-64's vectors have done the first part.
+#![cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
 
 mod ahead;
+mod alac;
+mod ape;
 mod atmos;
 mod art;
+mod avcodec;
+mod bdsrc;
 mod bench;
 mod bluray;
 mod columns;
 mod config;
 mod speakers;
 mod convert;
+mod crc;
 mod crew;
 mod cue;
 mod db;
 mod decode;
+mod demux;
 mod dlna;
+mod dsdbytes;
 mod dsdfile;
 mod dsdpad;
 mod dsdpcm;
@@ -23,13 +32,13 @@ mod dsdsrc;
 mod dst;
 mod dts;
 mod dtssrc;
+mod dvd;
 mod dvda;
 mod dvdv;
 mod engine;
 mod errlog;
 mod filecache;
-// The whole of libFLAC's coding is here, whether barfoo calls it or not.
-#[allow(dead_code, unused_imports)]
+mod fit;
 mod flac;
 mod flacsrc;
 mod isoformat;
@@ -37,10 +46,12 @@ mod m3u;
 mod readers;
 mod xmllist;
 mod lossy;
+mod made;
 mod metabase;
 mod mlp;
 mod mlpsrc;
 mod mp3fix;
+mod mux;
 #[cfg(target_os = "android")]
 mod nfs;
 #[cfg(feature = "gui")]
@@ -57,9 +68,12 @@ mod httpd;
 mod applink;
 #[cfg_attr(windows, path = "output_windows.rs")]
 #[cfg_attr(target_os = "android", path = "output_android.rs")]
+// The tests of the engine have a device of their own.
+#[cfg_attr(test, allow(dead_code))]
 mod output;
 mod pcm;
 mod profile;
+mod quantise;
 mod rg;
 mod remote;
 mod sacd;
@@ -71,10 +85,18 @@ mod soxr;
 mod spdif;
 mod spread;
 mod tags;
+mod tak;
+#[cfg(test)]
+mod testing;
 mod titlefmt;
 mod track;
+mod tta;
+mod vectors;
 mod vfs;
 mod wavpack;
+mod wmal;
+#[cfg(any(target_os = "linux", test))]
+mod written;
 #[cfg(feature = "gui")]
 mod ui;
 
@@ -87,7 +109,7 @@ fn usage() {
         "barfoo [paths...]           start the player, adding files/folders to the playlist\n\
          barfoo daemon               run without a window, controlled by the companion app\n\
          barfoo play <paths...>      play files/folders without the GUI\n\
-         barfoo verify <paths...>    decode FLAC and WavPack files and compare with their stored MD5\n\
+         barfoo verify <paths...>    decode FLAC, WavPack and TAK files and compare with their stored MD5\n\
          barfoo bench [names...]     time the codecs on this processor (--seconds n for each, --core n,\n\
          \x20                           --plain: the portable code too; barfoo bench wavpack: only those)\n\
          barfoo decode <paths...>    decode fully and print the PCM format and MD5\n\
@@ -149,11 +171,7 @@ fn main() {
                     _ => convert::OutputScan::Off,
                 },
             };
-            let tracks: Vec<_> = scan::expand(&args[7..].iter().map(PathBuf::from).collect::<Vec<_>>())
-                .iter()
-                .filter_map(|f| decode::probe(f).ok())
-                .flatten()
-                .collect();
+            let tracks = tracks(&args[7..].iter().map(PathBuf::from).collect::<Vec<_>>());
             let rx = convert::spawn(tracks.clone(), settings, Default::default());
             while let Ok(p) = rx.recv() {
                 match p {
@@ -178,7 +196,7 @@ fn main() {
         }
         // rg <paths...>: ReplayGain scan, tracks and the whole set as one album
         Some("rg") if args.len() > 1 => {
-            let tracks: Vec<_> = scan::expand(&paths()).iter().filter_map(|f| decode::probe(f).ok()).flatten().collect();
+            let tracks = tracks(&paths());
             let mut all = Vec::new();
             for t in &tracks {
                 match rg::measure(t, &Default::default(), &|_| {}) {
@@ -206,7 +224,7 @@ fn main() {
                     year_only: true,
                     drop_single_disc: true,
                     pictures: tags::Pictures::MoveToFolder,
-                }),
+                }).map(|_| ()),
                 o => Err(anyhow::anyhow!("unknown utility {o}")),
             };
             if let Err(e) = r {
@@ -250,7 +268,9 @@ fn main() {
             }
         }
         Some("play") => play(paths()),
-        Some("verify") => verify(paths()),
+        Some("verify") => {
+            verify(paths());
+        }
         // bench [names...] [--seconds n] [--core n] [--plain]: how fast every codec is here
         Some("bench") => {
             if let Err(e) = bench::run(&args[1..]) {
@@ -278,8 +298,7 @@ fn main() {
             Err(e) => eprintln!("{e:#}"),
         },
         Some("decode") => {
-            let tracks = scan::expand(&paths()).iter().filter_map(|f| decode::probe(f).ok()).flatten().collect::<Vec<_>>();
-            for tr in tracks {
+            for tr in tracks(&paths()) {
                 let (f, t) = (format!("{} #{} {}", tr.path, tr.subtrack, tr.title), std::time::Instant::now());
                 match pcm_md5(&tr) {
                     Ok((md5, fmt)) => {
@@ -454,7 +473,7 @@ fn main() {
         // serve <paths...>: publish tracks on the media server and print their URLs (testing)
         Some("serve") => {
             let server = httpd::shared().expect("start server");
-            for f in scan::expand(&paths()).iter().filter_map(|f| decode::probe(f).ok()).flatten() {
+            for f in tracks(&paths()) {
                 let p = server.publish(&Arc::new(f));
                 println!("http://127.0.0.1:{}{} {} | {}", server.port, p.path, p.mime, p.how);
             }
@@ -584,24 +603,21 @@ fn profile_command(args: &[String]) {
     let _ = worker.join();
 }
 
+/// The tracks in files and folders, for the commands. It says which files can't be read, and why.
+fn tracks(paths: &[PathBuf]) -> Vec<track::Track> {
+    scan::expand(paths).iter().filter_map(|f| decode::probe(f).inspect_err(|e| eprintln!("{f}: {e:#}")).ok()).flatten().collect()
+}
+
 fn play(paths: Vec<PathBuf>) {
     let player = Player::new(config::device(), config::BUFFER_MS);
-    let tracks: Vec<_> = scan::expand(&paths)
-        .iter()
-        .filter_map(|f| decode::probe(f).ok())
-        .flatten()
-        .map(Arc::new)
-        .collect();
-    *player.queue.lock().unwrap() = tracks;
     // BARFOO_REPLAYGAIN=track|album|auto applies ReplayGain (System output only).
     if let Some(g) = std::env::var("BARFOO_REPLAYGAIN").ok().and_then(|v| engine::Gain::from_key(&v)) {
         player.send(Cmd::ReplayGain(g));
     }
-    player.send(Cmd::Play(0));
+    player.play(tracks(&paths).into_iter().map(Arc::new).collect(), 0);
     for ev in player.events.iter() {
         match ev {
-            Event::TrackStarted(i, info) => {
-                let t = player.queue.lock().unwrap()[i].clone();
+            Event::TrackStarted(t, info) => {
                 println!("\n{} - {}\n  {}", t.artist, t.display_title(), info);
             }
             Event::Error(e) => eprintln!("error: {e}"),
@@ -692,19 +708,7 @@ impl Hashing {
                 self.ended = true;
                 break;
             };
-            let at = self.bytes.len();
-            self.bytes.resize(at + chunk.data.len() * width, 0);
-            let out = &mut self.bytes[at..];
-            // The low `width` bytes of each sample. A loop for each width, so that the compiler
-            // sees fixed sizes: appending slices of a length it doesn't know took as long as
-            // the hash.
-            match width {
-                1 => pack::<1>(out, &chunk.data, shift),
-                2 => pack::<2>(out, &chunk.data, shift),
-                3 => pack::<3>(out, &chunk.data, shift),
-                4 => pack::<4>(out, &chunk.data, shift),
-                _ => {}
-            }
+            flac::pack::interleaved(&mut self.bytes, &chunk.data, width, shift);
         }
         Ok(())
     }
@@ -799,35 +803,26 @@ fn read_ahead(path: &str) {
     let _ = path;
 }
 
-/// Writes the low `N` bytes of each sample, shifted right by `shift`, into `out`.
-fn pack<const N: usize>(out: &mut [u8], samples: &[i32], shift: u32) {
-    for (bytes, sample) in out.chunks_exact_mut(N).zip(samples) {
-        bytes.copy_from_slice(&(sample >> shift).to_le_bytes()[..N]);
-    }
-}
-
-/// (stored MD5, bits per sample) from the STREAMINFO block.
-fn flac_streaminfo(path: &str) -> Option<([u8; 16], u8)> {
-    use std::io::Read;
-    let mut head = [0u8; 42];
-    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
-    if &head[..4] != b"fLaC" || head[4] & 0x7f != 0 {
-        return None;
-    }
-    let bits = (((head[20] & 1) << 4) | (head[21] >> 4)) + 1;
-    Some((head[26..42].try_into().ok()?, bits))
-}
-
-fn verify(paths: Vec<PathBuf>) {
+/// How many files are as their MD5 says, how many aren't, and how many can't be checked.
+fn verify(paths: Vec<PathBuf>) -> (usize, usize, usize) {
     let (mut ok, mut bad, mut skipped) = (0, 0, 0);
+    let damaged = std::cell::Cell::new(0);
     let files = scan::expand(&paths).into_iter().filter_map(|f| {
-        let stored = match flac_streaminfo(&f) {
+        let stored = match flacsrc::stored_md5(&f).or_else(|| demux::tak::stored_md5(&f)) {
             Some((md5, bits)) => (md5 != [0; 16] && bits > 8 && bits % 8 == 0).then_some((md5, None)),
-            None => wavpack::stored_md5(&f).and_then(|s| match s.order {
-                wavpack::Order::Pcm(8) => None,
-                wavpack::Order::Pcm(_) => Some((s.md5, None)),
-                order => Some((s.md5, Some(order))),
-            }),
+            // A .flac that isn't one, nor anything else that plays, is damaged.
+            None => match wavpack::stored_md5(&f).and_then(|s| if s.is_none() && flacsrc::is_flac(&f) { decode::Decoder::open(&f, 0).map(|_| None) } else { Ok(s) }) {
+                Ok(s) => s.and_then(|s| match s.order {
+                    wavpack::Order::Pcm(8) => None,
+                    wavpack::Order::Pcm(_) => Some((s.md5, None)),
+                    order => Some((s.md5, Some(order))),
+                }),
+                Err(e) => {
+                    damaged.update(|n| n + 1);
+                    println!("ERROR {f}: {e:#}");
+                    return None;
+                }
+            },
         };
         match stored {
             Some(stored) => Some((f, stored)),
@@ -848,5 +843,23 @@ fn verify(paths: Vec<PathBuf>) {
             println!("ERROR {f}: {e:#}");
         }
     });
-    println!("\n{ok} bit-perfect, {bad} failed, {skipped} skipped (not FLAC or WavPack, no stored MD5, or odd bit depth)");
+    bad += damaged.get();
+    println!("\n{ok} bit-perfect, {bad} failed, {skipped} skipped (not FLAC, WavPack or TAK, no stored MD5, or odd bit depth)");
+    (ok, bad, skipped)
+}
+
+#[cfg(test)]
+mod tests {
+    /// A FLAC file that nothing can be made of failed; it wasn't passed over.
+    #[test]
+    fn verify_tells_damaged_files() {
+        let dir = crate::testing::Folder::new("verify");
+        crate::testing::flac(dir.join("good.flac"), &(0..20_000).map(|i| (i % 700) << 16).collect::<Vec<i32>>(), 44_100, 2, 16);
+        let good = std::fs::read(dir.join("good.flac")).unwrap();
+        for (name, data) in [("empty.flac", &[][..]), ("zeros.flac", &[0; 9000]), ("short.flac", &good[..30]), ("half.flac", &good[..good.len() / 2]), ("notes.wav", b"RIFF")] {
+            std::fs::write(dir.join(name), data).unwrap();
+        }
+        let found = super::verify(vec![dir.to_path_buf()]);
+        assert_eq!(found, (1, 4, 1));
+    }
 }

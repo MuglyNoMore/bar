@@ -4,8 +4,8 @@
 //! Discogs wants a personal access token for searching, a User-Agent, and at most 60 requests
 //! a minute.
 
-use crate::musicbrainz::{Candidate, MbTrack, Medium, Release};
-use anyhow::{anyhow, bail, Context, Result};
+use crate::musicbrainz::{answer, cover, curl, encode, list, wait_turn, Candidate, MbTrack, Medium, Release};
+use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::io::Write;
 use std::process::Stdio;
@@ -29,18 +29,11 @@ fn fetch(url: &str) -> Result<(u16, Vec<u8>)> {
     if token.is_empty() {
         bail!("Discogs needs a personal access token: fill it in at the top");
     }
-    {
-        let mut last = LAST.lock().unwrap();
-        if let Some(t) = *last {
-            std::thread::sleep(Duration::from_millis(1100).saturating_sub(t.elapsed()));
-        }
-        *last = Some(Instant::now());
-    }
+    wait_turn(&LAST);
     let ua = format!("barfoo/{}", env!("CARGO_PKG_VERSION"));
     // The token goes through standard input: every user can read a program's arguments.
-    let mut curl = crate::config::tool("curl")
-        .args(["-sS", "-L", "--max-time", "30", "--max-filesize", "67108864", "-w", "\n%{http_code}"])
-        .args(["-A", &ua, "-H", "@-", "--", url])
+    let mut curl = curl(&ua)
+        .args(["-H", "@-", "--", url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -52,11 +45,7 @@ fn fetch(url: &str) -> Result<(u16, Vec<u8>)> {
     if !out.status.success() {
         bail!("could not reach Discogs: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    let mut body = out.stdout;
-    let cut = body.iter().rposition(|&b| b == b'\n').context("curl sent no status")?;
-    let status = std::str::from_utf8(&body[cut + 1..]).ok().and_then(|s| s.trim().parse().ok()).context("curl sent no status")?;
-    body.truncate(cut);
-    Ok((status, body))
+    answer(out.stdout)
 }
 
 fn get(url: &str) -> Result<Value> {
@@ -73,18 +62,13 @@ fn get(url: &str) -> Result<Value> {
     bail!("Discogs is busy; try again in a minute")
 }
 
-fn encode(text: &str) -> String {
-    text.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect()
-}
-
 fn s(v: &Value) -> String {
     v.as_str().unwrap_or_default().trim().to_string()
 }
 
-fn list(v: &Value) -> &[Value] {
-    v.as_array().map(Vec::as_slice).unwrap_or_default()
+/// A year or an id as text: nothing for none, which may be a 0.
+fn number(v: &Value) -> String {
+    v.as_u64().filter(|n| *n > 0).map(|n| n.to_string()).unwrap_or_default()
 }
 
 /// Discogs tells namesakes apart with "Name (2)": drop that.
@@ -228,7 +212,7 @@ fn parse_release(r: &Value) -> Release {
     let cover = images.iter().find(|i| i["type"] == "primary").or(images.first()).map(|i| s(&i["uri"])).unwrap_or_default();
     let joined = |v: &Value| list(v).iter().map(s).collect::<Vec<_>>().join("; ");
     let released = s(&r["released"]).trim_end_matches("-00").trim_end_matches("-00").to_string();
-    let date = if released.is_empty() { r["year"].as_u64().filter(|y| *y > 0).map(|y| y.to_string()).unwrap_or_default() } else { released };
+    let date = if released.is_empty() { number(&r["year"]) } else { released };
     Release {
         id: r["id"].as_u64().unwrap_or(0).to_string(),
         title: s(&r["title"]),
@@ -238,7 +222,7 @@ fn parse_release(r: &Value) -> Release {
         barcode: list(&r["identifiers"]).iter().find(|i| i["type"] == "Barcode").map(|i| s(&i["value"]).replace(' ', "")).unwrap_or_default(),
         label: clean(&s(&r["labels"][0]["name"])),
         catno: s(&r["labels"][0]["catno"]),
-        group_id: r["master_id"].as_u64().filter(|m| *m > 0).map(|m| m.to_string()).unwrap_or_default(),
+        group_id: number(&r["master_id"]),
         has_front: !cover.is_empty(),
         media,
         discogs: true,
@@ -258,7 +242,7 @@ pub fn release(id: &str) -> Result<Release> {
     if !r.group_id.is_empty() {
         // Extra information only: the release is still usable without it.
         if let Ok(m) = get(&format!("{API}/masters/{}", r.group_id)) {
-            r.original_date = m["year"].as_u64().filter(|y| *y > 0).map(|y| y.to_string()).unwrap_or_default();
+            r.original_date = number(&m["year"]);
         }
     }
     Ok(r)
@@ -283,9 +267,7 @@ pub fn parse_id(text: &str) -> Option<String> {
 pub fn front_cover(url: &str) -> Result<Option<(Vec<u8>, &'static str)>> {
     let (status, data) = fetch(url)?;
     match status {
-        200 if data.starts_with(b"\x89PNG") => Ok(Some((data, "png"))),
-        200 if data.starts_with(&[0xff, 0xd8]) => Ok(Some((data, "jpg"))),
-        200 => Err(anyhow!("the cover is neither JPEG nor PNG")),
+        200 => cover(data),
         404 => Ok(None),
         st => bail!("Discogs answered {st} for the cover"),
     }

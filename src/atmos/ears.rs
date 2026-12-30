@@ -30,6 +30,8 @@ struct Way {
     past: [Vec<f32>; 2],
     /// Nothing but silence is in `past`.
     quiet: bool,
+    /// Nor in the samples that have come.
+    silent: bool,
 }
 
 /// A filter of the second order: what it adds of the input and the output before.
@@ -183,7 +185,7 @@ impl Ears {
                 }
             };
             let past = || vec![0.0; taps + MAX_UNIT];
-            ways.push(Way { speakers: [n, n + pair as usize], filters, past: [past(), past()], quiet: true });
+            ways.push(Way { speakers: [n, n + pair as usize], filters, past: [past(), past()], quiet: true, silent: true });
             n += 1 + pair as usize;
         }
         Ears { taps, ways }
@@ -199,12 +201,11 @@ impl Ears {
     /// Turn `unit` samples of each speaker into those for the ears, which take the first two places.
     pub fn listen(&mut self, speakers: &mut [[f32; MAX_UNIT]; SPEAKERS], unit: usize) {
         let taps = self.taps;
-        // What the ears hear alike, and with opposite signs.
-        let [mut alike, mut apart] = [[0.0f32; MAX_UNIT]; 2];
+        // The samples come first for all, as a filter that loads what was only just stored waits for it.
         for w in &mut self.ways {
             let [a, b] = w.speakers.map(|n| &speakers[n][..unit]);
-            let silent = zeros(a) && zeros(b);
-            if silent && w.quiet {
+            w.silent = zeros(a) && zeros(b);
+            if w.silent && w.quiet {
                 continue;
             }
             let [sum, difference] = &mut w.past;
@@ -212,6 +213,13 @@ impl Ears {
                 sum[taps..taps + unit].copy_from_slice(a);
             } else {
                 both(a, b, &mut sum[taps..], &mut difference[taps..]);
+            }
+        }
+        // What the ears hear alike, and with opposite signs.
+        let [mut alike, mut apart] = [[0.0f32; MAX_UNIT]; 2];
+        for w in self.ways.iter_mut().filter(|w| !(w.silent && w.quiet)) {
+            let [sum, difference] = &mut w.past;
+            if w.speakers[0] != w.speakers[1] {
                 convolve(&mut apart[..unit], &w.filters[1], difference, taps);
                 difference.copy_within(unit..unit + taps, 0);
             }
@@ -221,7 +229,7 @@ impl Ears {
                 convolve(&mut alike[..unit], &w.filters[0], sum, taps);
             }
             sum.copy_within(unit..unit + taps, 0);
-            w.quiet = silent && zeros(&sum[..taps]) && zeros(&difference[..taps]);
+            w.quiet = w.silent && zeros(&sum[..taps]) && zeros(&difference[..taps]);
         }
         let [left, right, ..] = speakers;
         both(&alike[..unit], &apart[..unit], left, right);
@@ -247,37 +255,85 @@ fn filters_as_one_by_one() {
     }
 }
 
+/// How long the units are makes no difference, nor does a speaker that is silent for a while.
+#[cfg(test)]
+#[test]
+fn units_of_any_length_sound_alike() {
+    let noise = |n: usize| ((n * n * 7919 + n * 104_729) % 65_537) as f32 / 32_768.0 - 1.0;
+    let hear = |unit: usize| {
+        let mut ears = Ears::new(48000, &super::DIRECTIONS);
+        let mut heard = vec![];
+        for at in (0..4800).step_by(unit) {
+            let mut speakers = Box::new([[0.0; MAX_UNIT]; SPEAKERS]);
+            for (c, to) in speakers.iter_mut().enumerate() {
+                to[..unit].iter_mut().zip(at..).filter(|(_, n)| (n / 480 + c) % 3 == 0).for_each(|(v, n)| *v = noise(16 * n + c));
+            }
+            ears.listen(&mut speakers, unit);
+            heard.extend((0..unit).flat_map(|i| [speakers[0][i], speakers[1][i]]));
+        }
+        heard
+    };
+    let whole = hear(160);
+    assert!(whole.iter().any(|v| v.abs() > 1.0));
+    for unit in [8, 24, 40, 80, 96] {
+        for (n, (a, b)) in hear(unit).iter().zip(&whole).enumerate() {
+            assert!((a - b).abs() < 1e-4, "units of {unit}, {n}: {a} {b}");
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
 
-    /// `convolve` for forty samples at a time, as many as an access unit has at 48 kHz. Gives how many that
-    /// made. There are two sums for each sample, so that one tap needn't wait for the last.
+    /// `convolve` for forty samples at a time, as many as an access unit has at 48 kHz. Gives how many that made.
+    ///
+    /// Two taps that are eight apart go together: all vectors of samples but the first and the last are then wanted by both, each
+    /// for another sum, and are loaded once. They lie anywhere, so that nearly every other one is in two cache lines, and
+    /// loading took longer than the sums. Each of the two taps has sums of its own and needn't wait for the other.
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn convolve(out: &mut [f32], filter: &[f32], past: &[f32], taps: usize) -> usize {
         let count = out.len() / 40 * 40;
+        // From `filter.len() - 1` samples before the first one to the last.
         assert!(past.len() >= taps + count && filter.len() <= taps + 1);
-        let (pairs, last) = filter.as_chunks::<2>();
+        let (many, rest) = filter.as_chunks::<16>();
         for at in (0..count).step_by(40) {
-            let mut sums = [_mm256_setzero_ps(); 5];
-            let mut others = sums;
             let mut from = past.as_ptr().add(taps + at);
-            for [a, b] in pairs {
-                let (a, b) = (_mm256_set1_ps(*a), _mm256_set1_ps(*b));
-                for i in 0..5 {
-                    sums[i] = _mm256_fmadd_ps(a, _mm256_loadu_ps(from.add(8 * i)), sums[i]);
-                    others[i] = _mm256_fmadd_ps(b, _mm256_loadu_ps(from.sub(1).add(8 * i)), others[i]);
+            let [mut a0, mut a1, mut a2, mut a3, mut a4] = [_mm256_setzero_ps(); 5];
+            let [mut b0, mut b1, mut b2, mut b3, mut b4] = [_mm256_setzero_ps(); 5];
+            for by in many {
+                macro_rules! two {
+                    ($($n:literal)*) => { $({
+                        let (a, b, from) = (_mm256_set1_ps(by[$n]), _mm256_set1_ps(by[$n + 8]), from.sub($n));
+                        b0 = _mm256_fmadd_ps(b, _mm256_loadu_ps(from.sub(8)), b0);
+                        let v = _mm256_loadu_ps(from);
+                        (a0, b1) = (_mm256_fmadd_ps(a, v, a0), _mm256_fmadd_ps(b, v, b1));
+                        let v = _mm256_loadu_ps(from.add(8));
+                        (a1, b2) = (_mm256_fmadd_ps(a, v, a1), _mm256_fmadd_ps(b, v, b2));
+                        let v = _mm256_loadu_ps(from.add(16));
+                        (a2, b3) = (_mm256_fmadd_ps(a, v, a2), _mm256_fmadd_ps(b, v, b3));
+                        let v = _mm256_loadu_ps(from.add(24));
+                        (a3, b4) = (_mm256_fmadd_ps(a, v, a3), _mm256_fmadd_ps(b, v, b4));
+                        a4 = _mm256_fmadd_ps(a, _mm256_loadu_ps(from.add(32)), a4);
+                    })* };
                 }
-                from = from.sub(2);
+                two!(0 1 2 3 4 5 6 7);
+                from = from.wrapping_sub(16);
             }
-            if let [a] = last {
-                for (i, sum) in sums.iter_mut().enumerate() {
-                    *sum = _mm256_fmadd_ps(_mm256_set1_ps(*a), _mm256_loadu_ps(from.add(8 * i)), *sum);
-                }
+            for by in rest {
+                let a = _mm256_set1_ps(*by);
+                a0 = _mm256_fmadd_ps(a, _mm256_loadu_ps(from), a0);
+                a1 = _mm256_fmadd_ps(a, _mm256_loadu_ps(from.add(8)), a1);
+                a2 = _mm256_fmadd_ps(a, _mm256_loadu_ps(from.add(16)), a2);
+                a3 = _mm256_fmadd_ps(a, _mm256_loadu_ps(from.add(24)), a3);
+                a4 = _mm256_fmadd_ps(a, _mm256_loadu_ps(from.add(32)), a4);
+                // The other sums take the next tap.
+                ((a0, b0), (a1, b1), (a2, b2), (a3, b3), (a4, b4)) = ((b0, a0), (b1, a1), (b2, a2), (b3, a3), (b4, a4));
+                from = from.wrapping_sub(1);
             }
-            for i in 0..5 {
+            for (i, sum) in [_mm256_add_ps(a0, b0), _mm256_add_ps(a1, b1), _mm256_add_ps(a2, b2), _mm256_add_ps(a3, b3), _mm256_add_ps(a4, b4)].into_iter().enumerate() {
                 let to = out.as_mut_ptr().add(at + 8 * i);
-                _mm256_storeu_ps(to, _mm256_add_ps(_mm256_loadu_ps(to), _mm256_add_ps(sums[i], others[i])));
+                _mm256_storeu_ps(to, _mm256_add_ps(_mm256_loadu_ps(to), sum));
             }
         }
         count

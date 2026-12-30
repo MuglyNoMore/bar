@@ -14,15 +14,9 @@
 use crate::metabase;
 use crate::musicbrainz::{MbTrack, Mapping, Medium, Release};
 use crate::titlefmt::Fields;
-use crate::track::Track;
+use crate::track::{leading_number, Track};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
-
-/// The number at the start of a text ("3", "3/12").
-fn num(text: &str) -> Option<u32> {
-    let digits: String = text.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
 
 fn most_common(values: impl Iterator<Item = String>) -> String {
     let mut counts: Vec<(String, usize)> = Vec::new();
@@ -63,7 +57,7 @@ fn fields_of(track: roxmltree::Node) -> Fields {
 /// `dvda_` entries, else from an id such as "1.3.2"); for SACD and Blu-ray the id itself.
 fn key_of(kind: &str, track: roxmltree::Node) -> Option<u32> {
     if kind != "DVDA" {
-        return num(track.attribute("id")?);
+        return leading_number(track.attribute("id")?);
     }
     let meta = |name: &str| {
         track
@@ -71,7 +65,7 @@ fn key_of(kind: &str, track: roxmltree::Node) -> Option<u32> {
             .filter(|n| n.has_tag_name("meta"))
             .find(|n| n.attribute("name").is_some_and(|a| a.eq_ignore_ascii_case(name)))
             .and_then(|n| n.attribute("value"))
-            .and_then(num)
+            .and_then(leading_number)
     };
     let (ts, title, tr) = match (meta("dvda_titleset"), meta("dvda_title"), meta("dvda_track")) {
         (Some(a), Some(b), Some(c)) => (a, b, c),
@@ -83,7 +77,7 @@ fn key_of(kind: &str, track: roxmltree::Node) -> Option<u32> {
             }
         }
     };
-    Some(ts * 10000 + title * 100 + tr)
+    ts.checked_mul(100)?.checked_add(title)?.checked_mul(100)?.checked_add(tr)
 }
 
 /// Read the XML file at `path` as a release.
@@ -114,8 +108,8 @@ pub fn read(path: &str) -> Result<Release> {
     // Discs in order, each with its tracks in order.
     let mut media: Vec<Medium> = Vec::new();
     for (i, (f, key)) in rows.into_iter().enumerate() {
-        let disc = f.get("discnumber").and_then(|d| num(d)).unwrap_or(1);
-        let position = f.get("tracknumber").and_then(|n| num(n)).unwrap_or(i as u32 + 1);
+        let disc = f.get("discnumber").and_then(|d| leading_number(d)).unwrap_or(1);
+        let position = f.get("tracknumber").and_then(|n| leading_number(n)).unwrap_or(i as u32 + 1);
         let at = match media.iter().position(|m| m.position == disc) {
             Some(at) => at,
             None => {
@@ -193,11 +187,7 @@ mod tests {
     const SAMPLE: &str = r#"<?xml version="1.0" encoding="utf-8"?><!--DVD-Audio metabase file--><root><store id="5D60D7063668F56458BA8D3B18DE45BD" type="DVDA" version="1.2"><track id="1.1.1"><meta name="TITLE" value="ELS Surround Intro"/><meta name="TRACKNUMBER" value="1"/><meta name="dvda_title" value="1"/><meta name="dvda_titleset" value="1"/><meta name="dvda_track" value="1"/></track><track id="1.3.2"><meta name="ARTIST" value="Doobie Brothers"/><meta name="TITLE" value="China Grove DVD Audio "/><meta name="TRACKNUMBER" value="5"/><meta name="dvda_title" value="3"/><meta name="dvda_titleset" value="1"/><meta name="dvda_track" value="2"/></track><track id="1.3.3"><meta name="ARTIST" value="Foo Fighters"/><meta name="TITLE" value="Over &amp; Out DVD Audio"/><meta name="TRACKNUMBER" value="6"/><meta name="dvda_title" value="3"/><meta name="dvda_titleset" value="1"/><meta name="dvda_track" value="3"/></track></store></root>"#;
 
     fn sample() -> Release {
-        let p = std::env::temp_dir().join(format!("barfoo-xml-test-{}-{:?}.xml", std::process::id(), std::thread::current().id()));
-        std::fs::write(&p, SAMPLE).unwrap();
-        let r = read(&p.to_string_lossy());
-        let _ = std::fs::remove_file(&p);
-        r.unwrap()
+        read(crate::testing::Temp::new("sample.xml", SAMPLE.as_bytes()).path()).unwrap()
     }
 
     #[test]

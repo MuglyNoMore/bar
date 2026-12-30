@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Raise this whenever reading a file gives something new or different (`decode::probe`, `cue`,
 /// `Track`): what older versions remembered is then dropped.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 /// Entries not used for this many days are dropped.
 const KEEP_DAYS: i64 = 365;
@@ -92,41 +92,42 @@ fn is_cue(path: &str) -> bool {
     path.to_ascii_lowercase().ends_with(".cue")
 }
 
-fn is_disc(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(path)
-}
-
 /// Size, date and time of the last change of any kind (0 where there is none), and the newer of the
 /// two times.
 fn stamp(p: &Path) -> Option<(u64, i128, i128)> {
-    let m = std::fs::metadata(p).ok()?;
+    let (m, change) = look(p).ok()?;
     let since = |t: SystemTime| t.duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0);
-    Some((m.len(), since(m.modified().ok()?), changed(p, &m)))
+    Some((m.len(), since(m.modified().ok()?), change))
 }
 
 #[cfg(unix)]
-fn changed(_: &Path, m: &std::fs::Metadata) -> i128 {
+fn look(p: &Path) -> std::io::Result<(std::fs::Metadata, i128)> {
     use std::os::unix::fs::MetadataExt;
-    m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128
+    let m = std::fs::metadata(p)?;
+    let change = m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128;
+    Ok((m, change))
 }
 
-/// NTFS keeps it, but only an open file tells.
+/// NTFS keeps the time of the last change, but only an open file tells: everything is asked of one that is opened for its attributes alone.
 #[cfg(windows)]
-fn changed(p: &Path, _: &std::fs::Metadata) -> i128 {
+fn look(p: &Path) -> std::io::Result<(std::fs::Metadata, i128)> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO};
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let Ok(f) = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p) else { return 0 };
+    let Ok(f) = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p) else {
+        return Ok((std::fs::metadata(p)?, 0));
+    };
     let mut info = FILE_BASIC_INFO::default();
     let size = std::mem::size_of::<FILE_BASIC_INFO>() as u32;
     let ok = unsafe { GetFileInformationByHandleEx(HANDLE(f.as_raw_handle()), FileBasicInfo, &mut info as *mut _ as *mut _, size) };
     // 100 ns steps since 1601.
-    match ok {
+    let change = match ok {
         Ok(()) if info.ChangeTime > 0 => (info.ChangeTime as i128 - 116_444_736_000_000_000) * 100,
         _ => 0,
-    }
+    };
+    Ok((f.metadata()?, change))
 }
 
 /// The files `path` is read from, each with its stamp ("-": not there), as text to compare. None: not to
@@ -144,7 +145,7 @@ fn parts(path: &str) -> Option<String> {
             }
             files.push(f);
         }
-    } else if is_disc(path) || crate::metabase::sidecar(path) {
+    } else if crate::metabase::is_iso(path) || crate::metabase::sidecar(path) {
         files.push(crate::metabase::xml_path(path));
     }
     if crate::bluray::is_folder_disc(path) {
@@ -179,7 +180,7 @@ fn parts(path: &str) -> Option<String> {
 /// What else the answer depends on: for a disc, whether all versions were asked for and what ISO
 /// Track Loading would pick.
 fn mode(path: &str, asking: bool) -> String {
-    if !is_disc(path) {
+    if !crate::metabase::is_iso(path) {
         return String::new();
     }
     let p = crate::isoformat::prefs();
@@ -227,7 +228,7 @@ impl Cache {
     }
 
     fn probe(&self, path: &str, asking: bool, read: impl Fn(&str, bool) -> anyhow::Result<Read>) -> (anyhow::Result<Read>, bool) {
-        let asking = asking && is_disc(path);
+        let asking = asking && crate::metabase::is_iso(path);
         // Looked at before the file is read: if it changes meanwhile, the entry doesn't fit it.
         let (mode, parts) = (mode(path, asking), parts(path));
         if let Some(parts) = &parts {
@@ -400,18 +401,12 @@ fn decode(data: &str) -> Option<(Read, Vec<Format>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Folder;
     use std::cell::Cell;
 
     fn old(p: &Path, secs_ago: u64) {
         let f = std::fs::File::options().write(true).open(p).unwrap();
         f.set_modified(SystemTime::now() - Duration::from_secs(secs_ago)).unwrap();
-    }
-
-    fn folder(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("barfoo-filecache-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
     }
 
     /// Longer than SETTLED: these files really are new, whatever date they are given.
@@ -435,7 +430,7 @@ mod tests {
 
     #[test]
     fn read_again_only_when_changed() {
-        let dir = folder("change");
+        let dir = Folder::new("change");
         let (song, wav, xml) = (dir.join("a.flac"), dir.join("b.wav"), dir.join("barfoo.xml"));
         for f in [&song, &wav] {
             std::fs::write(f, b"12345678").unwrap();
@@ -480,12 +475,11 @@ mod tests {
         assert!(c.clear());
         assert_eq!(c.count(), 0);
         assert!(get(&c, &song_p));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn failures_and_problems_are_not_remembered() {
-        let dir = folder("fail");
+        let dir = Folder::new("fail");
         let f = dir.join("a.flac");
         std::fs::write(&f, b"x").unwrap();
         old(&f, 100);
@@ -506,12 +500,11 @@ mod tests {
         let _ = c.probe(&p, false, |p, _| Ok(Read { tracks: vec![sample(p)], versions: vec![] }));
         c.flush();
         assert_eq!(c.count(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn cue_sheets_follow_their_audio() {
-        let dir = folder("cue");
+        let dir = Folder::new("cue");
         let (cue, audio) = (dir.join("a.cue"), dir.join("a.flac"));
         std::fs::write(&audio, b"x").unwrap();
         std::fs::write(&cue, "FILE \"a.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n").unwrap();
@@ -529,6 +522,5 @@ mod tests {
         std::fs::write(&audio, b"yy").unwrap();
         settle();
         assert!(get() && !get());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

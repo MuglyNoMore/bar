@@ -14,6 +14,7 @@ mod crc;
 mod error;
 pub mod format;
 mod md5;
+pub(crate) mod pack;
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 pub(crate) mod neon;
 
@@ -26,7 +27,7 @@ pub(crate) mod rice;
 #[path = "rice64.rs"]
 pub(crate) mod rice;
 pub mod decoder;
-mod metadata_read;
+pub(crate) mod metadata_read;
 
 // Encoder side.
 mod bitwriter;
@@ -38,8 +39,16 @@ mod window;
 
 pub mod metadata_edit;
 
-pub use error::{Error, Result};
-pub use format::{MetadataBlock, Picture, SeekPoint, StreamInfo, VorbisComment};
+#[cfg(test)]
+pub(crate) mod made;
+
+pub use error::Error;
+pub use format::{MetadataBlock, Picture, StreamInfo};
+/// Whether this is `NAME=value` as a file's tags can hold it.
+pub fn tag_is_legal(tag: &str) -> bool {
+    metadata_write::vorbiscomment_entry_is_legal(tag.as_bytes())
+}
+
 /// The MD5 hasher the decoder and the encoder use for the audio, for a caller that checks
 /// audio of its own against a stream's.
 pub use md5::{update_all, Md5, ABREAST};

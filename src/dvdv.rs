@@ -6,13 +6,13 @@
 //! clear of DVD-Audio's (at most 999999): title as the disc numbers it, stream from 0, chapter
 //! from 1. Saved tags depend on these numbers: don't change them.
 
-use crate::dvda::{be16, be32, le32, list_dir, read_at, volume};
-use crate::vfs::File;
+use crate::dvd::{be16, be32, extents, kind, packets, place, pts, songs, Entry as File, Kind, Lately, Lpcm as Unpacker, Sectors, SECTOR};
+use crate::demux::{self, frames::{framer, Framer}, Codec};
 use anyhow::{anyhow, bail, Result};
-use ffmpeg_next as ff;
-use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
-const SECTOR: usize = 2048;
 /// Titles shorter than this are menus, logos and trailers.
 const MIN_TITLE_SECS: f64 = 60.0;
 /// The first subtrack number of DVD-Video songs.
@@ -20,6 +20,8 @@ const BASE: u32 = 1_000_000;
 /// How far ahead of a wanted time reading starts, for the decoder to settle and for sound
 /// stored a little apart from its picture.
 const LEAD_SECS: f64 = 1.0;
+/// How far before the place to begin at reading may begin, which is sooner done than looking for one that is nearer.
+const NEAR: f64 = 1.5;
 const CLOCK: f64 = 90000.0;
 /// Sectors read without a packet of the audio stream before it is taken to be missing: 64 MB, most of a
 /// minute at a DVD's highest rate.
@@ -44,13 +46,13 @@ pub enum Coding {
 }
 
 impl Coding {
-    /// The FFmpeg decoder for a compressed stream.
-    pub fn decoder(self) -> ff::codec::Id {
+    /// For a compressed stream; None for LPCM, which `Reader::pcm` gives as samples.
+    pub fn codec(self) -> Option<Codec> {
         match self {
-            Coding::Ac3 => ff::codec::Id::AC3,
-            Coding::Mpeg => ff::codec::Id::MP2,
-            Coding::Lpcm => unreachable!("LPCM has no compressed packets"),
-            Coding::Dts => ff::codec::Id::DTS,
+            Coding::Ac3 => Some(Codec::Ac3),
+            Coding::Mpeg => Some(Codec::Mp2),
+            Coding::Lpcm => None,
+            Coding::Dts => Some(Codec::Dts),
         }
     }
     /// As the playlist shows it, and as ISO Track Loading names it.
@@ -74,7 +76,7 @@ pub struct Audio {
 }
 
 /// A stretch of the title set's VOBs played in one go.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Cell {
     first: u32,
     last: u32,
@@ -107,23 +109,9 @@ impl Title {
         self.cells.iter().map(|c| c.len).sum()
     }
 
-    /// Songs: the chapters, with a stub of under two seconds at the end folded into the one
-    /// before, and at most 99 (as for Blu-ray).
+    /// Its songs, as `dvd::songs` makes them of the chapters.
     pub fn songs(&self) -> Vec<(f64, f64)> {
-        let mut out: Vec<(f64, f64)> = self.chapters.iter().copied().filter(|c| c.1 > 0.0).collect();
-        if out.is_empty() {
-            return vec![(0.0, self.duration())];
-        }
-        if out.len() > 1 && out.last().is_some_and(|c| c.1 < 2.0) {
-            let last = out.pop().unwrap();
-            out.last_mut().unwrap().1 += last.1;
-        }
-        if out.len() > 99 {
-            let tail: f64 = out[98..].iter().map(|c| c.1).sum();
-            out.truncate(99);
-            out[98].1 = tail;
-        }
-        out
+        songs(&self.chapters, self.duration())
     }
 }
 
@@ -154,55 +142,61 @@ impl Ifo {
     }
 }
 
-/// The files of VIDEO_TS: (name, start sector, size).
-fn video_ts(f: &mut File, path: &str) -> Result<Option<Vec<(String, u32, u32)>>> {
-    let pvd = volume(f, path)?;
-    let root = list_dir(f, le32(&pvd, 158), le32(&pvd, 166))?;
-    let Some(dir) = root.iter().find(|e| e.0 == "VIDEO_TS" && e.3) else { return Ok(None) };
-    Ok(Some(list_dir(f, dir.1, dir.2)?.into_iter().map(|e| (e.0, e.1, e.2)).collect()))
+/// What the disc's own IFO begins with, and that of a title set.
+const VMG: &[u8] = b"DVDVIDEO-VMG";
+const VTS: &[u8] = b"DVDVIDEO-VTS";
+
+fn read_ifo(src: &mut Sectors, files: &[File], name: &str, start: &[u8]) -> Result<Ifo> {
+    src.table(files, name, start, 4096)?.map(Ifo).ok_or_else(|| anyhow!("no {name}.IFO"))
 }
 
-fn read_ifo(f: &mut File, files: &[(String, u32, u32)], name: &str) -> Result<Ifo> {
-    let e = files.iter().find(|e| e.0 == name).ok_or_else(|| anyhow!("no {name}"))?;
-    let mut d = read_at(f, e.1 as u64, (e.2 as usize).div_ceil(SECTOR).clamp(1, 4096))?;
-    d.truncate(e.2 as usize);
-    Ok(Ifo(d))
+/// An image, opened, and the files of its VIDEO_TS.
+fn video_ts(path: &str) -> Result<(Sectors, Vec<File>)> {
+    let mut src = Sectors::open(path)?;
+    let root = src.root(path)?;
+    let files = src.files(&root, "VIDEO_TS")?.ok_or_else(|| anyhow!("{path}: not a DVD image (no AUDIO_TS or VIDEO_TS)"))?;
+    Ok((src, files))
 }
 
 /// The contents of VIDEO_TS/VIDEO_TS.IFO: identifies the disc for its metabase file.
 pub fn video_ts_ifo(path: &str) -> Result<Vec<u8>> {
-    let mut f = File::open(path)?;
-    let files = video_ts(&mut f, path)?.ok_or_else(|| anyhow!("{path}: not a DVD image (no AUDIO_TS or VIDEO_TS)"))?;
-    Ok(read_ifo(&mut f, &files, "VIDEO_TS.IFO")?.0)
+    let (mut src, files) = video_ts(path)?;
+    Ok(read_ifo(&mut src, &files, "VIDEO_TS", VMG)?.0)
 }
 
 /// Does the image's sound come from its DVD-Video part? Not when it has DVD-Audio titles.
 pub fn is_dvd_video(path: &str) -> bool {
-    let Ok(mut f) = File::open(path) else { return false };
-    matches!(video_ts(&mut f, path), Ok(Some(_))) && crate::dvda::open_disc(path).is_err()
+    kind(path).is_ok_and(|k| k == Kind::Video)
 }
 
 /// Title sets' IFO files already read, by number.
-type Sets = std::collections::HashMap<u8, Option<(Ifo, Vec<(u64, u32)>)>>;
+type Sets = HashMap<u8, Option<(Ifo, Vec<(u64, u32)>)>>;
+
+/// Navigation packs already read, by title set and sector: many titles play the same cells.
+type Navs = HashMap<(u8, u32), Option<Nav>>;
+
+/// No title has as many cells.
+const MOST_CELLS: usize = 10_000;
 
 /// A title (its number, title set and number in that) as its IFO describes it: the cells' times
 /// are the IFO's own, rounded to a frame, until `timed` reads the real ones.
-fn read_title(f: &mut File, files: &[(String, u32, u32)], sets: &mut Sets, (number, set, inner): (u32, u8, usize)) -> Result<Title> {
-    let entry = sets.entry(set).or_insert_with(|| {
-        let extents: Vec<(u64, u32)> = (1..=9)
-            .map_while(|n| files.iter().find(|e| e.0 == format!("VTS_{set:02}_{n}.VOB")))
-            .map(|e| (e.1 as u64, e.2.div_ceil(SECTOR as u32)))
-            .collect();
-        read_ifo(f, files, &format!("VTS_{set:02}_0.IFO")).ok().filter(|d| d.0.starts_with(b"DVDVIDEO-VTS")).map(|d| (d, extents))
-    });
-    let (d, extents) = entry.as_ref().ok_or_else(|| anyhow!("title set {set} can't be read"))?;
+fn read_title(src: &mut Sectors, files: &[File], sets: &mut Sets, (number, set, inner): (u32, u8, usize)) -> Result<Title> {
+    if let Entry::Vacant(place) = sets.entry(set) {
+        let ifo = match read_ifo(src, files, &format!("VTS_{set:02}_0"), VTS) {
+            // It is there but can't be read, now at least.
+            Err(e) if e.is::<std::io::Error>() => return Err(e),
+            ifo => ifo.ok().filter(|d| d.0.starts_with(VTS)),
+        };
+        place.insert(ifo.map(|d| (d, extents(files, &format!("VTS_{set:02}_"), "VOB"))));
+    }
+    let (d, extents) = sets[&set].as_ref().ok_or_else(|| anyhow!("title set {set} is missing or damaged"))?;
     // The title's chapters, each a program of a program chain.
     let ptt = d.table(0xc8)?;
     if inner == 0 || inner > d.u16(ptt)? {
         bail!("title {number} is damaged");
     }
     let from = d.u32(ptt + 8 + 4 * (inner - 1))? as usize;
-    let to = if inner < d.u16(ptt)? { d.u32(ptt + 8 + 4 * inner)? } else { d.u32(ptt + 4)? + 1 } as usize;
+    let to = if inner < d.u16(ptt)? { d.u32(ptt + 8 + 4 * inner)? } else { d.u32(ptt + 4)?.saturating_add(1) } as usize;
     let marks: Vec<(usize, usize)> = (from..to.min(from + 999 * 4)).step_by(4).map(|o| Ok((d.u16(ptt + o)?, d.u16(ptt + o + 2)?))).collect::<Result<_>>()?;
     let chains = d.table(0xcc)?;
     let mut cells: Vec<Cell> = Vec::new();
@@ -226,6 +220,9 @@ fn read_title(f: &mut File, files: &[(String, u32, u32)], sets: &mut Sets, (numb
             _ => count + 1,
         };
         firsts.push(cells.len());
+        if cells.len() > MOST_CELLS {
+            bail!("title {number} is damaged");
+        }
         for c in begin..end {
             let (e, p) = (play + 24 * (c - 1), position + 4 * (c - 1));
             let kind = d.u8(e)?;
@@ -264,28 +261,35 @@ fn read_title(f: &mut File, files: &[(String, u32, u32)], sets: &mut Sets, (numb
         }
         audio.push(Audio { coding, lang: if lang.len() == 2 { lang } else { String::new() }, number: (c & 0x80 != 0).then_some(c as u8 & 7) });
     }
-    let mut t = Title { number, audio, chapters: Vec::new(), cells, set, extents: extents.clone() };
-    t.chapters = firsts.iter().map(|&i| (i as f64, 0.0)).collect();
-    t.lay_out();
-    Ok(t)
+    let chapters = firsts.iter().map(|&i| (i as f64, 0.0)).collect();
+    Ok(Title { number, audio, chapters, cells, set, extents: extents.clone() })
 }
 
 impl Title {
-    /// Put the cells one after another on the timeline, and the chapters with them.
-    fn lay_out(&mut self) {
-        let mut at = 0.0;
-        for c in &mut self.cells {
-            c.start = at;
-            at += c.len;
-        }
-    }
-
-    /// Take the cells' real times from their first and last video units, and turn the chapters
-    /// from cell numbers into times.
-    fn timed(mut self, src: &mut Vobs) -> Result<Title> {
+    /// Put the cells one after another on the timeline. Take their real times from their first and last video units, and turn the chapters
+    /// from cell numbers into times. Where the image ends within the title what follows keeps the times it is told to have, and
+    /// that is said beside it.
+    fn timed(mut self, src: &mut Sectors, navs: &mut Navs) -> Result<(Title, Option<anyhow::Error>)> {
         let mut end: Option<u32> = None;
-        for c in &mut self.cells {
-            let (first, last) = (src.nav(c.first)?, src.nav(c.last_unit)?);
+        let (set, mut cut) = (self.set, None);
+        for (i, c) in self.cells.iter_mut().enumerate() {
+            let mut nav = |rel| -> Result<Option<Nav>> {
+                if let Some(known) = navs.get(&(set, rel)) {
+                    return Ok(*known);
+                }
+                let nav = match sector(src, &self.extents, rel, 1) {
+                    Ok(s) => nav_of(s),
+                    // Something of it can be played.
+                    Err(e) if (i > 0 || rel != c.first) && e.is::<Cut>() => {
+                        cut = Some(e);
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                };
+                navs.insert((set, rel), nav);
+                Ok(nav)
+            };
+            let (first, last) = (nav(c.first)?, nav(c.last_unit)?);
             c.ptm = first.as_ref().map_or(0, |n| n.start);
             if let (Some(a), Some(b)) = (&first, &last) {
                 if b.end > a.start && ((b.end - a.start) as f64 / CLOCK - c.len).abs() < 2.0 {
@@ -304,7 +308,7 @@ impl Title {
         let total = ticks / CLOCK;
         let starts: Vec<f64> = self.chapters.iter().map(|c| self.cells.get(c.0 as usize).map_or(total, |c| c.start)).collect();
         self.chapters = starts.iter().enumerate().map(|(i, s)| (*s, starts.get(i + 1).copied().unwrap_or(total) - s)).collect();
-        Ok(self)
+        Ok((self, cut))
     }
 
     /// The part of the title set's VOBs it plays.
@@ -314,49 +318,72 @@ impl Title {
 }
 
 struct Listing {
-    file: File,
-    files: Vec<(String, u32, u32)>,
+    src: Sectors,
+    files: Vec<File>,
     sets: Sets,
     /// Each title's number, title set and number in that.
     titles: Vec<(u32, u8, usize)>,
 }
 
 fn listing(path: &str) -> Result<Listing> {
-    let mut file = File::open(path)?;
-    let files = video_ts(&mut file, path)?.ok_or_else(|| anyhow!("{path}: not a DVD image (no AUDIO_TS or VIDEO_TS)"))?;
-    let vmg = read_ifo(&mut file, &files, "VIDEO_TS.IFO")?;
+    let (mut src, files) = video_ts(path)?;
+    let vmg = read_ifo(&mut src, &files, "VIDEO_TS", VMG)?;
     let read = || -> Result<Vec<(u32, u8, usize)>> {
         let t = vmg.table(0xc4)?;
         (0..vmg.u16(t)?.min(99)).map(|i| Ok((i as u32 + 1, vmg.u8(t + 8 + 12 * i + 6)? as u8, vmg.u8(t + 8 + 12 * i + 7)?))).collect()
     };
-    if !vmg.0.starts_with(b"DVDVIDEO-VMG") {
+    if !vmg.0.starts_with(VMG) {
         bail!("{path}: VIDEO_TS.IFO is damaged");
     }
     let titles = read().map_err(|_| anyhow!("{path}: VIDEO_TS.IFO is damaged"))?;
-    Ok(Listing { file, files, sets: Sets::new(), titles })
+    Ok(Listing { src, files, sets: Sets::new(), titles })
+}
+
+#[derive(Debug)]
+pub struct Disc {
+    pub titles: Vec<Title>,
+    /// What there is besides but can't be read, and why.
+    pub left_out: Vec<String>,
 }
 
 /// The titles worth listing, in the disc's order: at least a minute long, with sound, and
 /// playing something no longer title (or as long, with more chapters) already plays.
-pub fn open_disc(path: &str) -> Result<Vec<Title>> {
+pub fn open_disc(path: &str) -> Result<Arc<Disc>> {
+    static DISCS: Lately<Arc<Disc>> = Lately::new();
+    DISCS.get(path, path, || {
+        let disc = read_disc(path)?;
+        let whole = disc.left_out.is_empty();
+        Ok((Arc::new(disc), whole))
+    })
+}
+
+fn read_disc(path: &str) -> Result<Disc> {
     let mut l = listing(path)?;
+    let mut navs = Navs::new();
     let mut all = Vec::new();
-    let mut failed = None;
+    let mut left_out = Vec::new();
     for at in l.titles.clone() {
-        let Ok(t) = read_title(&mut l.file, &l.files, &mut l.sets, at) else { continue };
-        if t.duration() < MIN_TITLE_SECS - 1.0 || t.audio.iter().all(|a| a.number.is_none()) {
-            continue;
-        }
-        let mut src = Vobs::new(File::open(path)?, &t);
-        let t = match t.timed(&mut src) {
+        let mut lost = |e: anyhow::Error| left_out.push(format!("title {} can't be read: {e:#}", at.0));
+        let t = match read_title(&mut l.src, &l.files, &mut l.sets, at) {
             Ok(t) => t,
             Err(e) => {
-                failed.get_or_insert(e);
+                // Titles that make no sense aren't missed: many discs have some.
+                if e.is::<std::io::Error>() {
+                    lost(e);
+                }
                 continue;
             }
         };
-        if t.duration() >= MIN_TITLE_SECS {
-            all.push(t);
+        if t.duration() < MIN_TITLE_SECS - 1.0 || t.audio.iter().all(|a| a.number.is_none()) {
+            continue;
+        }
+        match t.timed(&mut l.src, &mut navs) {
+            Ok((t, cut)) if t.duration() >= MIN_TITLE_SECS => {
+                all.push(t);
+                left_out.extend(cut.map(|e| format!("part of title {} can't be read: {e:#}", at.0)));
+            }
+            Ok(_) => {}
+            Err(e) => lost(e),
         }
     }
     all.sort_by(|a, b| {
@@ -369,23 +396,29 @@ pub fn open_disc(path: &str) -> Result<Vec<Title>> {
     all.retain(|t| {
         let fresh = t.covers().into_iter().any(|c| !covered(&seen, t.set, c));
         if fresh {
-            seen.extend(t.covers().into_iter().map(|(a, b)| (t.set, a, b)));
+            seen.extend(t.covers().into_iter().filter(|(a, b)| a <= b).map(|(a, b)| (t.set, a, b)));
+            // Sorted, and those that touch or overlap made one: `covered` finds its place at once.
+            seen.sort_unstable();
+            seen.dedup_by(|next, s| {
+                let joined = next.0 == s.0 && next.1 <= s.2.saturating_add(1);
+                if joined {
+                    s.2 = s.2.max(next.2);
+                }
+                joined
+            });
         }
         fresh
     });
     all.sort_by_key(|t| t.number);
-    if let (true, Some(e)) = (all.is_empty(), failed) {
-        return Err(e);
-    }
     if all.is_empty() {
-        bail!("{path}: no DVD-Video title with sound longer than a minute");
+        bail!("{path}: {}", left_out.first().map_or("no DVD-Video title with sound longer than a minute", |s| s));
     }
-    Ok(all)
+    Ok(Disc { titles: all, left_out })
 }
 
-/// Are the sectors from `a` to `b` of a title set all among those seen?
+/// Are the sectors from `a` to `b` of a title set all among those seen, which are sorted and don't overlap?
 fn covered(seen: &[(u8, u32, u32)], set: u8, (mut a, b): (u32, u32)) -> bool {
-    while let Some(s) = seen.iter().find(|s| s.0 == set && (s.1..=s.2).contains(&a)) {
+    while let Some(s) = seen[..seen.partition_point(|s| (s.0, s.1) <= (set, a))].last().filter(|s| s.0 == set && s.2 >= a) {
         if s.2 >= b {
             return true;
         }
@@ -395,40 +428,29 @@ fn covered(seen: &[(u8, u32, u32)], set: u8, (mut a, b): (u32, u32)) -> bool {
 }
 
 /// One title, by its number.
-pub fn open_title(path: &str, number: u32) -> Result<Title> {
-    let mut l = listing(path)?;
-    let at = *l.titles.iter().find(|t| t.0 == number).ok_or_else(|| anyhow!("title {number} missing"))?;
-    let t = read_title(&mut l.file, &l.files, &mut l.sets, at)?;
-    let mut src = Vobs::new(l.file, &t);
-    t.timed(&mut src)
+pub fn open_title(path: &str, number: u32) -> Result<Arc<Title>> {
+    static TITLES: Lately<Arc<Title>> = Lately::new();
+    TITLES.get(&format!("{number} {path}"), path, || {
+        let mut l = listing(path)?;
+        let at = *l.titles.iter().find(|t| t.0 == number).ok_or_else(|| anyhow!("title {number} missing"))?;
+        let t = read_title(&mut l.src, &l.files, &mut l.sets, at)?;
+        let (t, cut) = t.timed(&mut l.src, &mut Navs::new())?;
+        Ok((Arc::new(t), cut.is_none()))
+    })
 }
 
 /// What the navigation pack at the start of each video unit says: its VOB, and the timestamps
 /// its picture starts and ends at.
+#[derive(Clone, Copy)]
 struct Nav {
     vob: u16,
     start: u32,
     end: u32,
 }
 
-/// The packets (start code's last byte, whole packet) of one 2048-byte pack.
-fn packets(s: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-    let ok = s.len() >= SECTOR && s[..4] == [0, 0, 1, 0xba];
-    let mut i = if ok { 14 + (s[13] & 7) as usize } else { SECTOR };
-    std::iter::from_fn(move || {
-        if i + 9 >= SECTOR || s[i..i + 3] != [0, 0, 1] {
-            return None;
-        }
-        let at = i;
-        i = (i + 6 + be16(s, i + 4)).min(SECTOR);
-        Some((s[at + 3], &s[at..i]))
-    })
-}
-
 fn nav_of(s: &[u8]) -> Option<Nav> {
     let mut times = None;
-    for (id, p) in packets(s).filter(|p| p.0 == 0xbf) {
-        debug_assert_eq!(id, 0xbf);
+    for (_, p) in packets(s).filter(|p| p.0 == 0xbf) {
         match p.get(6) {
             Some(0) if p.len() >= 27 => times = Some((be32(p, 7 + 12), be32(p, 7 + 16))),
             Some(1) if p.len() >= 33 => {
@@ -441,135 +463,25 @@ fn nav_of(s: &[u8]) -> Option<Nav> {
     None
 }
 
-/// A title set's VOBs, read by sector from their start, some sectors at a time.
-struct Vobs {
-    file: File,
-    extents: Vec<(u64, u32)>,
-    held: Vec<u8>,
-    held_at: u32,
-}
+/// A sector that isn't there.
+#[derive(Debug)]
+struct Cut;
 
-const READ: u32 = 32;
-
-impl Vobs {
-    fn new(file: File, t: &Title) -> Self {
-        Vobs { file, extents: t.extents.clone(), held: Vec::new(), held_at: 0 }
-    }
-
-    fn sector(&mut self, rel: u32, ahead: u32) -> Result<&[u8]> {
-        let n = self.held.len() as u32 / SECTOR as u32;
-        if !(self.held_at..self.held_at + n).contains(&rel) {
-            let mut at = rel;
-            let (lsn, left) = self
-                .extents
-                .iter()
-                .find_map(|&(start, count)| {
-                    if at < count {
-                        return Some((start + at as u64, count - at));
-                    }
-                    at -= count;
-                    None
-                })
-                .ok_or_else(|| anyhow!("the disc image ends early"))?;
-            self.held.clear();
-            let want = ahead.clamp(1, left) as usize;
-            self.held = match read_at(&mut self.file, lsn, want) {
-                // The image may end within what was read ahead.
-                Err(_) if want > 1 => read_at(&mut self.file, lsn, 1),
-                r => r,
-            }
-            .map_err(|_| anyhow!("the disc image ends early"))?;
-            self.held_at = rel;
-        }
-        let o = (rel - self.held_at) as usize * SECTOR;
-        Ok(&self.held[o..o + SECTOR])
-    }
-
-    fn nav(&mut self, rel: u32) -> Result<Option<Nav>> {
-        Ok(nav_of(self.sector(rel, 1)?))
+impl std::fmt::Display for Cut {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the disc image ends early")
     }
 }
 
-/// Where the first MPEG audio (layer II) frame in `data` starts: a header, with another one
-/// straight after the frame where `data` reaches that far.
-fn mpeg_frame(data: &[u8]) -> Option<usize> {
-    const KBPS: [usize; 16] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0];
-    let length = |h: &[u8]| -> Option<usize> {
-        let ok = h[0] == 0xff && h[1] & 0xfe == 0xfc;
-        let (kbps, rate) = (KBPS[h[2] as usize >> 4], [44100, 48000, 32000, 0][h[2] as usize >> 2 & 3]);
-        (ok && kbps > 0 && rate > 0).then(|| 144_000 * kbps / rate + (h[2] as usize >> 1 & 1))
-    };
-    (0..data.len().saturating_sub(3)).find(|&i| {
-        length(&data[i..i + 4]).is_some_and(|n| match data.get(i + n..i + n + 4) {
-            Some(next) => length(next).is_some(),
-            None => true,
-        })
+impl std::error::Error for Cut {}
+
+/// A sector of a title set's VOBs, counted from their start; up to `ahead` may be read from there on.
+fn sector<'a>(src: &'a mut Sectors, extents: &[(u64, u32)], rel: u32, ahead: u32) -> Result<&'a [u8; SECTOR]> {
+    let (lsn, left) = place(extents, rel).ok_or(Cut)?;
+    src.get(lsn, left.min(ahead as u64)).map_err(|e| {
+        let short = e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof);
+        if short { Cut.into() } else { e }
     })
-}
-
-/// Cuts a stream into the frames its decoder takes, with FFmpeg's parser.
-struct Parser {
-    p: *mut ff::ffi::AVCodecParserContext,
-    ctx: *mut ff::ffi::AVCodecContext,
-}
-unsafe impl Send for Parser {}
-
-impl Parser {
-    fn new(id: ff::codec::Id) -> Result<Self> {
-        unsafe {
-            let raw: ff::ffi::AVCodecID = id.into();
-            let p = ff::ffi::av_parser_init(raw as _);
-            if p.is_null() {
-                bail!("FFmpeg lacks a parser for {}", id.name());
-            }
-            Ok(Parser { p, ctx: ff::ffi::avcodec_alloc_context3(std::ptr::null()) }).map(|s| {
-                (*s.ctx).codec_id = raw;
-                s
-            })
-        }
-    }
-
-    /// Feed `data`, whose first frame to start in it is at `pts`; whole frames go to `out`.
-    /// Empty data flushes the last one.
-    fn feed(&mut self, data: &[u8], mut pts: Option<i64>, out: &mut VecDeque<Packet>) {
-        // The parser may read past the end of what it is given.
-        let mut padded = data.to_vec();
-        padded.resize(data.len() + ff::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize, 0);
-        let mut at = 0;
-        loop {
-            let (mut frame, mut size) = (std::ptr::null_mut(), 0);
-            let used = unsafe {
-                let none = ff::ffi::AV_NOPTS_VALUE;
-                ff::ffi::av_parser_parse2(self.p, self.ctx, &mut frame, &mut size, padded.as_ptr().add(at), (data.len() - at) as i32, pts.take().unwrap_or(none), none, 0)
-            };
-            if used < 0 {
-                return;
-            }
-            at += used as usize;
-            if size > 0 {
-                let (data, pts) = unsafe { (std::slice::from_raw_parts(frame, size as usize).to_vec(), (*self.p).pts) };
-                out.push_back(Packet { data, pts: (pts != ff::ffi::AV_NOPTS_VALUE).then_some(pts) });
-            }
-            if at >= data.len() || (used == 0 && size == 0) {
-                return;
-            }
-        }
-    }
-}
-
-impl Drop for Parser {
-    fn drop(&mut self) {
-        unsafe {
-            ff::ffi::av_parser_close(self.p);
-            ff::ffi::avcodec_free_context(&mut self.ctx);
-        }
-    }
-}
-
-/// A frame for the decoder, and its place on the title's timeline in 1/90000 s.
-pub struct Packet {
-    pub data: Vec<u8>,
-    pub pts: Option<i64>,
 }
 
 /// How a DVD's uncompressed sound is stored.
@@ -586,46 +498,28 @@ impl Lpcm {
     }
 
     /// Bytes that belong together: a sample of every channel, or for 20 and 24 bits two of them.
-    fn group(self) -> usize {
-        let ch = self.channels as usize;
-        match self.bits {
-            16 => 2 * ch,
-            20 => 5 * ch,
-            _ => 6 * ch,
-        }
+    fn unpacker(self) -> Unpacker {
+        Unpacker::new(self.bits, if self.bits == 16 { 1 } else { 2 }, self.channels as usize, 0)
     }
+}
 
-    /// How many bytes into `raw` a group starts, judged by the sound: read out of step, samples
-    /// jump about wildly.
-    fn find_group(self, raw: &[u8]) -> usize {
-        let (g, ch) = (self.group(), self.channels as usize);
-        let width = if self.bits == 16 { 2 } else { 3 };
-        let roughness = |skip: usize| -> i64 {
-            let pcm = self.unpack(&raw[skip..skip + (raw.len() - skip) / g * g]);
-            let v: Vec<i64> = pcm.chunks_exact(width).map(|s| i16::from_be_bytes([s[0], s[1]]) as i64).collect();
-            let n = (raw.len() - g) / g * g / g * if self.bits == 16 { ch } else { 2 * ch };
-            (ch..n.min(v.len())).map(|i| (v[i] - v[i - ch]).abs()).sum()
-        };
-        (0..g).min_by_key(|&k| (roughness(k), k)).unwrap_or(0)
+/// How many bytes into `raw` a group starts, judged by the sound: read out of step, samples
+/// jump about wildly.
+fn find_group(unpacker: &Unpacker, form: Lpcm, raw: &[u8]) -> usize {
+    let (g, ch) = (unpacker.unit, form.channels as usize);
+    // Too little to compare.
+    if raw.len() < 2 * g {
+        return 0;
     }
-
-    /// Whole groups as plain big-endian samples of 16 bits, or 24 for 20 and 24. Those are
-    /// stored as the upper 16 bits of two samples of every channel, then all their lower bits.
-    fn unpack(self, raw: &[u8]) -> Vec<u8> {
-        if self.bits == 16 {
-            return raw.to_vec();
-        }
-        let n = 2 * self.channels as usize;
-        let mut out = Vec::with_capacity(raw.len() * 6 / 5);
-        for g in raw.chunks_exact(self.group()) {
-            let (high, low) = g.split_at(2 * n);
-            for k in 0..n {
-                let l = if self.bits == 24 { low[k] } else if k % 2 == 0 { low[k / 2] & 0xf0 } else { low[k / 2] << 4 };
-                out.extend_from_slice(&[high[2 * k], high[2 * k + 1], l]);
-            }
-        }
-        out
-    }
+    let mut v = Vec::new();
+    let mut roughness = |skip: usize| -> i64 {
+        v.clear();
+        unpacker.unpack(&raw[skip..], &mut v);
+        let n = (raw.len() - g) / g * if form.bits == 16 { ch } else { 2 * ch };
+        let v = &v[..n.min(v.len())];
+        v.iter().zip(&v[ch.min(v.len())..]).map(|(a, b)| ((b >> 16) as i64 - (a >> 16) as i64).abs()).sum()
+    };
+    (0..g).min_by_key(|&k| (roughness(k), k)).unwrap_or(0)
 }
 
 /// Is reading in step with the groups of samples in an LPCM stream?
@@ -640,25 +534,115 @@ enum Step {
 
 const LOOK_PACKS: usize = 12;
 
-/// Yields decoder packets of one audio stream, from a time on to the end of the title.
+/// Uncompressed sound on its way from the packs to samples.
+struct Pcm {
+    form: Option<(Lpcm, Unpacker)>,
+    /// What was read but not given out yet (part of a group, usually).
+    raw: Vec<u8>,
+    step: Step,
+    samples: Vec<i32>,
+    /// Where in `samples` those begin that have a time of their own, and that.
+    marks: VecDeque<(usize, i64)>,
+}
+
+impl Pcm {
+    fn restart(&mut self, at_start: bool) {
+        self.raw.clear();
+        self.samples.clear();
+        self.marks.clear();
+        self.step = Step::Out { at_start };
+    }
+
+    /// Take what a packet holds. Three bytes describe the samples. The pointer names the frame the timestamp is of, counted
+    /// from its own last byte: 4 is straight after those three.
+    fn take(&mut self, data: &[u8], pointer: usize, pts: Option<i64>) -> Result<()> {
+        if data.len() < 4 {
+            return Ok(());
+        }
+        let form = Lpcm::from(data[1]);
+        let (_, unpacker) = match &self.form {
+            Some(known) if known.0 != form => bail!("the format of the sound changes within the title"),
+            Some(known) => known,
+            None => self.form.insert((form, form.unpacker())),
+        };
+        if let Step::In = self.step {
+            // Begun in the pack before, maybe: its place follows from what came ahead.
+            unpacker.go_on(&mut self.raw, &data[3..], &mut self.samples);
+            return Ok(());
+        }
+        let from = pointer.saturating_sub(1);
+        if let Step::Out { at_start } = self.step {
+            if from < 3 || from >= data.len() {
+                return Ok(());
+            }
+            self.step = Step::Looking { packs: 0, split: false, at_start, pts };
+        }
+        let Step::Looking { packs, split, at_start, pts } = &mut self.step else { return Ok(()) };
+        self.raw.extend_from_slice(&data[if *packs == 0 { from } else { 3 }..]);
+        *packs += 1;
+        *split |= (data.len() - 3) % unpacker.unit != 0;
+        if *packs >= LOOK_PACKS {
+            let (search, pts) = (*split && !*at_start, *pts);
+            self.settle(search, pts);
+        }
+        Ok(())
+    }
+
+    /// The first packs are in: find where a group starts (`search`), and go on from there.
+    fn settle(&mut self, search: bool, pts: Option<i64>) {
+        let Some((form, unpacker)) = &self.form else { return };
+        // Silence looks the same wherever a group starts: look again further on.
+        let silent = self.raw.iter().all(|b| *b == 0);
+        if search && !silent {
+            let skip = find_group(unpacker, *form, &self.raw);
+            self.raw.drain(..skip);
+        }
+        let begin = self.samples.len();
+        let used = unpacker.unpack(&self.raw, &mut self.samples);
+        self.raw.drain(..used);
+        if let Some(pts) = pts.filter(|_| used > 0) {
+            self.marks.push_back((begin, pts));
+        }
+        self.step = if search && silent { Step::Looking { packs: 1, split: true, at_start: false, pts: None } } else { Step::In };
+    }
+
+    /// Nothing follows on from what was read.
+    fn end(&mut self) {
+        if let Step::Looking { split, at_start, pts, .. } = &self.step {
+            let (search, pts) = (*split && !*at_start, *pts);
+            self.settle(search, pts);
+        }
+        self.raw.clear();
+    }
+}
+
+/// Frames of LPCM given out at a time, or a few more.
+const AT_ONCE: usize = 1024;
+
+/// Yields decoder packets of one audio stream, or the samples of an uncompressed one, from a time on to the end of
+/// the title.
 pub struct Reader {
-    src: Vobs,
+    src: Sectors,
     title: Title,
     coding: Coding,
     /// The id of its packs: 0x80 AC-3, 0x88 DTS, 0xa0 LPCM (in private stream 1), 0xc0 MPEG.
     id: u8,
-    parser: Option<Parser>,
+    /// Cuts the stream into frames; none until one begins where the disc says.
+    framer: Option<Box<dyn Framer>>,
+    /// Nothing more comes for it.
+    ended: bool,
     cell: usize,
     next: u32,
     /// Within a unit of the cell's own VOB (not another angle's).
     ours: bool,
-    out: VecDeque<Packet>,
-    /// LPCM: its form, and what was read but not given out yet (part of a group, usually).
-    lpcm: Option<Lpcm>,
-    pcm: Vec<u8>,
-    step: Step,
-    /// Where the song ends (1/90000 s): nothing from there on is given out.
+    pcm: Pcm,
+    /// What went wrong after `pcm.samples`.
+    failed: Option<anyhow::Error>,
+    /// Where the song ends (1/90000 s): nothing from there on is given out, but for what follows on in so much more.
     end: i64,
+    more: i64,
+    /// Where what was given out last ends.
+    due: Option<i64>,
     done: bool,
     found: bool,
     /// Sectors read since the last jump.
@@ -676,43 +660,54 @@ impl Reader {
             Coding::Mpeg => 0xc0,
         };
         Ok(Reader {
-            src: Vobs::new(File::open(path)?, title),
+            src: Sectors::open(path)?,
             title: title.clone(),
             coding: a.coding,
             id: base + n,
-            parser: None,
+            framer: None,
+            ended: false,
             cell: 0,
             next: title.cells[0].first,
             ours: true,
-            out: VecDeque::new(),
-            lpcm: None,
-            pcm: Vec::new(),
-            step: Step::Out { at_start: true },
+            pcm: Pcm { form: None, raw: Vec::new(), step: Step::Out { at_start: true }, samples: Vec::new(), marks: VecDeque::new() },
+            failed: None,
             end: i64::MAX,
+            more: 0,
+            due: None,
             done: false,
             found: false,
             read: 0,
         })
     }
 
-    /// Read no further than `secs`.
-    pub fn until(&mut self, secs: f64) {
-        self.end = (secs * CLOCK).round() as i64;
+    /// Read no further than `secs`, or `more` where the sound goes on there.
+    pub fn until(&mut self, secs: f64, more: f64) {
+        (self.end, self.more) = ((secs * CLOCK).round() as i64, (more * CLOCK) as i64);
+    }
+
+    /// Is it over with what has this time? Where the song's own sound ends early, the next one's doesn't follow it.
+    fn is_over(&self, time: Option<i64>) -> bool {
+        time.is_some_and(|t| t >= self.end.saturating_add(self.more) || t >= self.end && self.due.is_none_or(|d| d.abs_diff(t) > 900))
+    }
+
+    /// So many samples were given out.
+    fn gave(&mut self, time: Option<i64>, frames: usize, rate: u32) {
+        self.due = time.or(self.due).map(|t| t + (frames as i64) * 90_000 / i64::from(rate));
     }
 
     /// The form of the uncompressed sound, once some was read; None for other kinds.
     pub fn lpcm(&mut self) -> Result<Option<Lpcm>> {
-        while self.coding == Coding::Lpcm && self.lpcm.is_none() && !self.done {
+        while self.coding == Coding::Lpcm && self.pcm.form.is_none() && !self.done {
             self.fill()?;
         }
-        Ok(self.lpcm)
+        Ok(self.pcm.form.as_ref().map(|f| f.0))
     }
 
     /// Read from a little before `secs` on the title's timeline.
     pub fn jump(&mut self, secs: f64) -> Result<()> {
-        self.out.clear();
-        self.parser = None;
-        self.pcm.clear();
+        self.framer = None;
+        self.failed = None;
+        self.due = None;
         self.done = false;
         self.read = 0;
         let cells = &self.title.cells;
@@ -722,29 +717,50 @@ impl Reader {
         while i > 0 && cells[i].joined && cells[i].start > want {
             i -= 1;
         }
-        let c = cells[i].clone();
-        // The last video unit that starts by then, to within a couple of megabytes.
+        let c = cells[i];
+        // The last video unit that starts by then, to within a couple of megabytes, where the times of others let it be expected.
         let (mut lo, mut hi) = (c.first, c.last);
-        while want > c.start && hi - lo > 1024 {
-            let mid = lo + (hi - lo) / 2;
+        let (mut from, mut to) = (c.start, c.start + c.len);
+        let time = |n: Nav| c.start + (n.start as f64 - c.ptm as f64) / CLOCK;
+        let mut halve = false;
+        while want - from > NEAR && hi.saturating_sub(lo) > 1024 {
+            let all = hi - lo;
+            // Somewhat before it: a unit after it is of no use.
+            let share = if halve { 0.5 } else { ((want - from - NEAR / 2.0) / (to - from)).clamp(0.0, 1.0) };
+            let mid = lo + (all as f64 * share) as u32;
             let mut at = mid;
             let unit = loop {
                 if at >= hi {
                     break None;
                 }
-                match nav_of(self.src.sector(at, READ)?) {
-                    Some(n) if n.vob == c.vob => break Some(n),
-                    _ => at += 1,
+                match sector(&mut self.src, &self.title.extents, at, hi - at) {
+                    Ok(s) => match nav_of(s) {
+                        Some(n) if n.vob == c.vob => break Some(n),
+                        _ => at += 1,
+                    },
+                    // What is wanted may lie before the end of an image that is cut short.
+                    Err(e) if e.is::<Cut>() => break None,
+                    Err(e) => return Err(e),
                 }
             };
             match unit {
-                Some(n) if c.start + (n.start as f64 - c.ptm as f64) / CLOCK <= want => lo = at,
-                _ => hi = mid,
+                Some(n) if time(n) <= want => (lo, from) = (at, time(n)),
+                Some(n) => (hi, to) = (mid, time(n)),
+                None => hi = mid,
             }
+            halve = hi.saturating_sub(lo) > all / 2;
         }
-        self.step = Step::Out { at_start: lo == c.first && !c.joined };
+        self.pcm.restart(lo == c.first && !c.joined);
         (self.cell, self.next, self.ours) = (i, lo, true);
         Ok(())
+    }
+
+    /// What follows doesn't go on from the frames before.
+    fn end_frames(&mut self) {
+        if let Some(framer) = &mut self.framer {
+            framer.end();
+            self.ended = true;
+        }
     }
 
     /// Read one more sector.
@@ -753,11 +769,9 @@ impl Reader {
             self.done = true;
             bail!("the audio stream isn't on the disc");
         }
-        let Some(c) = self.title.cells.get(self.cell).cloned() else {
-            if let Some(mut p) = self.parser.take() {
-                p.feed(&[], None, &mut self.out);
-            }
-            self.end_pcm();
+        let Some(c) = self.title.cells.get(self.cell).copied() else {
+            self.end_frames();
+            self.pcm.end();
             self.done = true;
             if !self.found {
                 bail!("the audio stream isn't on the disc");
@@ -766,24 +780,18 @@ impl Reader {
         };
         if self.next > c.last {
             self.cell += 1;
-            let mut flush = false;
-            if let Some(n) = self.title.cells.get(self.cell) {
+            if let Some(n) = self.title.cells.get(self.cell).copied() {
                 if !n.joined {
                     // What was begun before the break ends there.
-                    if let Some(mut p) = self.parser.take() {
-                        p.feed(&[], None, &mut self.out);
-                    }
-                    flush = true;
+                    self.end_frames();
+                    self.pcm.end();
+                    self.pcm.step = Step::Out { at_start: true };
                 }
                 (self.next, self.ours) = (n.first, true);
             }
-            if flush {
-                self.end_pcm();
-                self.step = Step::Out { at_start: true };
-            }
             return Ok(());
         }
-        let s = &self.src.sector(self.next, READ.min(c.last - self.next + 1))?.to_vec()[..];
+        let s = sector(&mut self.src, &self.title.extents, self.next, (c.last - self.next).saturating_add(1))?;
         self.next += 1;
         self.read = self.read.saturating_add(1);
         if let Some(n) = nav_of(s) {
@@ -803,11 +811,7 @@ impl Reader {
                 bail!("the disc is copy-protected (CSS), and barfoo doesn't decrypt DVDs");
             }
             let mut o = 9 + p[8] as usize;
-            let stamp = (p[7] & 0x80 != 0 && p.len() >= 14).then(|| {
-                let b = &p[9..14];
-                ((b[0] as i64 >> 1) & 7) << 30 | (b[1] as i64) << 22 | (b[2] as i64 >> 1) << 15 | (b[3] as i64) << 7 | b[4] as i64 >> 1
-            });
-            let pts = stamp.map(|t| (c.start * CLOCK).round() as i64 + t - c.ptm as i64);
+            let pts = pts(p).map(|t| (c.start * CLOCK).round() as i64 + t - c.ptm as i64);
             let mut pointer = 0;
             if private {
                 if p.get(o) != Some(&self.id) || p.len() < o + 4 {
@@ -819,96 +823,85 @@ impl Reader {
             let Some(data) = p.get(o..).filter(|d| !d.is_empty()) else { continue };
             self.found = true;
             if self.coding == Coding::Lpcm {
-                // Three bytes describe the samples. The pointer names the frame the timestamp
-                // is of, counted from its own last byte: 4 is straight after those three.
-                if data.len() < 4 {
-                    continue;
-                }
-                let form = Lpcm::from(data[1]);
-                if self.lpcm != Some(form) {
-                    self.end_pcm();
-                    self.lpcm = Some(form);
-                    self.step = Step::Out { at_start: matches!(self.step, Step::Out { at_start: true }) };
-                }
-                if let Step::In = self.step {
-                    // Begun in the pack before, maybe: its place follows from what came ahead.
-                    self.pcm.extend_from_slice(&data[3..]);
-                    self.give_pcm(form, None);
-                    continue;
-                }
-                let from = pointer.saturating_sub(1);
-                if let Step::Out { at_start } = self.step {
-                    if from < 3 || from >= data.len() {
-                        continue;
-                    }
-                    self.step = Step::Looking { packs: 0, split: false, at_start, pts };
-                }
-                let Step::Looking { packs, split, at_start, pts } = &mut self.step else { continue };
-                self.pcm.extend_from_slice(&data[if *packs == 0 { from } else { 3 }..]);
-                *packs += 1;
-                *split |= (data.len() - 3) % form.group() != 0;
-                if *packs >= LOOK_PACKS {
-                    let (search, pts) = (*split && !*at_start, *pts);
-                    self.settle(form, search, pts);
-                }
+                self.pcm.take(data, pointer, pts)?;
                 continue;
             }
-            if self.parser.is_none() {
-                // Start on a frame: the first to begin here is the one the timestamp is of.
-                let from = if private { pointer.checked_sub(1) } else { mpeg_frame(data) };
-                let Some(from) = from.filter(|f| *f < data.len() && pts.is_some()) else { continue };
-                let mut parser = Parser::new(self.coding.decoder())?;
-                parser.feed(&data[from..], pts, &mut self.out);
-                self.parser = Some(parser);
-            } else if let Some(parser) = &mut self.parser {
-                parser.feed(data, pts, &mut self.out);
+            if let Some(framer) = &mut self.framer {
+                framer.push(data, pts);
+                continue;
             }
+            // Start on a frame: the first to begin here is the one the timestamp is of. MPEG's packs don't say where that is.
+            let from = if private { pointer.checked_sub(1) } else { Some(0) };
+            let Some(from) = from.filter(|f| *f < data.len() && pts.is_some()) else { continue };
+            let Some(mut framer) = self.coding.codec().and_then(framer) else { bail!("no frames in {}", self.coding.names().1) };
+            framer.push(&data[from..], pts);
+            (self.framer, self.ended) = (Some(framer), false);
         }
         Ok(())
     }
 
-    /// Give out the whole groups read so far.
-    fn give_pcm(&mut self, form: Lpcm, pts: Option<i64>) {
-        let whole = self.pcm.len() / form.group() * form.group();
-        if whole > 0 {
-            self.out.push_back(Packet { data: form.unpack(&self.pcm[..whole]), pts });
-            self.pcm.drain(..whole);
+    /// The next samples, interleaved and left-justified, and the time of the first where it is known. None at the end.
+    pub fn pcm(&mut self, out: &mut Vec<i32>) -> Result<Option<Option<i64>>> {
+        out.clear();
+        if let Some(e) = self.failed.take() {
+            return Err(e);
         }
-    }
-
-    /// The first packs are in: find where a group starts (`search`), and go on from there.
-    fn settle(&mut self, form: Lpcm, search: bool, pts: Option<i64>) {
-        // Silence looks the same wherever a group starts: look again further on.
-        let silent = self.pcm.iter().all(|b| *b == 0);
-        if search && !silent {
-            let skip = form.find_group(&self.pcm);
-            self.pcm.drain(..skip);
-        }
-        self.give_pcm(form, pts);
-        self.step = if search && silent { Step::Looking { packs: 1, split: true, at_start: false, pts: None } } else { Step::In };
-    }
-
-    /// No more LPCM follows on from what was read.
-    fn end_pcm(&mut self) {
-        if let (Some(form), Step::Looking { split, at_start, pts, .. }) = (self.lpcm, &self.step) {
-            let (search, pts) = (*split && !*at_start, *pts);
-            self.settle(form, search, pts);
-        }
-        self.pcm.clear();
-    }
-
-    pub fn next(&mut self) -> Result<Option<Packet>> {
-        loop {
-            if let Some(p) = self.out.pop_front() {
-                if p.pts.is_some_and(|t| t >= self.end) {
-                    self.out.clear();
-                    self.done = true;
-                    return Ok(None);
+        let enough = AT_ONCE * self.pcm.form.as_ref().map_or(1, |f| f.0.channels as usize);
+        // Those with a time of their own begin a new lot.
+        while self.pcm.samples.len() < enough && self.pcm.marks.back().is_none_or(|m| m.0 == 0) && !self.done {
+            match self.fill() {
+                Ok(()) => {}
+                Err(e) if self.pcm.samples.is_empty() => return Err(e),
+                Err(e) => {
+                    self.failed = Some(e);
+                    break;
                 }
-                return Ok(Some(p));
+            }
+        }
+        let pts = self.pcm.marks.pop_front_if(|m| m.0 == 0).map(|m| m.1);
+        let over = self.is_over(pts);
+        let Pcm { samples, marks, .. } = &mut self.pcm;
+        if samples.is_empty() || over {
+            samples.clear();
+            marks.clear();
+            self.done = true;
+            return Ok(None);
+        }
+        match marks.front().map(|m| m.0) {
+            Some(n) => {
+                out.extend(samples.drain(..n));
+                marks.iter_mut().for_each(|m| m.0 -= n);
+            }
+            None => {
+                std::mem::swap(out, samples);
+                samples.reserve(enough + SECTOR);
+            }
+        }
+        if let Some(form) = self.pcm.form.as_ref().map(|f| f.0) {
+            self.gave(pts, out.len() / usize::from(form.channels), form.rate);
+        }
+        Ok(Some(pts))
+    }
+
+    /// The next packet of a compressed stream into `to`, whose memory is used again; its time is its place on the title's
+    /// timeline in 1/90000 s, where it has one. False at the end.
+    pub fn read(&mut self, to: &mut demux::Packet) -> Result<bool> {
+        loop {
+            if self.framer.as_mut().is_some_and(|f| f.pop(to)) {
+                if self.is_over(to.time) {
+                    self.framer = None;
+                    self.done = true;
+                    return Ok(false);
+                }
+                // Compressed sound always has this rate there.
+                self.gave(to.time, to.frames as usize, 48_000);
+                return Ok(true);
+            }
+            if std::mem::take(&mut self.ended) {
+                self.framer = None;
             }
             if self.done {
-                return Ok(None);
+                return Ok(false);
             }
             self.fill()?;
         }
@@ -916,7 +909,7 @@ impl Reader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -941,11 +934,19 @@ mod tests {
     fn unpacks_samples() {
         let raw = [0x11, 0x12, 0x21, 0x22, 0x31, 0x32, 0x41, 0x42, 0x13, 0x23, 0x33, 0x43];
         let f = Lpcm::from(0x81);
-        assert_eq!((f.bits, f.rate, f.channels, f.group()), (24, 48000, 2, 12));
-        assert_eq!(f.unpack(&raw), [0x11, 0x12, 0x13, 0x21, 0x22, 0x23, 0x31, 0x32, 0x33, 0x41, 0x42, 0x43]);
+        let unpack = |f: Lpcm, raw: &[u8]| {
+            let mut out = Vec::new();
+            f.unpacker().unpack(raw, &mut out);
+            out
+        };
+        assert_eq!((f.bits, f.rate, f.channels, f.unpacker().unit), (24, 48000, 2, 12));
+        assert_eq!(unpack(f, &raw), [0x1112_1300, 0x2122_2300, 0x3132_3300, 0x4142_4300]);
         let f = Lpcm::from(0x51);
-        assert_eq!((f.bits, f.rate, f.group()), (20, 96000, 10));
-        assert_eq!(f.unpack(&raw[..10]), [0x11, 0x12, 0x10, 0x21, 0x22, 0x30, 0x31, 0x32, 0x20, 0x41, 0x42, 0x30]);
+        assert_eq!((f.bits, f.rate, f.unpacker().unit), (20, 96000, 10));
+        assert_eq!(unpack(f, &raw[..10]), [0x1112_1000, 0x2122_3000, 0x3132_2000, 0x4142_3000]);
+        let f = Lpcm::from(0x20 | 2);
+        assert_eq!((f.bits, f.rate, f.channels, f.unpacker().unit), (16, 44100, 3, 6));
+        assert_eq!(unpack(f, &raw[..7]), [0x1112_0000, 0x2122_0000, 0x3132_0000]);
     }
 
     #[test]
@@ -962,7 +963,28 @@ mod tests {
             s.iter().for_each(|b| raw.push(b[2]));
         }
         for cut in 0..12 {
-            assert_eq!(f.find_group(&raw[cut..]), (12 - cut) % 12, "{cut}");
+            assert_eq!(find_group(&f.unpacker(), f, &raw[cut..]), (12 - cut) % 12, "{cut}");
+        }
+    }
+
+    /// Too little to tell where a group begins, down to nothing at all.
+    #[test]
+    fn little_to_search() {
+        let raw: Vec<u8> = (0..200).map(|i| (i * 37) as u8).collect();
+        for form in [0x01, 0x41, 0x81, 0x87, 0x47, 0x07, 0x00].map(Lpcm::from) {
+            let unpacker = form.unpacker();
+            for len in 0..=3 * unpacker.unit {
+                assert!(find_group(&unpacker, form, &raw[..len]) < unpacker.unit);
+            }
+        }
+        // As the end of the sound comes right after the place that was sought.
+        for left in 1..30 {
+            let mut p = Pcm { form: None, raw: Vec::new(), step: Step::Out { at_start: false }, samples: Vec::new(), marks: VecDeque::new() };
+            let mut data = vec![1, 0x81, 0];
+            data.extend_from_slice(&raw[..100]);
+            p.take(&data, data.len() + 1 - left, Some(0)).unwrap();
+            p.end();
+            assert_eq!(p.samples.len(), left / 12 * 4);
         }
     }
 
@@ -997,9 +1019,14 @@ mod tests {
         s
     }
 
-    /// A disc of one title set. Each title: its chapters' length in seconds, and their cells' sectors. All
+    /// A disc of one title set. Each title: its chapters' length in seconds (0: 0.52, as the sound in 50 sectors), and their cells' sectors. All
     /// name an LPCM stream and an AC-3 one, which isn't there. `vob`: how many sectors there are.
-    fn disc(tag: &str, titles: &[(u8, &[(u32, u32)])], vob: u32) -> crate::dvda::tests::Temp {
+    pub(crate) fn disc(tag: &str, titles: &[(u8, &[(u32, u32)])], vob: u32) -> crate::testing::Temp {
+        disc_with(tag, titles, vob, &[])
+    }
+
+    /// The same with more files after them.
+    fn disc_with(tag: &str, titles: &[(u8, &[(u32, u32)])], vob: u32, more: &[(&str, u32, Vec<u8>)]) -> crate::testing::Temp {
         let put = |d: &mut Vec<u8>, o: usize, b: &[u8]| {
             d.resize(d.len().max(o + b.len()), 0);
             d[o..o + b.len()].copy_from_slice(b);
@@ -1027,7 +1054,7 @@ mod tests {
                 mark += 4;
                 put(&mut vts, pgc + 0x100 + j, &[j as u8 + 1]);
                 let e = pgc + 0x120 + 24 * j;
-                put(&mut vts, e + 4, &[0, 0, secs / 10 << 4 | secs % 10, 0x40]);
+                put(&mut vts, e + 4, &[0, 0, secs / 10 << 4 | secs % 10, if *secs == 0 { 0x53 } else { 0x40 }]);
                 put(&mut vts, e + 8, &first.to_be_bytes());
                 put(&mut vts, e + 16, &first.to_be_bytes());
                 put(&mut vts, e + 20, &last.to_be_bytes());
@@ -1036,12 +1063,95 @@ mod tests {
         }
         put(&mut vts, ptt + 4, &(mark as u32 - 1).to_be_bytes());
         let sound: Vec<u8> = (0..1000).flat_map(|n| lpcm_pack(n % 50)).collect();
-        let files = [("VIDEO_TS.IFO", vmg.len() as u32, vmg), ("VTS_01_0.IFO", vts.len() as u32, vts), ("VTS_01_1.VOB", vob * SECTOR as u32, sound)];
-        let d = crate::dvda::tests::Temp::new(tag, &crate::dvda::tests::image_with("VIDEO_TS", &files));
+        let mut files = vec![("VIDEO_TS.IFO", vmg.len() as u32, vmg), ("VTS_01_0.IFO", vts.len() as u32, vts), ("VTS_01_1.VOB", vob * SECTOR as u32, sound)];
+        files.extend_from_slice(more);
+        let d = crate::dvda::tests::iso(tag, &crate::dvda::tests::image_with("VIDEO_TS", &files));
         // What comes after the sound is empty, and takes no room on the disk.
         let f = std::fs::File::options().write(true).open(d.path()).unwrap();
         f.set_len(f.metadata().unwrap().len() + (vob as u64).saturating_sub(1000) * SECTOR as u64).unwrap();
         d
+    }
+
+    /// Frames of a coding by their headers, with noise in them: how many ticks each lasts, and one of number `n`.
+    fn frame(coding: Coding, n: u32) -> (i64, Vec<u8>) {
+        let (ticks, len, head) = match coding {
+            Coding::Ac3 => (2880, 1792, vec![0x0b, 0x77, 0, 0, 30, 8 << 3, 7 << 5]),
+            Coding::Mpeg => (2160, 576, vec![0xff, 0xfd, 0xa4, 0]),
+            Coding::Dts => {
+                // A usual frame, no checksum, 16 blocks, its length, two channels, 48 kHz.
+                let bits = 1u64 << 37 | 31 << 32 | 15 << 24 | 1007 << 10 | 2 << 4 | 13;
+                (960, 1008, [&[0x7f, 0xfe, 0x80, 0x01][..], &(bits << 26).to_be_bytes()].concat())
+            }
+            Coding::Lpcm => unreachable!(),
+        };
+        let mut data = head;
+        let mut x = n + 1;
+        while data.len() < len {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            // (No sync word.)
+            data.push((x >> 24) as u8 & 0x3f);
+        }
+        (ticks, data)
+    }
+
+    /// Whole frames come out in order, each pack's first with its time, from every cell and after a jump.
+    #[test]
+    fn frames_from_packs() {
+        for (coding, id, len) in [(Coding::Ac3, 0x81, 2008), (Coding::Ac3, 0x81, 700), (Coding::Dts, 0x89, 2008), (Coding::Mpeg, 0xc1, 2012)] {
+            let all: Vec<Vec<u8>> = (0..200).map(|n| frame(coding, n).1).collect();
+            let ticks = frame(coding, 0).0;
+            // It begins and ends within a frame.
+            let stream = &all.concat()[100..100 + 50 * len];
+            let starts: Vec<usize> = (1..all.len()).map(|n| n * all[0].len() - 100).collect();
+            let d = disc("dvdv-frames", &[(20, &cells(0, 5))], 1000);
+            let mut image = std::fs::read(d.path()).unwrap();
+            let first = image.chunks(SECTOR).position(|s| s[..4] == [0, 0, 1, 0xba]).unwrap();
+            let mut timed = vec![];
+            for (n, data) in stream.chunks(len).enumerate() {
+                let begins = starts.iter().position(|s| (n * len..(n + 1) * len).contains(s));
+                let mut p = vec![0, 0, 1, if coding == Coding::Mpeg { id } else { 0xbd }, 0, 0, 0x81, 0, 0];
+                if let Some(i) = begins {
+                    let t = i as i64 * ticks;
+                    timed.push(i);
+                    (p[7], p[8]) = (0x80, 5);
+                    p.extend([0x21, (t >> 22) as u8, 1 | (t >> 14) as u8 & 0xfe, (t >> 7) as u8, 1 | (t << 1) as u8]);
+                }
+                if coding != Coding::Mpeg {
+                    p.extend([id, 1]);
+                    p.extend((begins.map_or(0, |i| starts[i] - n * len + 1) as u16).to_be_bytes());
+                }
+                p.extend(data);
+                let size = p.len() as u16 - 6;
+                p[4..6].copy_from_slice(&size.to_be_bytes());
+                for cell in 0..5 {
+                    let s = &mut image[(first + 50 * cell + n) * SECTOR..][..SECTOR];
+                    s[14..].fill(0);
+                    s[14..14 + p.len()].copy_from_slice(&p);
+                }
+            }
+            std::fs::write(d.path(), image).unwrap();
+            let mut title = Title::clone(&open_disc(&d.path()).unwrap().titles[0]);
+            title.audio[1].coding = coding;
+            let whole = starts.iter().filter(|s| *s + all[0].len() <= stream.len()).count();
+            let mut r = Reader::new(&d.path(), &title, 1).unwrap();
+            let mut p = demux::Packet::default();
+            let mut check = |r: &mut Reader, cells: std::ops::Range<i64>| {
+                for cell in cells {
+                    for i in 0..whole {
+                        assert!(r.read(&mut p).unwrap(), "{coding:?}: cell {cell}, frame {i}");
+                        assert!(p.data == all[i + 1], "{coding:?}: cell {cell}, frame {i}");
+                        assert_eq!(p.time, timed.contains(&i).then_some(cell * 1_800_000 + i as i64 * ticks), "{coding:?}: frame {i}");
+                    }
+                }
+                assert!(!r.read(&mut p).unwrap() && !r.read(&mut p).unwrap());
+            };
+            check(&mut r, 0..5);
+            r.jump(40.0).unwrap();
+            check(&mut r, 2..5);
+            r.until(60.0, 0.0);
+            r.jump(20.5).unwrap();
+            check(&mut r, 1..3);
+        }
     }
 
     fn cells(from: u32, n: u32) -> Vec<(u32, u32)> {
@@ -1056,6 +1166,66 @@ mod tests {
         for at in [0, 7001, 321, 24999] {
             decoder.seek(at as f64 / 48000.0).unwrap();
             assert_eq!(&decoder.next().unwrap().unwrap().data[..2], &[at << 16, !at << 16]);
+        }
+    }
+
+    /// A break between two cells of a chapter, where the first's sound ends early: the chapter ends by the times that come after it,
+    /// and nothing of the next one is heard.
+    #[test]
+    fn a_chapter_ends_by_its_times() {
+        let d = disc("dvdv-break", &[(0, &[(0, 39), (50, 99), (100, 149), (150, 199)])], 200);
+        let mut image = std::fs::read(d.path()).unwrap();
+        let vts = image.windows(12).position(|w| w == b"DVDVIDEO-VTS").unwrap();
+        // The second cell belongs to the first chapter.
+        image[vts + 2 * SECTOR + 1024 + 0x100..][..4].copy_from_slice(&[1, 3, 4, 5]);
+        std::fs::write(d.path(), image).unwrap();
+        let mut decoder = crate::decode::Decoder::open(&d.path(), subtrack(1, 0, 1)).unwrap();
+        let mut got = Vec::new();
+        while let Some(c) = decoder.next().unwrap() {
+            got.extend(c.data.iter().step_by(2).map(|v| v >> 16));
+        }
+        assert!(got == (0..20_000).chain(0..24_960).collect::<Vec<i32>>(), "{}", got.len());
+    }
+
+    /// AC-3 that is stereo in the first chapter and 5.1 from the second on: each chapter has its own channels, though the second is read
+    /// from a second before it.
+    #[test]
+    fn chapters_have_their_own_channels() {
+        const FRAMES: u32 = 49;
+        crate::decode::init();
+        let made = |channels: &str| {
+            let input = ["-f", "lavfi", "-i", "sine=440:r=48000:d=2", "-ac", channels];
+            let file = crate::testing::Temp::new(&format!("dvdv-{channels}.ac3"), b"");
+            crate::testing::ffmpeg(&[&input[..], &["-c:a", "ac3", "-b:a", "320k", "-f", "ac3", file.path()]].concat());
+            std::fs::read(file.path()).unwrap()
+        };
+        let sound = [made("2"), made("6")];
+        let d = disc("dvdv-channels", &[(2, &cells(0, 3))], 150);
+        let mut image = std::fs::read(d.path()).unwrap();
+        let first = image.chunks(SECTOR).position(|s| s[..4] == [0, 0, 1, 0xba]).unwrap();
+        for n in 0..150u32 {
+            let (cell, frame) = (n / 50, (n % 50) as usize);
+            let s = &mut image[(first + n as usize) * SECTOR..][..SECTOR];
+            s[14..].fill(0);
+            if frame == 0 {
+                // The cell's times.
+                s[14..21].copy_from_slice(&[0, 0, 1, 0xbf, 3, 0xd4, 0]);
+                s[14 + 19..][..4].copy_from_slice(&(cell * FRAMES * 2880).to_be_bytes());
+                s[14 + 23..][..4].copy_from_slice(&((cell + 1) * FRAMES * 2880).to_be_bytes());
+                s[1000..1007].copy_from_slice(&[0, 0, 1, 0xbf, 3, 0xfa, 1]);
+                s[1032] = 1;
+                continue;
+            }
+            let t = (cell * FRAMES + frame as u32 - 1) * 2880;
+            s[14..23].copy_from_slice(&[0, 0, 1, 0xbd, 5, 12, 0x81, 0x80, 5]);
+            s[23..28].copy_from_slice(&[0x21, (t >> 22) as u8, 1 | (t >> 14) as u8 & 0xfe, (t >> 7) as u8, 1 | (t << 1) as u8]);
+            s[28..32].copy_from_slice(&[0x81, 1, 0, 1]);
+            s[32..32 + 1280].copy_from_slice(&sound[cell.min(1) as usize][frame * 1280..][..1280]);
+        }
+        std::fs::write(d.path(), image).unwrap();
+        for (chapter, channels) in [(1, 2), (2, 6)] {
+            let decoder = crate::decode::Decoder::open(&d.path(), subtrack(1, 1, chapter)).unwrap();
+            assert_eq!(decoder.fmt.channels, channels, "chapter {chapter}");
         }
     }
 
@@ -1080,10 +1250,116 @@ mod tests {
         let bad = [(5000, 5100)];
         let good = cells(0, 5);
         let d = disc("dvdv-bad", &[(99 - 9, &bad), (20, &good)], 1000);
-        let titles = open_disc(&d.path()).unwrap();
+        let titles = &open_disc(&d.path()).unwrap().titles;
         assert_eq!(titles.iter().map(|t| t.number).collect::<Vec<_>>(), [2]);
         let d = disc("dvdv-worse", &[(90, &bad)], 1000);
         assert!(open_disc(&d.path()).unwrap_err().to_string().contains("ends early"));
+    }
+
+    /// An image that ends within a title: what there is of it can be played, and that it is cut short is said.
+    #[test]
+    fn a_title_that_is_cut_short() {
+        let d = disc("dvdv-end", &[(20, &cells(0, 5)), (30, &cells(500, 4))], 1000);
+        let mut image = std::fs::read(d.path()).unwrap();
+        image.truncate(image.len() - (1000 - 620) * SECTOR);
+        std::fs::write(d.path(), &image).unwrap();
+        let disc = open_disc(&d.path()).unwrap();
+        assert_eq!(disc.titles.iter().map(|t| (t.number, t.duration(), t.songs().len())).collect::<Vec<_>>(), [(1, 100.0, 5), (2, 120.0, 4)]);
+        assert!(disc.left_out.len() == 1 && disc.left_out[0].contains("title 2") && disc.left_out[0].contains("ends early"), "{:?}", disc.left_out);
+        let mut r = Reader::new(&d.path(), &disc.titles[1], 0).unwrap();
+        let (mut part, mut all) = (Vec::new(), 0);
+        let e = (0..2000)
+            .find_map(|_| {
+                let e = r.pcm(&mut part).err();
+                all += part.len();
+                e
+            })
+            .unwrap();
+        assert!(e.is::<Cut>() && all == 120 * 500 * 2, "{e}, {all}");
+        // Nothing of the title is there.
+        image.truncate(image.len() - 130 * SECTOR);
+        std::fs::write(d.path(), &image).unwrap();
+        let disc = read_disc(&d.path()).unwrap();
+        assert_eq!((disc.titles.len(), disc.left_out.len()), (1, 1));
+    }
+
+    /// A long cell whose rate changes: the unit before each time is found, in few steps, also where the image ends within it.
+    #[test]
+    fn places_by_their_times() {
+        const UNITS: u32 = 200;
+        let d = disc("dvdv-places", &[(90, &[(0, 100 * UNITS - 1)])], 100 * UNITS);
+        let time = |unit: u32| (90.0 * CLOCK * (0.3 * unit as f64 / UNITS as f64 + 0.7 * (unit as f64 / UNITS as f64).powi(3))) as u32;
+        let mut image = std::fs::File::options().read(true).write(true).open(d.path()).unwrap();
+        let first = image.metadata().unwrap().len() - 100 * UNITS as u64 * SECTOR as u64;
+        for unit in 0..UNITS {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut s = vec![0u8; SECTOR];
+            s[..4].copy_from_slice(&[0, 0, 1, 0xba]);
+            s[14..21].copy_from_slice(&[0, 0, 1, 0xbf, 3, 0xd4, 0]);
+            s[14 + 19..][..4].copy_from_slice(&time(unit).to_be_bytes());
+            s[14 + 23..][..4].copy_from_slice(&time(unit + 1).to_be_bytes());
+            s[1000..1007].copy_from_slice(&[0, 0, 1, 0xbf, 3, 0xfa, 1]);
+            s[1032] = 1;
+            image.seek(SeekFrom::Start(first + 100 * unit as u64 * SECTOR as u64)).unwrap();
+            image.write_all(&s).unwrap();
+        }
+        // (The cell's last unit is where the disc says: the maker names its first.)
+        let title = open_disc(&d.path()).unwrap().titles[0].clone();
+        for (there, reads) in [(UNITS, 12), (120, 24)] {
+            image.set_len(first + 100 * there as u64 * SECTOR as u64).unwrap();
+            let mut r = Reader::new(&d.path(), &title, 0).unwrap();
+            let mut most = 0;
+            for secs in (0..900).step_by(7).map(|t| t as f64 / 10.0).filter(|s| *s < time(there - 1) as f64 / CLOCK) {
+                let before = r.src.reads;
+                r.jump(secs).unwrap();
+                most = most.max(r.src.reads - before);
+                let (at, want) = (time(r.next / 100) as f64 / CLOCK, (secs - LEAD_SECS).max(0.0));
+                assert!(r.next % 100 == 0 && at <= want, "{secs}: {} is at {at}", r.next);
+                assert!(want - at <= NEAR || time((r.next / 100 + 12).min(UNITS)) as f64 / CLOCK > want, "{secs}: {} is at {at}", r.next);
+            }
+            assert!(most <= reads, "{there}: {most} reads");
+        }
+    }
+
+    /// A title set that can't be read is told of, one that makes no sense isn't.
+    #[test]
+    fn an_unreadable_title_set_is_told_of() {
+        crate::decode::init();
+        // The second title is in a set whose file lies past the end of the image, or holds something else.
+        for (tag, data, told) in [("dvdv-cut", vec![], 1), ("dvdv-odd", vec![7; SECTOR], 0)] {
+            let d = disc_with(tag, &[(20, &cells(0, 5)), (20, &cells(250, 5))], 1000, &[("VTS_02_0.IFO", 2 * SECTOR as u32, data)]);
+            let mut image = std::fs::read(d.path()).unwrap();
+            let vmg = image.windows(12).position(|w| w == b"DVDVIDEO-VMG").unwrap();
+            image[vmg + SECTOR + 8 + 12 + 6] = 2;
+            image.resize(image.len() + if told == 0 { 2 * SECTOR } else { 0 }, 0);
+            std::fs::write(d.path(), image).unwrap();
+            let disc = open_disc(&d.path()).unwrap();
+            assert_eq!((disc.titles.len(), disc.left_out.len()), (1, told), "{:?}", disc.left_out);
+            let before = crate::errlog::reported_here();
+            assert_eq!(crate::decode::probe_disc(&d.path()).unwrap().len(), 5);
+            assert_eq!(crate::errlog::reported_here() - before, told);
+        }
+    }
+
+    /// The tables' copies are used where the tables are damaged.
+    #[test]
+    fn copies_of_the_tables() {
+        let d = disc("dvdv-tables", &[(20, &cells(0, 5))], 1000);
+        let image = std::fs::read(d.path()).unwrap();
+        let at = |start: &[u8]| image.windows(12).position(|w| w == start).unwrap();
+        let (vmg, vts) = (at(VMG), at(VTS));
+        let more = [("VIDEO_TS.BUP", (vts - vmg) as u32, image[vmg..vts].to_vec()), ("VTS_01_0.BUP", 4 * SECTOR as u32, image[vts..vts + 4 * SECTOR].to_vec())];
+        let d = disc_with("dvdv-copies", &[(20, &cells(0, 5))], 1000, &more);
+        let whole = std::fs::read(d.path()).unwrap();
+        for start in [VMG, VTS] {
+            let mut image = whole.clone();
+            let at = image.windows(12).position(|w| w == start).unwrap();
+            image[at..at + SECTOR].fill(0);
+            let d = crate::dvda::tests::iso("dvdv-damaged", &image);
+            let disc = open_disc(&d.path()).unwrap();
+            assert_eq!((disc.titles.len(), disc.left_out.len(), disc.titles[0].duration()), (1, 0, 100.0));
+            assert!(more[0].2.starts_with(&video_ts_ifo(&d.path()).unwrap()));
+        }
     }
 
     /// A stream that isn't there is given up long before the end of a large title.
@@ -1092,7 +1368,7 @@ mod tests {
         let mut c = cells(0, 4);
         c.push((200, 399_999));
         let d = disc("dvdv-missing", &[(20, &c)], 400_000);
-        let title = open_disc(&d.path()).unwrap().remove(0);
+        let title = open_disc(&d.path()).unwrap().titles[0].clone();
         let mut r = Reader::new(&d.path(), &title, 1).unwrap();
         let e = (0..500_000).find_map(|_| r.fill().err()).unwrap();
         assert!(e.to_string().contains("isn't on the disc"));

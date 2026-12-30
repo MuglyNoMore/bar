@@ -10,7 +10,7 @@
 //! can't clip), rather than left to Android's mixer, whose coefficients vary by version and
 //! maker.
 
-use crate::applink::Link;
+use crate::applink::{lay_out, Link, Route};
 use crate::decode::PcmFormat;
 use anyhow::{bail, Result};
 use std::ffi::c_void;
@@ -190,10 +190,8 @@ struct Native {
     stream: *mut Stream,
     fmt: PcmFormat,
     sample_format: SampleFormat,
-    /// For each stream channel, the source channel feeding it.
-    map: Vec<usize>,
-    /// Downmixing: for each stream channel (left, right), the weight of each source channel.
-    mix: Option<Vec<Vec<f64>>>,
+    /// What goes into each stream channel: a source channel, or when downmixing some of each.
+    route: Route,
     /// Channels in the stream.
     channels: usize,
     running: bool,
@@ -259,8 +257,7 @@ impl Native {
                             stream,
                             fmt: fmt.clone(),
                             sample_format: SampleFormat { format, exclusive, downmixed: mix.is_some().then_some(fmt.channels) },
-                            map,
-                            mix: mix.clone(),
+                            route: mix.map_or_else(|| Route::Places(map.into_iter().map(Some).collect()), Route::Mix),
                             channels: channels as usize,
                             running: false,
                             paused: false,
@@ -278,31 +275,11 @@ impl Native {
     }
 
     fn pack(&mut self, samples: &[i32]) {
-        self.buf.clear();
-        let ch = self.fmt.channels as usize;
-        let format = self.sample_format.format;
-        let buf = &mut self.buf;
-        let mut put = |s: i32| match format {
-            FORMAT_I16 => buf.extend_from_slice(&((s >> 16) as i16).to_ne_bytes()),
-            FORMAT_I32 => buf.extend_from_slice(&s.to_ne_bytes()),
-            _ => buf.extend_from_slice(&((s as f64 / 2147483648.0) as f32).to_ne_bytes()),
-        };
-        match &self.mix {
-            Some(mix) => {
-                for frame in samples.chunks_exact(ch) {
-                    for row in mix {
-                        let v: f64 = row.iter().zip(frame).map(|(w, &s)| w * s as f64).sum();
-                        put(v.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32);
-                    }
-                }
-            }
-            None => {
-                for frame in samples.chunks_exact(ch) {
-                    for &i in &self.map {
-                        put(frame[i]);
-                    }
-                }
-            }
+        let (buf, channels, route) = (&mut self.buf, self.fmt.channels as usize, &self.route);
+        match self.sample_format.format {
+            FORMAT_I16 => lay_out(buf, samples, channels, route, |s| ((s >> 16) as i16).to_ne_bytes()),
+            FORMAT_I32 => lay_out(buf, samples, channels, route, i32::to_ne_bytes),
+            _ => lay_out(buf, samples, channels, route, |s| (s as f32 / 2147483648.0).to_ne_bytes()),
         }
     }
 

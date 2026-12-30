@@ -2,7 +2,8 @@
 //! line up with the files, then write the tags (and save the front cover when the folder has no
 //! picture).
 
-use super::actions::{batch, taggable};
+use super::actions::{batch, read_first, taggable};
+use super::parts::{alert, background, button_row, closes, label, message, padded, plural, text_view, window};
 use super::Ui;
 use crate::discogs as dg;
 use crate::musicbrainz::{self as mb, Candidate, FileInfo, Mapping, Release};
@@ -10,14 +11,13 @@ use crate::tags;
 use crate::track::{fmt_time, Track};
 use crate::xmltags as xt;
 use gtk::prelude::*;
-use gtk::{gio, glib};
+use gtk::gio;
 use gtk4 as gtk;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::mpsc::{channel, TryRecvError};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
 
 /// Settings key for the source last chosen.
 const SOURCE_SETTING: &str = "lookup.source";
@@ -27,23 +27,13 @@ const XML_SETTING: &str = "lookup.xml";
 /// How many of the best-fitting search results are read in full to compare track lengths.
 const CHECK: usize = 6;
 
-/// Run `work` on a thread and `done` with its result back on the main loop.
-fn background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(T) + 'static) {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    let mut done = Some(done);
-    glib::timeout_add_local(Duration::from_millis(50), move || match rx.try_recv() {
-        Ok(v) => {
-            if let Some(d) = done.take() {
-                d(v);
-            }
-            glib::ControlFlow::Break
-        }
-        Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
-        Err(TryRecvError::Disconnected) => glib::ControlFlow::Break,
-    });
+/// Hold a release under the id it was asked for by and under its own. They may differ: MusicBrainz answers for one that was merged with the one it
+/// went into, Discogs without the zeros before a number.
+fn hold<T: Clone>(held: &mut HashMap<String, T>, asked: &str, own: &str, release: T) {
+    if own != asked {
+        held.insert(own.to_string(), release.clone());
+    }
+    held.insert(asked.to_string(), release);
 }
 
 /// The most common non-empty value.
@@ -59,7 +49,7 @@ fn file_name(t: &Track) -> String {
     if t.subtrack > 0 {
         return format!("{} {}", t.track_no, t.display_title());
     }
-    Path::new(&t.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    crate::track::file_name(&t.path)
 }
 
 /// Which song each track is, counted from 0 in the order given. A disc's versions of the same song
@@ -180,7 +170,7 @@ struct Lookup {
 pub fn open(ui: &Rc<Ui>) {
     let mut tracks = taggable(ui);
     if tracks.is_empty() {
-        return gtk::AlertDialog::builder().message("None of the selected files can be tagged.").modal(true).build().show(Some(&ui.win));
+        return message(ui, "None of the selected files can be tagged.");
     }
     // In disc and track order where every track is numbered, else as the playlist has them.
     if tracks.iter().all(|t| !t.track_no.trim().is_empty()) {
@@ -191,29 +181,22 @@ pub fn open(ui: &Rc<Ui>) {
         tracks.sort_by_key(key);
     }
     let files: Vec<FileInfo> = tracks.iter().map(|t| FileInfo::new(&t.disc, &t.track_no, &t.title, t.duration)).collect();
-    let songs = songs_of(&tracks);
     let artist = most_common(tracks.iter().map(|t| if t.album_artist.is_empty() { t.artist.as_str() } else { t.album_artist.as_str() }));
     let album = most_common(tracks.iter().map(|t| t.album.as_str()));
     let dirs: BTreeSet<String> = tracks.iter().map(|t| crate::art::folder_of(&t.path)).collect();
-    let bare_dirs: Vec<String> = dirs.into_iter().filter(|d| crate::art::default_image(&crate::art::images(d)).is_none()).collect();
+    // Discs and folders are looked into on a thread: on a share that takes a while.
+    read_first(ui, "Looking for pictures", move |cancel| {
+        let songs = songs_of(&tracks);
+        let bare = |d: &String| !cancel.load(Ordering::Relaxed) && crate::art::images(d).is_ok_and(|n| crate::art::default_image(&n).is_none());
+        let bare_dirs: Vec<String> = dirs.into_iter().filter(bare).collect();
+        (tracks, songs, bare_dirs)
+    }, move |ui, (tracks, songs, bare_dirs)| lookup_window(ui, tracks, files, songs, artist, album, bare_dirs));
+}
 
-    let win = gtk::Window::builder()
-        .title(format!("Look up tags ({} track{})", tracks.len(), if tracks.len() == 1 { "" } else { "s" }))
-        .transient_for(&ui.win)
-        .modal(true)
-        .default_width(980)
-        .default_height(680)
-        .build();
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    for m in [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end] {
-        m(&root, 14);
-    }
+fn lookup_window(ui: &Rc<Ui>, tracks: Vec<Track>, files: Vec<FileInfo>, songs: Vec<usize>, artist: String, album: String, bare_dirs: Vec<String>) {
+    let win = window(&ui.win, &format!("Look up tags ({} track{})", tracks.len(), plural(tracks.len())), 980, 680);
+    let root = padded(8);
     let grid = gtk::Grid::builder().row_spacing(8).column_spacing(12).build();
-    let label = |text: &str| {
-        let l = gtk::Label::new(Some(text));
-        l.set_xalign(0.0);
-        l
-    };
     let saved_contact = ui.db.borrow().setting(mb::CONTACT_SETTING).unwrap_or_default();
     let saved_token = ui.db.borrow().setting(dg::TOKEN_SETTING).unwrap_or_default();
     let mode: u32 = match ui.db.borrow().setting(SOURCE_SETTING).as_deref() {
@@ -323,8 +306,7 @@ pub fn open(ui: &Rc<Ui>) {
     order_row.append(&first_track);
     order_row.set_sensitive(false);
     root.append(&order_row);
-    let preview = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).wrap_mode(gtk::WrapMode::None).build();
-    let prev_scroll = gtk::ScrolledWindow::builder().child(&preview).min_content_height(240).vexpand(true).build();
+    let (prev_scroll, preview) = text_view(gtk::WrapMode::None, 240);
     prev_scroll.add_css_class("frame");
     root.append(&prev_scroll);
 
@@ -337,14 +319,8 @@ pub fn open(ui: &Rc<Ui>) {
     cover.set_active(!bare_dirs.is_empty());
     cover.set_sensitive(false);
     root.append(&cover);
-    let bbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    bbox.set_halign(gtk::Align::End);
-    let cancel = gtk::Button::with_label("Cancel");
-    let write = gtk::Button::with_label("Write tags");
-    write.add_css_class("suggested-action");
+    let (bbox, [cancel, write]) = button_row(["Cancel", "Write tags"]);
     write.set_sensitive(false);
-    bbox.append(&cancel);
-    bbox.append(&write);
     root.append(&bbox);
     win.set_child(Some(&root));
 
@@ -376,10 +352,7 @@ pub fn open(ui: &Rc<Ui>) {
         write,
         bare_dirs,
     });
-    {
-        let w = win.clone();
-        cancel.connect_clicked(move |_| w.close());
-    }
+    closes(&cancel, &win);
     // The contact or token as typed, remembered for next time; false (with a hint) while empty.
     let contact_ok = {
         let (lk, c_e, t_e) = (lk.clone(), contact_e.clone(), token_e.clone());
@@ -571,17 +544,14 @@ impl Lookup {
     }
 
     fn fill(&self, list: Vec<Candidate>) {
-        while let Some(row) = self.list.row_at_index(0) {
-            self.list.remove(&row);
-        }
+        self.list.remove_all();
         *self.candidates.borrow_mut() = list;
         let labels: Vec<gtk::Label> = self
             .candidates
             .borrow()
             .iter()
             .map(|c| {
-                let l = gtk::Label::new(Some(&self.row_text(c)));
-                l.set_xalign(0.0);
+                let l = label(&self.row_text(c));
                 l.set_margin_top(3);
                 l.set_margin_bottom(3);
                 l.set_margin_start(6);
@@ -674,7 +644,7 @@ impl Lookup {
         if self.releases.borrow().contains_key(&id) {
             return then(true);
         }
-        let lk = self.clone();
+        let (lk, asked) = (self.clone(), id.clone());
         let (discogs, xml) = (self.discogs.get(), self.xml.get());
         let tracks = if xml { self.tracks.clone() } else { Vec::new() };
         background(
@@ -696,9 +666,10 @@ impl Lookup {
                 match r {
                     Ok((rel, m)) => {
                         let m = m.unwrap_or_else(|| mb::map(&lk.files, &rel));
-                        let id = rel.id.clone();
+                        let id = asked;
                         let counts: Vec<usize> = rel.media.iter().map(|m| m.tracks.len()).collect();
-                        lk.releases.borrow_mut().insert(id.clone(), (rel, m));
+                        let own = rel.id.clone();
+                        hold(&mut lk.releases.borrow_mut(), &id, &own, (rel, m));
                         if let Some(c) = lk.candidates.borrow_mut().iter_mut().find(|c| c.id == id) {
                             c.media = counts;
                         }
@@ -728,14 +699,16 @@ impl Lookup {
             }
             let c = {
                 let rel = lk.releases.borrow();
-                let r = &rel[&id].0;
+                let Some((r, _)) = rel.get(&id) else {
+                    return lk.status.set_text(&format!("Release {id} was not found in the answer."));
+                };
                 Candidate {
                     id: r.id.clone(),
                     // An XML file may name neither album nor artist: show the file instead.
                     title: if r.xml.is_empty() || !r.title.is_empty() {
                         r.title.clone()
                     } else {
-                        Path::new(&r.id).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                        crate::track::file_name(&r.id)
                     },
                     artist: if r.xml.is_empty() || !r.artist.is_empty() { r.artist.clone() } else { "XML file".to_string() },
                     date: r.date.clone(),
@@ -832,7 +805,7 @@ impl Lookup {
             }
         };
         if !r.xml.is_empty() {
-            line("Source", &format!("XML file {}", Path::new(&r.id).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+            line("Source", &format!("XML file {}", crate::track::file_name(&r.id)));
         }
         line("Album", &r.title);
         line("Album artist", &r.artist);
@@ -876,7 +849,7 @@ impl Lookup {
         }
         self.preview.buffer().set_text(&text);
         self.write.set_sensitive(matched > 0);
-        self.write.set_label(&format!("Write tags to {matched} track{}", if matched == 1 { "" } else { "s" }));
+        self.write.set_label(&format!("Write tags to {matched} track{}", plural(matched)));
         self.cover.set_sensitive(r.has_front && !self.bare_dirs.is_empty());
         let none = "Save the front cover (there is none for this release)";
         self.cover.set_label(Some(if r.has_front { &self.cover_text } else { none }));
@@ -906,8 +879,8 @@ impl Lookup {
                     let mut saved = Vec::new();
                     for d in dirs {
                         // Another picture may have appeared meanwhile; never replace one.
-                        if crate::art::default_image(&crate::art::images(&d)).is_none() {
-                            std::fs::write(Path::new(&d).join(format!("folder.{ext}")), &data)?;
+                        if crate::art::default_image(&crate::art::images(&d)?).is_none() {
+                            tags::save_cover(Path::new(&d), &data, ext)?;
                             saved.push(d);
                         }
                     }
@@ -915,12 +888,7 @@ impl Lookup {
                 },
                 move |r| match r {
                     Ok(dirs) => dirs.iter().for_each(|d| ui.art_refresh(d)),
-                    Err(e) => gtk::AlertDialog::builder()
-                        .message("The front cover could not be saved")
-                        .detail(format!("{e:#}"))
-                        .modal(true)
-                        .build()
-                        .show(Some(&ui.win)),
+                    Err(e) => alert(&ui.win, "The front cover could not be saved", Some(&format!("{e:#}"))),
                 },
             );
         }
@@ -935,6 +903,16 @@ impl Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A release that comes back with another id is found under both.
+    #[test]
+    fn releases_with_another_id() {
+        let mut held = HashMap::new();
+        hold(&mut held, "0123", "123", 'a');
+        hold(&mut held, "7", "7", 'b');
+        assert_eq!(["0123", "123", "7"].map(|id| held.get(id).copied()), [Some('a'), Some('a'), Some('b')]);
+        assert_eq!(held.len(), 3);
+    }
 
     fn track(subtrack: u32, no: u32, duration: f64) -> Track {
         Track { path: "/d.iso".into(), subtrack, track_no: no.to_string(), duration, ..Default::default() }

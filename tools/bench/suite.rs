@@ -7,7 +7,7 @@
 #[allow(dead_code)]
 mod suite {
     use anyhow::{anyhow, bail, ensure, Context, Result};
-    use ffmpeg_next::ffi::*;
+    use ffmpeg_sys_next::*;
     use std::ptr::{null, null_mut};
     use std::sync::Mutex;
 

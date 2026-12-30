@@ -50,7 +50,7 @@ impl<'a> Body<'a> {
     }
 
     fn string(&mut self, n: usize) -> Option<String> {
-        self.take(n).map(|b| String::from_utf8_lossy(b).into_owned())
+        self.take(n).map(crate::tags::latin_or_utf8)
     }
 }
 
@@ -60,14 +60,14 @@ pub fn parse_block(block_type: u8, body: &[u8]) -> Option<MetadataBlock> {
     match block_type {
         BLOCK_STREAMINFO => parse_stream_info(body).map(MetadataBlock::StreamInfo),
         BLOCK_APPLICATION => {
-            let (id, data) = body.split_first_chunk::<4>()?;
-            Some(MetadataBlock::Application { id: *id, data: data.to_vec() })
+            // It begins with the application's four letters.
+            (body.len() >= 4).then_some(MetadataBlock::Other)
         }
         BLOCK_SEEKTABLE => parse_seek_table(body).map(MetadataBlock::SeekTable),
         BLOCK_VORBIS_COMMENT => parse_vorbis_comment(body).map(MetadataBlock::VorbisComment),
-        BLOCK_CUESHEET => cue_sheet_is_well_formed(body).then(|| MetadataBlock::CueSheet(body.to_vec())),
+        BLOCK_CUESHEET => cue_sheet_is_well_formed(body).then_some(MetadataBlock::Other),
         BLOCK_PICTURE => parse_picture(body).map(MetadataBlock::Picture),
-        _ => Some(MetadataBlock::Other { block_type, data: body.to_vec() }),
+        _ => Some(MetadataBlock::Other),
     }
 }
 
@@ -103,7 +103,7 @@ fn parse_vorbis_comment(body: &[u8]) -> Option<VorbisComment> {
         return (left == 0).then(VorbisComment::default);
     }
     left -= vendor_length;
-    let vendor = b.string(vendor_length)?;
+    b.take(vendor_length)?;
     let count = b.u32_le()?;
     if count > MAX_COMMENTS {
         return None;
@@ -123,7 +123,7 @@ fn parse_vorbis_comment(body: &[u8]) -> Option<VorbisComment> {
         left -= length;
         comments.push(b.string(length)?);
     }
-    (left == 0).then_some(VorbisComment { vendor, comments })
+    (left == 0).then_some(VorbisComment { comments })
 }
 
 fn parse_picture(body: &[u8]) -> Option<Picture> {
@@ -145,7 +145,7 @@ fn parse_picture(body: &[u8]) -> Option<Picture> {
 }
 
 /// Walks a cue sheet the way libFLAC's reader does, to tell whether its contents fit its
-/// length. The block itself is kept as raw bytes.
+/// length.
 fn cue_sheet_is_well_formed(body: &[u8]) -> bool {
     fn walk(body: &[u8]) -> Option<bool> {
         let mut b = Body { rest: body };
@@ -178,7 +178,6 @@ pub fn channel_mask(tags: &VorbisComment) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::format::BLOCK_PADDING;
 
     fn tag_block(vendor: &str, comments: &[&str], claimed: u32) -> Vec<u8> {
         let mut b = Vec::new();
@@ -198,8 +197,10 @@ mod tests {
         let Some(MetadataBlock::VorbisComment(vc)) = parse_block(BLOCK_VORBIS_COMMENT, &body) else {
             panic!("not parsed")
         };
-        assert_eq!(vc.vendor, "vendor");
         assert_eq!(vc.comments, ["TITLE=a", "Artist=b"]);
+        // What isn't UTF-8 is Latin-1.
+        let old = [&1u32.to_le_bytes()[..], b"v", &1u32.to_le_bytes(), &12u32.to_le_bytes(), b"ARTIST=Bj\xf6rk"].concat();
+        assert!(matches!(parse_block(BLOCK_VORBIS_COMMENT, &old), Some(MetadataBlock::VorbisComment(vc)) if vc.comments == ["ARTIST=Bj\u{f6}rk"]));
 
         // More comments claimed than present, ending on a boundary: accepted, as libFLAC does.
         let body = tag_block("v", &["A=1"], 10);
@@ -228,10 +229,7 @@ mod tests {
 
     #[test]
     fn channel_mask_forms() {
-        let with = |v: &str| VorbisComment {
-            vendor: String::new(),
-            comments: vec![format!("waveformatextensible_channel_mask={v}")],
-        };
+        let with = |v: &str| VorbisComment { comments: vec![format!("waveformatextensible_channel_mask={v}")] };
         assert_eq!(channel_mask(&with("0x003F")), Some(0x3f));
         assert_eq!(channel_mask(&with("0X60f")), Some(0x60f));
         assert_eq!(channel_mask(&with("13")), Some(0x13));
@@ -259,12 +257,8 @@ mod tests {
         assert!(parse_block(BLOCK_STREAMINFO, &[0; 33]).is_none());
         assert!(parse_block(BLOCK_STREAMINFO, &[0; 40]).is_some());
         assert!(parse_block(BLOCK_APPLICATION, &[1, 2, 3]).is_none());
-        assert!(matches!(
-            parse_block(BLOCK_APPLICATION, b"abcdxyz"),
-            Some(MetadataBlock::Application { id: [b'a', b'b', b'c', b'd'], data }) if data == b"xyz"
-        ));
-        assert!(matches!(parse_block(BLOCK_PADDING, &[0; 3]), Some(MetadataBlock::Other { block_type: 1, .. })));
-        assert!(matches!(parse_block(99, &[7]), Some(MetadataBlock::Other { block_type: 99, .. })));
+        assert_eq!(parse_block(BLOCK_APPLICATION, b"abcdxyz"), Some(MetadataBlock::Other));
+        assert_eq!(parse_block(99, &[7]), Some(MetadataBlock::Other));
     }
 
     #[test]
@@ -298,7 +292,7 @@ mod tests {
             body.push(indices);
             body.extend_from_slice(&vec![0; usize::from(indices) * 12]);
         }
-        assert!(matches!(parse_block(BLOCK_CUESHEET, &body), Some(MetadataBlock::CueSheet(raw)) if raw == body));
+        assert_eq!(parse_block(BLOCK_CUESHEET, &body), Some(MetadataBlock::Other));
         body.push(0);
         assert!(parse_block(BLOCK_CUESHEET, &body).is_none());
         let mut none = vec![0u8; 128 + 8 + 259];

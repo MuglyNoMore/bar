@@ -7,6 +7,7 @@
 //! DLNA renderer or phone that plays the file itself, can't be changed, and the button says so.
 
 use crate::engine::Cmd;
+use super::parts::{heading, label, plural};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use std::cell::RefCell;
@@ -129,10 +130,9 @@ impl Channels {
 
     fn message(&self, text: &str) {
         self.clear();
-        let l = gtk::Label::new(Some(text));
+        let l = label(text);
         l.set_wrap(true);
         l.set_max_width_chars(40);
-        l.set_xalign(0.0);
         self.body.append(&l);
     }
 
@@ -150,16 +150,12 @@ impl Channels {
         }
         self.clear();
         self.button.set_tooltip_text(Some(&format!("Volume per channel ({} channels)", ids.len())));
-        let title = gtk::Label::new(Some(&format!("Volume per channel: {} channel{}", ids.len(), if ids.len() == 1 { "" } else { "s" })));
-        title.set_xalign(0.0);
-        title.add_css_class("heading");
-        self.body.append(&title);
+        self.body.append(&heading(&format!("Volume per channel: {} channel{}", ids.len(), plural(ids.len()))));
         let grid = gtk::Grid::new();
         grid.set_row_spacing(6);
         grid.set_column_spacing(10);
         for (row, (id, db)) in list.into_iter().enumerate() {
-            let name = gtk::Label::new(Some(&channel_name(id)));
-            name.set_xalign(0.0);
+            let name = label(&channel_name(id));
             let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, MIN, MAX, 0.5);
             scale.set_width_request(260);
             scale.set_hexpand(true);

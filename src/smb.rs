@@ -144,6 +144,8 @@ impl Conn {
 pub struct File {
     conn: Option<Conn>,
     key: String,
+    /// The pool's as it was taken.
+    era: u32,
     fh: *mut c_void,
     size: u64,
     /// A call failed: the connection is not used again, not even to close the file.
@@ -156,6 +158,7 @@ impl File {
         let (server, share, inner) = split(path)?;
         let key = format!("{server}/{share}");
         let p = CString::new(inner)?;
+        let era = POOL.era();
         POOL.with_owned(&key, || Conn::open(server, share), |conn| {
             conn.clear_error();
             let fh = unsafe { smb2_open(conn.0, p.as_ptr(), libc::O_RDONLY) };
@@ -165,11 +168,11 @@ impl File {
             }
             let mut st = Stat::default();
             if unsafe { smb2_fstat(conn.0, fh, &mut st) } != 0 {
-                let e = conn.failure(anyhow!("open {path}: {}", conn.error()));
-                unsafe { smb2_close(conn.0, fh) };
-                return Err((conn, e));
+                // The connection ends, and the file is closed with it.
+                let e = anyhow!("open {path}: {}", conn.error());
+                return Err((conn, Failure::Lost(e)));
             }
-            Ok(File { conn: Some(conn), key: key.clone(), fh, size: st.size, broken: false })
+            Ok(File { conn: Some(conn), key: key.clone(), era, fh, size: st.size, broken: false })
         })
     }
 
@@ -205,8 +208,14 @@ impl crate::vfs::Source for File {
 impl Drop for File {
     fn drop(&mut self) {
         let Some(conn) = self.conn.take() else { return };
-        if !self.broken && unsafe { smb2_close(conn.0, self.fh) } >= 0 {
-            POOL.give(&self.key, conn);
+        if self.broken {
+            return;
+        }
+        if unsafe { smb2_close(conn.0, self.fh) } >= 0 {
+            POOL.give(&self.key, conn, self.era);
+        } else {
+            // libsmb2 6.0.0 has then freed what a request in its queue still points to, and ending the connection would use it.
+            std::mem::forget(conn);
         }
     }
 }

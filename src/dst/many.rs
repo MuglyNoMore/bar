@@ -27,6 +27,8 @@ const GROUP: usize = 8;
 /// Map the 16-bit lanes to the two vectors of 64-bit numbers. With four
 /// active lanes only the first vector is used. With eight, interleaving
 /// the pairs saves a shuffle when narrowing the comparison results.
+/// In place even without LTO, as this is asked for every bit.
+#[inline(always)]
 const fn order(n: usize) -> [[usize; 4]; 2] {
     if n == 4 { [[0, 1, 2, 3], [4, 5, 6, 7]] } else { [[0, 1, 4, 5], [2, 3, 6, 7]] }
 }
@@ -35,14 +37,16 @@ const TOP: u32 = 62;
 
 /// For mono the next prediction immediately needs the bit just decoded. Keeping
 /// the two halves separate is faster there, even when AVX-512 is available.
+#[inline(always)]
 const fn full_width(wide: bool, channels: usize, lanes: usize) -> bool {
     wide && channels > 1 && lanes == LANES
 }
 
 /// What four bits, the newest lowest, add to the predictions from the next bit's on. Each row is
-/// four cache lines: those of eight frames are more than a first-level cache holds.
+/// four cache lines: those of eight frames are more than a first-level cache holds. No row goes over
+/// the end of a page, as a load across one takes a Broadwell some thirty cycles more.
 #[derive(Clone)]
-#[repr(C, align(64))]
+#[repr(C, align(4096))]
 struct Rows([[i16; LAGS]; 16]);
 
 impl Rows {
@@ -59,13 +63,14 @@ impl Rows {
 }
 
 /// What the loop works on, by channel and lane.
-#[repr(C, align(64))]
+#[repr(C, align(256))]
 struct Work {
+    /// Predictions from the groups before the last. The first eight are due now. No lane's go over
+    /// the end of a page: see `Rows`.
+    sums: [[[i16; LAGS]; LANES]; MAX_CHANNELS],
     /// The probability tables in use, shifted up by 24. One extra entry lets
     /// `from_four!` read eight bytes even at the last index.
     p: [[[u32; AC_HISMAX + 1]; LANES]; MAX_CHANNELS],
-    /// Predictions from the groups before the last. The first eight are due now.
-    sums: [[[i16; LAGS]; LANES]; MAX_CHANNELS],
     /// `[channel][distance]`: the coefficients for the bits up to seven back.
     near: [[[i16; LANES]; GROUP]; MAX_CHANNELS],
     rows: [[*const Rows; LANES]; MAX_CHANNELS],

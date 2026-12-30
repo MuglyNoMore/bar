@@ -1,83 +1,50 @@
-//! DVD-Audio ISO reader: ISO 9660 lookup of AUDIO_TS, ATS title tables, and extraction of
-//! MLP access units / LPCM from the AOB program stream.
+//! DVD-Audio ISO reader: the ATS title tables in AUDIO_TS, and extraction of MLP access units / LPCM
+//! from the AOB program stream.
 
+use crate::dvd::{be16, be32, extents, packets, place, pts, Entry, Lately, Lpcm, Sectors, SECTOR};
 use anyhow::{anyhow, bail, Result};
-use std::collections::VecDeque;
-use crate::vfs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
+use std::sync::Arc;
 
-const SECTOR: usize = 2048;
 const MLP_SYNC: [u8; 4] = [0xf8, 0x72, 0x6f, 0xbb];
 
-pub(crate) fn be16(d: &[u8], o: usize) -> usize {
-    u16::from_be_bytes([d[o], d[o + 1]]) as usize
-}
-pub(crate) fn be32(d: &[u8], o: usize) -> u32 {
-    u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
-}
-pub(crate) fn le32(d: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
-}
-
-pub(crate) fn read_at(f: &mut File, lsn: u64, sectors: usize) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; sectors * SECTOR];
-    f.seek(SeekFrom::Start(lsn * SECTOR as u64))?;
-    f.read_exact(&mut buf)?;
-    Ok(buf)
+/// What a track's sound is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Format {
+    pub mlp: bool,
+    pub rate: u32,
+    pub bits: u8,
+    pub assignment: u8,
 }
 
-/// The ISO 9660 volume descriptor of an image.
-pub(crate) fn volume(f: &mut File, path: &str) -> Result<Vec<u8>> {
-    let size = f.len()?;
-    if size >= 17 * SECTOR as u64 {
-        let pvd = read_at(f, 16, 1)?;
-        if &pvd[1..6] == b"CD001" {
-            return Ok(pvd);
-        }
+impl Format {
+    pub fn channels(&self) -> u16 {
+        channel_order(self.assignment).len() as u16
     }
-    if blank(f, size)? {
-        bail!("{path}: the file is empty{}", if size > 0 { " (it holds only zeros, as after a download or copy that failed)" } else { "" });
-    }
-    bail!("{path}: no ISO 9660 filesystem")
-}
 
-/// Are there only zeros in a file, by samples from all over it?
-fn blank(f: &mut File, size: u64) -> Result<bool> {
-    const SAMPLES: u64 = 64;
-    let mut buf = Vec::new();
-    for i in 0..SAMPLES {
-        f.seek(SeekFrom::Start((size as u128 * i as u128 / SAMPLES as u128) as u64))?;
-        buf.clear();
-        f.by_ref().take(SECTOR as u64).read_to_end(&mut buf)?;
-        if buf.iter().any(|&b| b != 0) {
-            return Ok(false);
-        }
+    /// As a packet of the track says it. None where this one doesn't, or it is of a kind that isn't handled.
+    fn of(p: &Packet) -> Option<Self> {
+        let (bits, rate, assignment) = if p.mlp {
+            let sync = p.data.windows(4).position(|w| w == MLP_SYNC)?;
+            let i = p.data.get(sync + 4..sync + 8)?;
+            (i[0], i[1], i[3])
+        } else {
+            let h = p.header.get(..7)?;
+            // Group 2 at a different depth or rate than group 1 is not handled.
+            let same = |v: u8| v & 0x0f == 0x0f || v & 0x0f == v >> 4;
+            if group1_channels(h[6] & 0x1f) < channel_order(h[6] & 0x1f).len() && !(same(h[3]) && same(h[4])) {
+                return None;
+            }
+            (h[3], h[4], h[6])
+        };
+        let f = Format { mlp: p.mlp, rate: rate_of(rate >> 4), bits: 16 + 4 * (bits >> 4).min(2), assignment: assignment & 0x1f };
+        (f.rate != 0).then_some(f)
     }
-    Ok(true)
-}
 
-/// ISO 9660 directory listing: upper-cased name -> (extent, size, is_dir).
-pub(crate) fn list_dir(f: &mut File, extent: u32, size: u32) -> Result<Vec<(String, u32, u32, bool)>> {
-    let d = read_at(f, extent as u64, (size as usize).div_ceil(SECTOR).clamp(1, 64))?;
-    let (mut o, mut out) = (0, Vec::new());
-    while o + 34 <= d.len() {
-        let len = d[o] as usize;
-        if len == 0 {
-            o = (o / SECTOR + 1) * SECTOR;
-            continue;
-        }
-        let nlen = d[o + 32] as usize;
-        if o + 33 + nlen > d.len() {
-            break;
-        }
-        let name: String = d[o + 33..o + 33 + nlen].iter().map(|b| *b as char).collect();
-        let name = name.split(';').next().unwrap_or("").trim_end_matches('.').to_ascii_uppercase();
-        if nlen > 1 || d[o + 33] > 1 {
-            out.push((name, le32(&d, o + 2), le32(&d, o + 10), d[o + 25] & 2 != 0));
-        }
-        o += len;
+    fn lpcm(&self) -> Lpcm {
+        let (channels, first) = (channel_order(self.assignment).len(), group1_channels(self.assignment));
+        Lpcm::new(self.bits, 2, first, channels - first)
     }
-    Ok(out)
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +54,9 @@ pub struct DvdaTrack {
     /// Sector range relative to the start of the title set's AOB data.
     pub first_sector: u32,
     pub last_sector: u32,
+    pub format: Format,
+    /// The number its format has on the disc.
+    number: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -94,12 +64,17 @@ pub struct Title {
     pub titleset: u32,
     pub title: u32,
     pub tracks: Vec<DvdaTrack>,
-    pub mlp: bool,
-    pub rate: u32,
-    pub bits: u8,
-    pub assignment: u8,
-    /// AOB files of the title set as (absolute start sector, sector count).
+    /// The first track's format. Others may have another, as with a stereo track after those in 5.1.
+    pub sound: Format,
+    /// The title set's AOB files as (absolute start sector, sector count).
     extents: Vec<(u64, u32)>,
+}
+
+#[derive(Debug)]
+pub struct Disc {
+    pub titles: Vec<Title>,
+    /// What there is besides but can't be read, and why.
+    pub left_out: Vec<String>,
 }
 
 /// Stream channel order per DVD-Audio channel assignment, as FFmpeg AVChannel ids
@@ -153,64 +128,86 @@ fn rate_of(code: u8) -> u32 {
 }
 
 impl Title {
-    pub fn channels(&self) -> u16 {
-        channel_order(self.assignment).len() as u16
-    }
     pub fn duration(&self) -> f64 {
         self.tracks.iter().map(|t| t.pts_len as f64).sum::<f64>() / 90000.0
     }
-    fn total_sectors(&self) -> u32 {
-        self.extents.iter().map(|e| e.1).sum()
-    }
-    fn locate(&self, mut rel: u32) -> Option<u64> {
-        for (start, count) in &self.extents {
-            if rel < *count {
-                return Some(start + rel as u64);
-            }
-            rel -= count;
+
+    /// The title's format, for ISO Track Loading.
+    pub fn format(&self) -> crate::isoformat::Format {
+        let order = channel_order(self.sound.assignment);
+        let lfe = order.iter().filter(|c| **c == 3).count() as u8;
+        crate::isoformat::Format {
+            codec: if self.sound.mlp { "MLP" } else { "PCM" }.to_string(),
+            bits: self.sound.bits,
+            rate: self.sound.rate,
+            main: order.len() as u8 - lfe,
+            lfe,
         }
-        None
     }
+
+    /// Learn the tracks' formats from the first packet of sound. Tracks whose format has the same number have the
+    /// same one, so only one of them is read. Says whether any has a format that is known, and what couldn't be read.
+    fn listen(&mut self, src: &mut Sectors) -> (bool, Option<anyhow::Error>) {
+        let mut known = [None; 8];
+        let mut failed = None;
+        for t in &self.tracks {
+            let known = &mut known[t.number as usize];
+            if known.is_none() {
+                match format_at(src, &self.extents, t) {
+                    Ok(f) => *known = f,
+                    Err(e) => failed = failed.or(Some(e)),
+                }
+            }
+        }
+        let Some(own) = self.tracks.iter().find_map(|t| known[t.number as usize]) else { return (false, failed) };
+        self.sound = own;
+        for t in &mut self.tracks {
+            t.format = known[t.number as usize].unwrap_or(own);
+        }
+        (true, failed)
+    }
+}
+
+/// The format of the first packet of sound near a track's start that tells it.
+fn format_at(src: &mut Sectors, extents: &[(u64, u32)], t: &DvdaTrack) -> Result<Option<Format>> {
+    for rel in t.first_sector..=t.last_sector.min(t.first_sector.saturating_add(63)) {
+        let Some((lsn, left)) = place(extents, rel) else { break };
+        let Some(p) = parse_pack(src.get(lsn, left)?) else { continue };
+        p.is_clear()?;
+        if let Some(f) = Format::of(&p) {
+            return Ok(Some(f));
+        }
+    }
+    Ok(None)
 }
 
 /// One private-stream-1 audio packet from a 2048-byte pack.
 struct Packet<'a> {
     mlp: bool,
-    pts: Option<u64>,
+    scrambled: bool,
+    pts: Option<i64>,
     /// Sub-header bytes (after the length byte) and the audio payload.
     header: &'a [u8],
     data: &'a [u8],
 }
 
-fn parse_pack(s: &[u8]) -> Option<Packet<'_>> {
-    if s.len() < SECTOR || s[..4] != [0, 0, 1, 0xba] {
-        return None;
-    }
-    let mut i = 14 + (s[13] & 7) as usize;
-    while i + 9 < SECTOR && s[i..i + 3] == [0, 0, 1] {
-        let (sid, len) = (s[i + 3], be16(s, i + 4));
-        let end = (i + 6 + len).min(SECTOR);
-        if sid == 0xbd {
-            let p = i + 9 + s[i + 8] as usize;
-            if p + 4 <= end && (s[p] == 0xa0 || s[p] == 0xa1) {
-                let hl = s[p + 3] as usize;
-                if p + 4 + hl <= end {
-                    // The PTS is read only when its five bytes lie inside the packet.
-                    let pts = (s[i + 7] & 0x80 != 0 && i + 14 <= end).then(|| {
-                        let b = &s[i + 9..i + 14];
-                        ((b[0] as u64 >> 1) & 7) << 30
-                            | (b[1] as u64) << 22
-                            | (b[2] as u64 >> 1) << 15
-                            | (b[3] as u64) << 7
-                            | b[4] as u64 >> 1
-                    });
-                    return Some(Packet { mlp: s[p] == 0xa1, pts, header: &s[p + 4..p + 4 + hl], data: &s[p + 4 + hl..end] });
-                }
-            }
+impl Packet<'_> {
+    /// An error where the sound is encrypted. A pack's first 128 bytes, with all its headers, never are.
+    fn is_clear(&self) -> Result<()> {
+        if self.scrambled {
+            bail!("the disc is copy-protected (CPPM), and barfoo doesn't decrypt DVDs");
         }
-        i = end;
+        Ok(())
     }
-    None
+}
+
+fn parse_pack(s: &[u8]) -> Option<Packet<'_>> {
+    packets(s).filter(|p| p.0 == 0xbd).find_map(|(_, p)| {
+        let at = 9 + *p.get(8)? as usize;
+        let head = p.get(at..at + 4).filter(|h| h[0] == 0xa0 || h[0] == 0xa1)?;
+        let (header, data) = p[at + 4..].split_at_checked(head[3] as usize)?;
+        Some(Packet { mlp: head[0] == 0xa1, scrambled: p[6] >> 4 & 3 != 0, pts: pts(p), header, data })
+    })
 }
 
 /// Most sectors of AUDIO_TS.IFO read (1 MiB): far more than a real one holds, so a real one
@@ -218,135 +215,115 @@ fn parse_pack(s: &[u8]) -> Option<Packet<'_>> {
 /// can't ask for gigabytes.
 const AUDIO_TS_IFO_SECTORS: usize = 512;
 
-/// The image, opened, and what its AUDIO_TS folder holds.
-fn audio_ts(path: &str) -> Result<(File, Vec<(String, u32, u32, bool)>)> {
-    let mut f = File::open(path)?;
-    let pvd = volume(&mut f, path)?;
-    let root = list_dir(&mut f, le32(&pvd, 158), le32(&pvd, 166))?;
-    let (_, ext, size, _) = root
-        .iter()
-        .find(|e| e.0 == "AUDIO_TS" && e.3)
-        .ok_or_else(|| anyhow!("{path}: not a DVD-Audio image (no AUDIO_TS)"))?;
-    let files = list_dir(&mut f, *ext, *size)?;
-    Ok((f, files))
+fn audio_ts(path: &str, src: &mut Sectors, root: &[Entry]) -> Result<Vec<Entry>> {
+    src.files(root, "AUDIO_TS")?.ok_or_else(|| anyhow!("{path}: not a DVD-Audio image (no AUDIO_TS)"))
 }
 
 /// The contents of AUDIO_TS/AUDIO_TS.IFO: identifies the disc for its metabase file.
 pub fn audio_ts_ifo(path: &str) -> Result<Vec<u8>> {
-    let (mut f, files) = audio_ts(path)?;
-    let ifo = files.iter().find(|e| e.0 == "AUDIO_TS.IFO").ok_or_else(|| anyhow!("{path}: no AUDIO_TS.IFO"))?;
-    let mut d = read_at(&mut f, ifo.1 as u64, (ifo.2 as usize).div_ceil(SECTOR).clamp(1, AUDIO_TS_IFO_SECTORS))?;
-    d.truncate(ifo.2 as usize);
-    Ok(d)
+    let mut src = Sectors::open(path)?;
+    let root = src.root(path)?;
+    let files = audio_ts(path, &mut src, &root)?;
+    src.table(&files, "AUDIO_TS", b"DVDAUDIO-AMG", AUDIO_TS_IFO_SECTORS)?.ok_or_else(|| anyhow!("{path}: no AUDIO_TS.IFO"))
 }
 
-/// All titles that have audio in AOB files.
-pub fn open_disc(path: &str) -> Result<Vec<Title>> {
-    let (mut f, files) = audio_ts(path)?;
-    let mut titles = Vec::new();
-    for ts in 1..=99u32 {
-        let Some(ifo) = files.iter().find(|e| e.0 == format!("ATS_{ts:02}_0.IFO")) else { break };
-        let extents: Vec<(u64, u32)> = (1..=9)
-            .filter_map(|n| files.iter().find(|e| e.0 == format!("ATS_{ts:02}_{n}.AOB")))
-            .map(|e| (e.1 as u64, e.2.div_ceil(SECTOR as u32)))
-            .collect();
+static DISCS: Lately<Arc<Disc>> = Lately::new();
+
+/// The disc's titles that have audio in AOB files: an error where there are none.
+pub fn open_disc(path: &str) -> Result<Arc<Disc>> {
+    let disc = DISCS.get(path, path, || {
+        let mut src = Sectors::open(path)?;
+        let root = src.root(path)?;
+        read_disc(path, &mut src, &root)
+    })?;
+    if disc.titles.is_empty() {
+        bail!("{path}: {}", disc.left_out.first().map_or("no playable DVD-Audio titles", |s| s));
+    }
+    Ok(disc)
+}
+
+/// The same for an image that is open already, and also where there are none.
+pub(crate) fn disc_of(path: &str, src: &mut Sectors, root: &[Entry]) -> Result<Arc<Disc>> {
+    DISCS.get(path, path, || read_disc(path, src, root))
+}
+
+/// The disc, and whether that is all of it.
+fn read_disc(path: &str, src: &mut Sectors, root: &[Entry]) -> Result<(Arc<Disc>, bool)> {
+    let files = audio_ts(path, src, root)?;
+    let mut disc = Disc { titles: Vec::new(), left_out: Vec::new() };
+    for set in 1..=99u32 {
+        let extents = extents(&files, &format!("ATS_{set:02}_"), "AOB");
         if extents.is_empty() {
-            continue; // title set that points into VIDEO_TS
+            continue; // none, or a title set that points into VIDEO_TS
         }
-        let d = read_at(&mut f, ifo.1 as u64, (ifo.2 as usize).div_ceil(SECTOR).clamp(2, 64))?;
-        if &d[..12] != b"DVDAUDIO-ATS" {
+        let d = match src.table(&files, &format!("ATS_{set:02}_0"), ATS, 64) {
+            Ok(Some(d)) => d,
+            Ok(None) => continue,
+            Err(e) => {
+                disc.left_out.push(format!("title set {set} can't be read: {e:#}"));
+                continue;
+            }
+        };
+        for mut title in titles_of(set, &d, &extents) {
+            let (known, failed) = title.listen(src);
+            if let Some(e) = failed {
+                let what = if known { "part of title" } else { "title" };
+                disc.left_out.push(format!("{what} {set}.{} can't be read: {e:#}", title.title));
+            }
+            if known {
+                disc.titles.push(title);
+            }
+        }
+    }
+    let whole = disc.left_out.is_empty();
+    Ok((Arc::new(disc), whole))
+}
+
+/// What a title set's IFO begins with.
+const ATS: &[u8] = b"DVDAUDIO-ATS";
+
+/// The titles in a title set's IFO file, their formats not known yet.
+fn titles_of(titleset: u32, ifo: &[u8], extents: &[(u64, u32)]) -> Vec<Title> {
+    let mut titles = Vec::new();
+    if !ifo.starts_with(ATS) || ifo.len() < SECTOR + 16 {
+        return titles;
+    }
+    let sound = Format { mlp: false, rate: 0, bits: 0, assignment: 0 };
+    let t = &ifo[SECTOR..];
+    // The title count is trusted only as far as its search pointers fit in what was read. A set has up to 99 titles, and a title 99 tracks.
+    for n in 0..be16(t, 0).min((t.len() - 8) / 8).min(99) {
+        let off = be32(t, 8 + 8 * n + 4) as usize;
+        if off > t.len() - 16 {
             continue;
         }
-        let t = &d[SECTOR..];
-        // The title count is trusted only as far as its search pointers fit in what was read.
-        for n in 0..be16(t, 0).min((t.len() - 8) / 8) {
-            let off = be32(t, 8 + 8 * n + 4) as usize;
-            if off + 16 > t.len() {
+        let r = &t[off..];
+        let (ntracks, nidx, so) = (r[2] as usize, r[3] as usize, be16(r, 12));
+        if ntracks == 0 || ntracks > 99 || 16 + 20 * ntracks > r.len() || so + 12 * nidx > r.len() {
+            continue;
+        }
+        let idx = |i: usize| (be32(r, so + 12 * i + 4), be32(r, so + 12 * i + 8));
+        let first_idx: Vec<usize> = (0..ntracks).map(|j| (r[16 + 20 * j + 4] as usize).max(1) - 1).collect();
+        let mut tracks = Vec::new();
+        for j in 0..ntracks {
+            let last = if j + 1 < ntracks { first_idx[j + 1].max(1) - 1 } else { nidx.max(1) - 1 };
+            if first_idx[j] >= nidx || last >= nidx {
                 continue;
             }
-            let r = &t[off..];
-            let (ntracks, nidx, so) = (r[2] as usize, r[3] as usize, be16(r, 12));
-            if ntracks == 0 || 16 + 20 * ntracks > r.len() || so + 12 * nidx > r.len() {
-                continue;
-            }
-            let idx = |i: usize| (be32(r, so + 12 * i + 4), be32(r, so + 12 * i + 8));
-            let first_idx: Vec<usize> = (0..ntracks).map(|j| (r[16 + 20 * j + 4] as usize).max(1) - 1).collect();
-            let mut tracks = Vec::new();
-            for j in 0..ntracks {
-                let last = if j + 1 < ntracks { first_idx[j + 1].max(1) - 1 } else { nidx.max(1) - 1 };
-                if first_idx[j] >= nidx || last >= nidx {
-                    continue;
-                }
-                let e = 16 + 20 * j;
-                tracks.push(DvdaTrack {
-                    first_pts: be32(r, e + 6),
-                    pts_len: be32(r, e + 10),
-                    first_sector: idx(first_idx[j]).0,
-                    last_sector: idx(last).1,
-                });
-            }
-            if tracks.is_empty() {
-                continue;
-            }
-            let mut title =
-                Title { titleset: ts, title: n as u32 + 1, tracks, mlp: false, rate: 0, bits: 0, assignment: 0, extents: extents.clone() };
-            // Stream parameters come from the first audio packet of the title.
-            let first = title.tracks[0].first_sector;
-            for rel in first..first.saturating_add(64).min(title.total_sectors()) {
-                let Some(lsn) = title.locate(rel) else { break };
-                let s = read_at(&mut f, lsn, 1)?;
-                let Some(p) = parse_pack(&s) else { continue };
-                let info: Option<[u8; 4]> = if p.mlp {
-                    p.data
-                        .windows(4)
-                        .position(|w| w == MLP_SYNC)
-                        .and_then(|i| p.data.get(i + 4..i + 8))
-                        .map(|i| [i[0], i[1], i[2], i[3]])
-                } else if p.header.len() >= 7 {
-                    // Group 2 at a different depth or rate than group 1 is not handled.
-                    let (bits, rates) = (p.header[3], p.header[4]);
-                    let same = |v: u8| v & 0x0f == 0x0f || v & 0x0f == v >> 4;
-                    if group1_channels(p.header[6] & 0x1f) < channel_order(p.header[6] & 0x1f).len()
-                        && !(same(bits) && same(rates))
-                    {
-                        break;
-                    }
-                    Some([bits, rates, 0, p.header[6]])
-                } else {
-                    None
-                };
-                if let Some(i) = info {
-                    title.mlp = p.mlp;
-                    title.bits = 16 + 4 * (i[0] >> 4).min(2);
-                    title.rate = rate_of(i[1] >> 4);
-                    title.assignment = i[3] & 0x1f;
-                    break;
-                }
-            }
-            if title.rate != 0 {
-                titles.push(title);
-            }
+            let e = 16 + 20 * j;
+            tracks.push(DvdaTrack {
+                first_pts: be32(r, e + 6),
+                pts_len: be32(r, e + 10),
+                first_sector: idx(first_idx[j]).0,
+                last_sector: idx(last).1,
+                format: sound,
+                number: r[e] >> 3 & 7,
+            });
+        }
+        if !tracks.is_empty() {
+            titles.push(Title { titleset, title: n as u32 + 1, tracks, sound, extents: extents.to_vec() });
         }
     }
-    if titles.is_empty() {
-        bail!("{path}: no playable DVD-Audio titles");
-    }
-    Ok(titles)
-}
-
-impl Title {
-    /// The title's format, for ISO Track Loading.
-    pub fn format(&self) -> crate::isoformat::Format {
-        let order = channel_order(self.assignment);
-        let lfe = order.iter().filter(|c| **c == 3).count() as u8;
-        crate::isoformat::Format {
-            codec: if self.mlp { "MLP" } else { "PCM" }.to_string(),
-            bits: self.bits,
-            rate: self.rate,
-            main: order.len() as u8 - lfe,
-            lfe,
-        }
-    }
+    titles
 }
 
 /// Offset in a packet's payload of the first MLP access unit that starts there.
@@ -362,36 +339,52 @@ fn first_unit(p: &Packet) -> Option<usize> {
 /// earlier sync and the units before the track are flagged for the caller to discard.
 enum Lead {
     None,
-    /// Collecting units before sector `target`; `left` counts bytes still belonging to them.
-    Pre { target: u32, units: Vec<Vec<u8>>, left: Option<usize> },
+    /// Reading units that begin before sector `target`: where in `buf` the last sync point is, and how many units there are from
+    /// there on. `left` counts bytes still belonging to them, once that is known.
+    Pre { target: u32, sync: Option<usize>, count: usize, left: Option<usize> },
 }
 
-/// Yields decoder packets for one track: MLP access units, or LPCM repacked as plain
-/// big-endian interleaved samples (16-bit, or 24-bit for 20/24-bit sources).
+/// Yields what is in one track: MLP access units, or the samples of LPCM.
 pub struct Reader {
-    file: File,
-    title: Title,
+    src: Sectors,
+    extents: Vec<(u64, u32)>,
     first: u32,
     last: u32,
     next: u32,
-    /// Sectors of the image read ahead, and the first one's number.
-    ahead: Vec<u8>,
-    ahead_lsn: u64,
+    pub format: Format,
+    /// What unpacks LPCM, and what its packets say of their format.
+    lpcm: Option<(Lpcm, [u8; 3])>,
+    /// MLP: what was read of the stream, given out up to `at`. LPCM: the beginning of a group of samples.
     buf: Vec<u8>,
+    at: usize,
     synced: bool,
     lead: Lead,
-    out: VecDeque<Vec<u8>>,
+    /// The next access unit's place in `buf`, or the next samples, when they were read already.
+    ready: Option<Range<usize>>,
+    samples: Vec<i32>,
+    /// What went wrong after `samples`.
+    failed: Option<anyhow::Error>,
     done: bool,
     /// Leading MLP units that precede the track; their decoded audio must be dropped.
     pub pre_units: usize,
     /// PTS of the packet where reading (re)started.
-    pub start_pts: Option<u64>,
+    pub start_pts: Option<i64>,
+    /// LPCM: how much sound comes before what that PTS is of, the first audio frame to begin in the packet, in 1/90000 s.
+    before: f64,
     /// The PTS the track starts at, and how many of its seconds a second of the PTS is; found out
     /// at the first seek.
     clock: Option<(f64, f64)>,
 }
 
-const LEAD_SECTORS: u32 = 48;
+/// Sectors before a track in which a sync point is looked for. At the highest rate, 9.6 Mbit/s, 128 units of a 1200th of a second
+/// take 64, and more where large ones were sent ahead.
+const LEAD_SECTORS: u32 = 128;
+
+/// More sectors than an access unit of MLP takes, which has 8190 bytes at most.
+const LONGEST: u32 = 8;
+
+/// Frames of LPCM given out at a time, or a few more.
+const AT_ONCE: usize = 1024;
 
 /// The PTS a track of `length` seconds starts at, and how many of its seconds a second of the PTS
 /// is (0 where the times hardly move and mean nothing), from the PTS `told` for its start, that of its first packet and that
@@ -409,36 +402,42 @@ fn clock_of(told: f64, from: f64, to: f64, share: f64, length: f64) -> (f64, f64
     (told, 1.0)
 }
 
-/// Sectors read from the image at a time.
-const AHEAD_SECTORS: u64 = 32;
-
 impl Reader {
     pub fn new(path: &str, title: &Title, track: usize) -> Result<Self> {
         let t = title.tracks.get(track).ok_or_else(|| anyhow!("track missing"))?;
-        let last = t.last_sector.min(title.total_sectors().saturating_sub(1));
+        let total = title.extents.iter().fold(0u32, |n, e| n.saturating_add(e.1));
+        let last = t.last_sector.min(total.saturating_sub(1));
         // A track that starts past the AOB sectors there are (an AOB file missing from the rip)
         // or past its own last sector (a damaged sector pointer) has no audio to read.
         if t.first_sector > last {
             bail!("{path}: the audio of title set {} title {} track {} is missing", title.titleset, title.title, track + 1);
         }
         let mut r = Reader {
-            file: File::open(path)?,
-            title: title.clone(),
+            src: Sectors::open(path)?,
+            extents: title.extents.clone(),
             first: t.first_sector,
             last,
             next: t.first_sector,
-            ahead: Vec::new(),
-            ahead_lsn: 0,
+            format: t.format,
+            lpcm: None,
             buf: Vec::new(),
+            at: 0,
             synced: false,
             lead: Lead::None,
-            out: VecDeque::new(),
+            ready: None,
+            samples: Vec::new(),
+            failed: None,
             done: false,
             pre_units: 0,
             start_pts: None,
+            before: 0.0,
             clock: None,
         };
         r.jump(0.0)?;
+        if !t.format.mlp {
+            // The track's own packets have the last word on its format.
+            r.prime()?;
+        }
         Ok(r)
     }
 
@@ -446,194 +445,155 @@ impl Reader {
     pub fn jump(&mut self, fraction: f64) -> Result<()> {
         let span = (self.last - self.first) as f64;
         self.next = self.first + (span * fraction.clamp(0.0, 1.0)) as u32;
-        self.buf.clear();
-        self.out.clear();
-        self.synced = false;
+        self.restart();
+        self.ready = None;
+        self.samples.clear();
+        self.failed = None;
         self.done = false;
-        self.start_pts = None;
+        (self.start_pts, self.before) = (None, 0.0);
         self.pre_units = 0;
-        self.lead = Lead::None;
-        if self.title.mlp && self.next == self.first && self.first > 0 {
+        if self.format.mlp && self.next == self.first && self.first > 0 {
             // Does the track open on a sync point? If not, lead in from an earlier one.
-            let on_sync = self.sector(self.first)?.is_some_and(|s| {
-                parse_pack(&s).is_some_and(|p| {
-                    first_unit(&p).is_some_and(|o| p.data.get(o + 4..o + 8) == Some(&MLP_SYNC[..]))
-                })
-            });
+            let from = self.first.saturating_sub(LEAD_SECTORS);
+            if let Some((lsn, left)) = place(&self.extents, from) {
+                self.src.prepare(lsn, left.min(2 * LEAD_SECTORS as u64) as usize);
+            }
+            let Some((lsn, left)) = place(&self.extents, self.first) else { return Ok(()) };
+            let on_sync = parse_pack(self.src.get(lsn, left)?)
+                .is_some_and(|p| first_unit(&p).is_some_and(|o| p.data.get(o + 4..o + 8) == Some(&MLP_SYNC[..])));
             if !on_sync {
-                self.next = self.first.saturating_sub(LEAD_SECTORS);
-                self.lead = Lead::Pre { target: self.first, units: Vec::new(), left: None };
+                self.next = from;
+                self.lead = Lead::Pre { target: self.first, sync: None, count: 0, left: None };
             }
         }
         Ok(())
     }
 
-    fn sector(&mut self, rel: u32) -> Result<Option<Vec<u8>>> {
-        let Some(lsn) = self.title.locate(rel) else { return Ok(None) };
-        let held = |ahead: &[u8], first: u64| -> Option<Vec<u8>> {
-            let from = usize::try_from(lsn.checked_sub(first)?).ok()?.checked_mul(SECTOR)?;
-            ahead.get(from..from.checked_add(SECTOR)?).map(<[u8]>::to_vec)
-        };
-        if let Some(s) = held(&self.ahead, self.ahead_lsn) {
-            return Ok(Some(s));
-        }
-        self.ahead.clear();
-        self.ahead_lsn = lsn;
-        self.file.seek(SeekFrom::Start(lsn * SECTOR as u64))?;
-        // An error may belong to a later sector (a bad spot, the end of the image), and what was
-        // read before it still counts: only a sector that wasn't got is read alone, and fails.
-        let _ = (&mut self.file).take(AHEAD_SECTORS * SECTOR as u64).read_to_end(&mut self.ahead);
-        match held(&self.ahead, lsn) {
-            Some(s) => Ok(Some(s)),
-            None => Ok(Some(read_at(&mut self.file, lsn, 1)?)),
-        }
+    /// Begin the stream anew with the next packet.
+    fn restart(&mut self) {
+        self.buf.clear();
+        self.at = 0;
+        self.synced = false;
+        self.lead = Lead::None;
     }
 
-    fn take_units(&mut self, limit: usize) {
-        let mut taken = 0;
+    /// The next whole access unit of what was read.
+    fn cut(&mut self) -> Option<Range<usize>> {
         loop {
-            if let Lead::Pre { units, left: Some(0), .. } = &mut self.lead {
-                self.pre_units = units.len();
-                self.out.extend(units.drain(..));
+            if let Lead::Pre { sync, count, left: Some(0), .. } = self.lead {
+                self.pre_units = count;
+                self.at = sync.unwrap_or(self.at);
                 self.lead = Lead::None;
             }
-            if self.buf.len() < 4 || taken >= limit {
-                return;
+            let rest = &self.buf[self.at..];
+            let len = (((*rest.first()? & 0x0f) as usize) << 8 | *rest.get(1)? as usize) * 2;
+            if rest.len() < 4 {
+                return None;
             }
-            let len = (((self.buf[0] & 0x0f) as usize) << 8 | self.buf[1] as usize) * 2;
-            let misaligned = matches!(&self.lead, Lead::Pre { left: Some(l), .. } if len > *l);
-            if len < 4 || misaligned {
+            if len < 4 || matches!(self.lead, Lead::Pre { left: Some(l), .. } if len > l) {
                 // Lost the unit chain: start again from the track's own first sector.
-                self.buf.clear();
-                self.synced = false;
                 if let Lead::Pre { target, .. } = self.lead {
                     self.next = target;
                     self.start_pts = None;
                 }
-                self.lead = Lead::None;
-                return;
+                self.restart();
+                return None;
             }
-            if self.buf.len() < len {
-                return;
+            if rest.len() < len {
+                return None;
             }
-            let unit: Vec<u8> = self.buf.drain(..len).collect();
+            let on_sync = rest[..len].get(4..8) == Some(&MLP_SYNC[..]);
+            let unit = self.at..self.at + len;
+            self.at += len;
             match &mut self.lead {
-                Lead::Pre { units, left, .. } => {
-                    if unit.get(4..8) == Some(&MLP_SYNC[..]) {
-                        units.clear();
-                        units.push(unit);
-                    } else if !units.is_empty() {
-                        units.push(unit);
+                Lead::Pre { sync, count, left, .. } => {
+                    if on_sync {
+                        (*sync, *count) = (Some(unit.start), 0);
                     }
+                    *count += sync.is_some() as usize;
                     if let Some(l) = left {
                         *l -= len;
                     }
                 }
-                Lead::None => {
-                    self.out.push_back(unit);
-                    taken += 1;
-                }
+                Lead::None => return Some(unit),
             }
         }
     }
 
-    fn feed(&mut self, sector: u32, s: &[u8], tail: bool) {
-        let Some(p) = parse_pack(s) else { return };
-        if p.mlp != self.title.mlp {
-            return;
-        }
-        if self.start_pts.is_none() && !matches!(self.lead, Lead::Pre { .. }) {
-            self.start_pts = p.pts;
-        }
-        if p.mlp {
-            if let Lead::Pre { target, left, .. } = &mut self.lead {
-                if *target == sector {
-                    match (self.synced, first_unit(&p)) {
-                        (true, Some(o)) => *left = Some(self.buf.len() + o),
-                        _ => {
-                            self.lead = Lead::None;
-                            self.buf.clear();
-                            self.synced = false;
-                        }
-                    }
-                    self.start_pts = p.pts;
-                }
-            }
-            if self.synced {
-                self.buf.extend_from_slice(p.data);
-            } else if !tail {
-                if let Some(off) = first_unit(&p) {
-                    self.buf.extend_from_slice(&p.data[off..]);
-                    self.synced = true;
-                }
-            }
-            self.take_units(if tail { 1 } else { usize::MAX });
-        } else {
-            self.buf.extend_from_slice(p.data);
-            // LPCM is stored in units of two frames. Within a unit channel group 2 comes
-            // first, then group 1; each group holds its samples for frame 0 then frame 1 as
-            // big-endian high+mid bytes, followed (20/24-bit) by the low bytes or nibbles.
-            let ch = self.title.channels() as usize;
-            let bits = self.title.bits;
-            let (width, per_sample) = if bits == 16 { (2, 4) } else { (3, if bits == 20 { 5 } else { 6 }) };
-            let group = per_sample * ch;
-            let whole = self.buf.len() / group * group;
-            let raw = &self.buf[..whole];
-            if raw.is_empty() {
-                return;
-            }
-            let g1 = group1_channels(self.title.assignment).min(ch);
-            let mut pcm = Vec::with_capacity(raw.len() / group * 2 * width * ch);
-            let mut unit = vec![0u8; 2 * width * ch];
-            for g in raw.chunks_exact(group) {
-                let mut off = 0;
-                for (n, base) in [(ch - g1, g1), (g1, 0)] {
-                    let lows = off + 4 * n;
-                    for k in 0..2 * n {
-                        let at = ((k / n) * ch + base + k % n) * width;
-                        unit[at] = g[off + 2 * k];
-                        unit[at + 1] = g[off + 2 * k + 1];
-                        match bits {
-                            16 => {}
-                            20 => unit[at + 2] = (g[lows + k / 2] >> if k % 2 == 0 { 4 } else { 0 }) << 4,
-                            _ => unit[at + 2] = g[lows + k],
-                        }
-                    }
-                    off = lows + match bits {
-                        16 => 0,
-                        20 => n,
-                        _ => 2 * n,
-                    };
-                }
-                pcm.extend_from_slice(&unit);
-            }
-            self.buf.drain(..whole);
-            self.out.push_back(pcm);
-        }
-    }
-
-    /// Read one more sector into the packet queue (or mark the track finished).
+    /// Read one more sector (or mark the track finished).
     fn fill(&mut self) -> Result<()> {
-        if self.next <= self.last {
-            let n = self.next;
-            self.next += 1;
-            if let Some(s) = self.sector(n)? {
-                self.feed(n, &s, false);
-                return Ok(());
-            }
-        }
         // Past the track: finish the access unit that began inside it, then stop.
-        if self.title.mlp && self.synced && !self.buf.is_empty() && self.next.saturating_sub(self.last) < 64 {
-            let n = self.next.max(self.last + 1);
-            self.next = n + 1;
-            if let Some(s) = self.sector(n)? {
-                self.feed(n, &s, true);
-                if self.out.is_empty() {
+        let tail = self.next > self.last;
+        let begun = self.format.mlp && self.synced && self.at < self.buf.len() && matches!(self.lead, Lead::None);
+        let found = if tail && !(begun && self.next - self.last < 64) { None } else { place(&self.extents, self.next) };
+        let Some((lsn, left)) = found else {
+            self.done = true;
+            return Ok(());
+        };
+        let sector = self.next;
+        self.next += 1;
+        let s = match self.src.get(lsn, left.min(self.last.saturating_sub(sector) as u64 + LONGEST as u64)) {
+            Ok(s) => s,
+            Err(e) => match self.lead {
+                // Of the track before: this one can do without.
+                Lead::Pre { target, .. } if sector < target => {
+                    self.restart();
+                    self.next = target;
                     return Ok(());
                 }
+                _ => return Err(e),
+            },
+        };
+        let Some(p) = parse_pack(s).filter(|p| p.mlp == self.format.mlp) else { return Ok(()) };
+        p.is_clear()?;
+        if !p.mlp {
+            let Some(told) = p.header.get(3..7).map(|h| [h[0], h[1], h[3]]) else { return Ok(()) };
+            if self.lpcm.as_ref().is_none_or(|l| l.1 != told) {
+                match Format::of(&p) {
+                    Some(f) if self.lpcm.is_none() || f == self.format => (self.format, self.lpcm) = (f, Some((f.lpcm(), told))),
+                    Some(_) => bail!("the format of the sound changes within the track"),
+                    None => bail!("uncompressed sound of a kind that barfoo doesn't know"),
+                }
+            }
+            let Some((lpcm, _)) = &self.lpcm else { return Ok(()) };
+            if self.start_pts.is_none() {
+                self.start_pts = p.pts;
+                let frame = f64::from(self.format.channels()) * f64::from(self.format.bits) / 8.0;
+                self.before = first_unit(&p).map_or(0.0, |at| (at as f64 / frame).round() * 90_000.0 / f64::from(self.format.rate));
+            }
+            // Packets hold whole groups of samples on all discs known, but that isn't relied on.
+            lpcm.go_on(&mut self.buf, p.data, &mut self.samples);
+            return Ok(());
+        }
+        let first = first_unit(&p);
+        let mut anew = false;
+        if let Lead::Pre { target, left, .. } = &mut self.lead {
+            if sector >= *target && left.is_none() {
+                match first {
+                    Some(o) if self.synced => *left = Some(self.buf.len() - self.at + o),
+                    // The last unit before the track goes on through all of this sector.
+                    None if self.synced && sector - *target < LONGEST => {}
+                    _ => anew = true,
+                }
+                self.start_pts = self.start_pts.or(p.pts);
+            }
+        } else {
+            self.start_pts = self.start_pts.or(p.pts);
+            if self.at == self.buf.len() || self.at > 1 << 15 {
+                self.buf.drain(..self.at);
+                self.at = 0;
             }
         }
-        self.done = true;
+        if anew {
+            self.buf.clear();
+            (self.at, self.synced, self.lead) = (0, false, Lead::None);
+        }
+        if self.synced {
+            self.buf.extend_from_slice(p.data);
+        } else if let Some(off) = first.filter(|_| !tail) {
+            self.buf.extend_from_slice(&p.data[off..]);
+            self.synced = true;
+        }
         Ok(())
     }
 
@@ -643,13 +603,16 @@ impl Reader {
         if let Some(clock) = self.clock {
             return clock;
         }
+        let mlp = self.format.mlp;
         let near_end = 1.0 - 64.0 / ((self.last - self.first) as f64).max(128.0);
         let mut time_at = |fraction: f64| -> Option<f64> {
             self.jump(fraction).and_then(|()| self.prime()).ok()?;
-            self.start_pts.map(|p| p as f64)
+            self.start_pts.map(|p| p as f64 - self.before)
         };
         let told = first_pts as f64;
         let clock = match (time_at(0.0), time_at(near_end)) {
+            // LPCM is given out from the first packet's beginning on, which may lie a little before the time told.
+            (Some(from), Some(to)) if !mlp && (from - told).abs() < 9000.0 => clock_of(from, from, to, near_end, length),
             (Some(from), Some(to)) => clock_of(told, from, to, near_end, length),
             // Nothing to learn from what can't be read.
             _ => (told, 1.0),
@@ -659,10 +622,11 @@ impl Reader {
     }
 
     /// Go near `secs` of a track that is `length` seconds long and starts at `first_pts`. Says
-    /// where it landed. MLP's rate varies: go by the share of the sectors, read the packet's
-    /// time, and correct until close.
+    /// where it landed. MLP's rate varies, and a quiet beginning takes hardly any sectors: begin with
+    /// the share of the sectors, and close in from both sides by the times of the packets there.
     pub fn seek(&mut self, secs: f64, first_pts: u32, length: f64) -> Result<f64> {
         let length = length.max(0.001);
+        let secs = secs.clamp(0.0, length);
         let (first, speed) = self.clock(first_pts, length);
         let (mut fraction, mut at) = (secs / length, secs);
         if speed == 0.0 {
@@ -670,17 +634,34 @@ impl Reader {
             self.prime()?;
             return Ok(at);
         }
-        for _ in 0..5 {
+        // Places before and after `secs`, as shares of the sectors, and their times.
+        const ENDS: f64 = 1e-12;
+        let sector = 1.0 / f64::from((self.last - self.first).max(1));
+        let (mut low, mut high, mut twice) = ((-ENDS, 0.0), (1.0 + ENDS, length), None);
+        loop {
             self.jump(fraction)?;
             self.prime()?;
             let Some(pts) = self.start_pts else { break };
-            at = ((pts as f64 - first) / 90000.0 * speed).clamp(0.0, length);
+            at = ((pts as f64 - self.before - first) / 90000.0 * speed).clamp(0.0, length);
             if (secs - at).abs() < 0.3 || fraction <= 0.0 {
                 break;
             }
-            fraction = (fraction + (secs - at) / length).clamp(0.0, 1.0);
+            let early = at < secs;
+            *if early { &mut low } else { &mut high } = (fraction, at);
+            if high.0 - low.0 < sector {
+                if !early {
+                    self.jump(low.0)?;
+                    self.prime()?;
+                    at = low.1;
+                }
+                break;
+            }
+            // The place on the line between the two, but the middle where that comes near from one side only.
+            let share = if twice == Some(early) { 0.5 } else { (secs - low.1) / (high.1 - low.1) };
+            twice = (twice != Some(early)).then_some(early);
+            fraction = (low.0 + (high.0 - low.0) * share).clamp(low.0.max(0.0) + sector / 2.0, high.0.min(1.0));
         }
-        if (secs - at).abs() > 5.0 && (fraction <= 0.0 || fraction >= 1.0) {
+        if (secs - at).abs() > 5.0 && (low.0 < 0.0 || high.0 > 1.0) {
             // Times that mean nothing: by the share of the sectors alone.
             self.jump(secs / length)?;
             at = secs;
@@ -688,53 +669,62 @@ impl Reader {
         Ok(at)
     }
 
-    /// Read ahead until the first packet is queued, so `start_pts` is known.
+    /// Read ahead until there is something to give out, so `start_pts` is known.
     pub fn prime(&mut self) -> Result<()> {
-        while self.out.is_empty() && !self.done {
+        while self.ready.is_none() && self.samples.is_empty() && !self.done {
+            if self.format.mlp {
+                self.ready = self.cut();
+                if self.ready.is_some() {
+                    // Past the track there is only this one.
+                    self.done = self.next > self.last + 1;
+                    break;
+                }
+            }
             self.fill()?;
         }
         Ok(())
     }
 
-    pub fn next(&mut self) -> Result<Option<Vec<u8>>> {
-        loop {
-            if let Some(p) = self.out.pop_front() {
-                return Ok(Some(p));
-            }
-            if self.done {
-                return Ok(None);
-            }
-            self.fill()?;
+    /// The next access unit of a track in MLP.
+    pub fn next(&mut self) -> Result<Option<&[u8]>> {
+        self.prime()?;
+        Ok(self.ready.take().map(|unit| &self.buf[unit]))
+    }
+
+    /// The next samples of a track in LPCM, interleaved and left-justified. False at its end.
+    pub fn pcm(&mut self, out: &mut Vec<i32>) -> Result<bool> {
+        out.clear();
+        if let Some(e) = self.failed.take() {
+            return Err(e);
         }
+        let enough = AT_ONCE * self.format.channels() as usize;
+        while self.samples.len() < enough && !self.done {
+            match self.fill() {
+                Ok(()) => {}
+                Err(e) if self.samples.is_empty() => return Err(e),
+                Err(e) => {
+                    self.failed = Some(e);
+                    break;
+                }
+            }
+        }
+        std::mem::swap(out, &mut self.samples);
+        self.samples.reserve(enough + SECTOR);
+        Ok(!out.is_empty())
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::testing::Temp;
 
-    /// A disc image in the temporary folder, removed when the test ends (also when it fails).
-    pub(crate) struct Temp(std::path::PathBuf);
-
-    impl Temp {
-        pub(crate) fn new(tag: &str, data: &[u8]) -> Self {
-            let p = std::env::temp_dir().join(format!("barfoo-dvda-{tag}-{}.iso", std::process::id()));
-            std::fs::write(&p, data).unwrap();
-            Temp(p)
-        }
-        pub(crate) fn path(&self) -> String {
-            self.0.to_string_lossy().into_owned()
-        }
+    pub(crate) fn iso(name: &str, data: &[u8]) -> Temp {
+        Temp::new(&format!("{name}.iso"), data)
     }
 
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    /// An ISO 9660 directory record.
-    fn record(name: &str, extent: u32, size: u32, dir: bool) -> Vec<u8> {
+    /// An ISO 9660 directory record; `more`: another part of the same file follows.
+    fn record(name: &str, extent: u32, size: u32, dir: bool, more: bool) -> Vec<u8> {
         let mut r = vec![0u8; 33];
         r.extend(name.as_bytes());
         if r.len() % 2 == 1 {
@@ -745,14 +735,14 @@ pub(crate) mod tests {
         r[6..10].copy_from_slice(&extent.to_be_bytes());
         r[10..14].copy_from_slice(&size.to_le_bytes());
         r[14..18].copy_from_slice(&size.to_be_bytes());
-        r[25] = if dir { 2 } else { 0 };
+        r[25] = if dir { 2 } else { 0 } | if more { 0x80 } else { 0 };
         r[32] = name.len() as u8;
         r
     }
 
     /// An ISO image whose AUDIO_TS holds the files given as (name, size its directory entry
-    /// claims, contents), each from a sector of its own after the directories.
-    fn image(files: &[(&str, u32, Vec<u8>)]) -> Vec<u8> {
+    /// claims, contents), each from a sector of its own after the directories. Neighbours of the same name are parts of one file.
+    pub(crate) fn image(files: &[(&str, u32, Vec<u8>)]) -> Vec<u8> {
         image_with("AUDIO_TS", files)
     }
 
@@ -764,11 +754,11 @@ pub(crate) mod tests {
         img[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
         img[pvd + 158..pvd + 162].copy_from_slice(&root.to_le_bytes());
         img[pvd + 166..pvd + 170].copy_from_slice(&(SECTOR as u32).to_le_bytes());
-        let r = record(folder, audio_ts, SECTOR as u32, true);
+        let r = record(folder, audio_ts, SECTOR as u32, true, false);
         img[root as usize * SECTOR..][..r.len()].copy_from_slice(&r);
         let mut dir = Vec::new();
-        for (name, size, data) in files {
-            dir.extend(record(name, (img.len() / SECTOR) as u32, *size, false));
+        for (i, (name, size, data)) in files.iter().enumerate() {
+            dir.extend(record(name, (img.len() / SECTOR) as u32, *size, false, files.get(i + 1).is_some_and(|f| f.0 == *name)));
             img.extend(data);
             img.resize(img.len().div_ceil(SECTOR) * SECTOR, 0);
         }
@@ -777,8 +767,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_set_has_no_more_than_99_titles() {
+        let one = [(0u32, 1u32)];
+        let titles = vec![(1700usize, &one[..]); 150];
+        assert_eq!(titles_of(1, &ats_ifo(150, &titles), &[]).len(), 99);
+    }
+
+    #[test]
     fn blank_images_are_told() {
-        let error = |tag: &str, data: &[u8]| open_disc(&Temp::new(tag, data).path()).err().unwrap().to_string();
+        let error = |tag: &str, data: &[u8]| open_disc(&iso(tag, data).path()).err().unwrap().to_string();
         assert!(error("zeros", &vec![0; 100 * SECTOR]).contains("only zeros"));
         assert!(error("nothing", &[]).ends_with("the file is empty"));
         let mut other = vec![0; 100 * SECTOR];
@@ -788,7 +785,7 @@ pub(crate) mod tests {
     }
 
     /// A pack holding one LPCM packet with a PTS: 16-bit stereo at 48 kHz.
-    fn lpcm_pack(pts: u64) -> Vec<u8> {
+    pub(crate) fn lpcm_pack(pts: u64) -> Vec<u8> {
         let mut s = vec![0u8; SECTOR];
         s[..4].copy_from_slice(&[0, 0, 1, 0xba]);
         let i = 14;
@@ -816,7 +813,7 @@ pub(crate) mod tests {
 
     /// ATS_01_0.IFO of two sectors: the title count, then the titles as (offset in the title
     /// table, their tracks as sector ranges of one index each).
-    fn ats_ifo(count: u16, titles: &[(usize, &[(u32, u32)])]) -> Vec<u8> {
+    pub(crate) fn ats_ifo(count: u16, titles: &[(usize, &[(u32, u32)])]) -> Vec<u8> {
         let mut d = vec![0u8; 2 * SECTOR];
         d[..12].copy_from_slice(b"DVDAUDIO-ATS");
         let t = &mut d[SECTOR..];
@@ -842,8 +839,30 @@ pub(crate) mod tests {
 
     /// A disc of one title set: its IFO and an AOB of `packs` LPCM packs.
     fn disc(tag: &str, ifo: Vec<u8>, packs: u64) -> Temp {
-        let aob: Vec<u8> = (0..packs).flat_map(|n| lpcm_pack(90_000 * n)).collect();
-        Temp::new(tag, &image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]))
+        disc_with(tag, ifo, (0..packs).flat_map(|n| lpcm_pack(90_000 * n)).collect())
+    }
+
+    /// The same with an AOB of any packs.
+    fn disc_with(tag: &str, ifo: Vec<u8>, aob: Vec<u8>) -> Temp {
+        iso(tag, &image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]))
+    }
+
+    /// Tell where the first title's tracks start and how long they are, in 1/90000 s.
+    fn set_times(ifo: &mut [u8], tracks: &[(u32, u32)]) {
+        for (j, (start, len)) in tracks.iter().enumerate() {
+            let e = SECTOR + 256 + 16 + 20 * j;
+            ifo[e + 6..e + 10].copy_from_slice(&start.to_be_bytes());
+            ifo[e + 10..e + 14].copy_from_slice(&len.to_be_bytes());
+        }
+    }
+
+    /// All samples from where it is.
+    fn rest(d: &mut crate::decode::Decoder) -> Vec<i32> {
+        let mut out = Vec::new();
+        while let Some(c) = d.next().unwrap() {
+            out.extend(c.data);
+        }
+        out
     }
 
     #[test]
@@ -860,8 +879,7 @@ pub(crate) mod tests {
                 data.extend(low);
             }
             pack[40..40 + data.len()].copy_from_slice(&data);
-            let aob = pack.repeat(2);
-            let disc = Temp::new("dvd-a-pcm", &image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]));
+            let disc = disc_with("dvd-a-pcm", ifo, pack.repeat(2));
             let mut d = crate::decode::Decoder::open(&disc.path(), 10101).unwrap();
             assert_eq!((d.fmt.bits, &d.fmt.chmap[..]), (if shift == 16 { 16 } else { 24 }, &[0, 1, 4, 5][..]));
             let lows = match shift {
@@ -875,20 +893,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// LPCM whose packets begin within an audio frame, of 40 samples there: the PTS is that of the next frame, and a seek is to
+    /// the sample all the same.
+    #[test]
+    fn lpcm_seeks_exactly() {
+        const EACH: usize = 2008 / 4;
+        let pack = |n: usize| {
+            let rest = (n * EACH).next_multiple_of(40) - n * EACH;
+            let mut s = lpcm_pack(((n * EACH + rest) * 15 / 8) as u64);
+            s[32..34].copy_from_slice(&(rest as u16 * 4 + 7).to_be_bytes());
+            for (i, sample) in s[40..].chunks_exact_mut(2).enumerate() {
+                sample.copy_from_slice(&((n * EACH + i / 2) as u16).to_be_bytes());
+            }
+            s
+        };
+        let mut ifo = ats_ifo(1, &[(256, &[(1, 199)])]);
+        set_times(&mut ifo, &[(520 * 15 / 8, (199 * EACH * 15 / 8) as u32)]);
+        let d = disc_with("lpcm-seek", ifo, (0..200).flat_map(pack).collect());
+        let mut d = crate::decode::Decoder::open(&d.path(), 10101).unwrap();
+        for at in [48_000, 0, 1, 20_011, 70_000] {
+            d.seek(at as f64 / 48_000.0).unwrap();
+            let c = d.next().unwrap().unwrap();
+            assert_eq!(c.data[0], i32::from((EACH + at) as u16 as i16) << 16, "{at}");
+            assert!((c.pos - at as f64 / 48_000.0).abs() < 1e-6, "{at}: {}", c.pos);
+        }
+    }
+
     /// Times at half the speed over the whole disc, and times that never move: a seek lands where
     /// the time or, without one, the share of the sectors says, not at the track's end.
     #[test]
     fn seeks_where_times_run_wrong() {
         for (tag, step, near) in [("right", 90_000, 1.0), ("half", 45_000, 1.0), ("still", 0, 1.0)] {
             let mut ifo = ats_ifo(1, &[(256, &[(0, 99), (100, 399)])]);
-            for (j, (first, len)) in [(0u32, 100u32), (100, 300)].into_iter().enumerate() {
-                let e = SECTOR + 256 + 16 + 20 * j;
-                ifo[e + 6..e + 10].copy_from_slice(&(90_000 * first).to_be_bytes());
-                ifo[e + 10..e + 14].copy_from_slice(&(90_000 * len).to_be_bytes());
-            }
-            let aob: Vec<u8> = (0..400).flat_map(|n| lpcm_pack(step * n)).collect();
-            let d = Temp::new(tag, &image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]));
-            let title = open_disc(&d.path()).unwrap().remove(0);
+            set_times(&mut ifo, &[(0, 90_000 * 100), (90_000 * 100, 90_000 * 300)]);
+            let d = disc_with(tag, ifo, (0..400).flat_map(|n| lpcm_pack(step * n)).collect());
+            let title = open_disc(&d.path()).unwrap().titles[0].clone();
             for (track, len) in [(0, 100.0), (1, 300.0)] {
                 let mut r = Reader::new(&d.path(), &title, track).unwrap();
                 let (first_pts, first) = (title.tracks[track].first_pts, title.tracks[track].first_sector);
@@ -899,6 +938,31 @@ pub(crate) mod tests {
                     assert!((sector - secs).abs() <= 2.5, "{tag}, track {track}: sector {sector} for {secs}");
                 }
             }
+        }
+    }
+
+    /// A track that begins quietly, in few sectors, and becomes loud: a seek lands just before the time asked for, whatever the rate.
+    #[test]
+    fn seeks_where_the_rate_varies() {
+        // How long each sector lasts, in milliseconds: 20 s in 40 sectors, then 60 s in 6000, a second of nothing, 100 s in 1000.
+        let lasts: Vec<u64> = [vec![500; 40], vec![10; 5999], vec![1010], vec![100; 1000]].concat();
+        let times: Vec<u64> = lasts.iter().scan(0, |t, l| Some(std::mem::replace(t, *t + l))).collect();
+        let long: u64 = lasts.iter().sum();
+        let mut ifo = ats_ifo(1, &[(256, &[(0, lasts.len() as u32 - 1)])]);
+        ifo[SECTOR + 256 + 26..SECTOR + 256 + 30].copy_from_slice(&(90 * long as u32).to_be_bytes());
+        let aob: Vec<u8> = times.iter().flat_map(|t| lpcm_pack(90 * t)).collect();
+        let d = iso("rates", &image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]));
+        let title = open_disc(&d.path()).unwrap().titles[0].clone();
+        let mut r = Reader::new(&d.path(), &title, 0).unwrap();
+        let length = long as f64 / 1000.0;
+        for tenths in 0..long / 100 {
+            let secs = tenths as f64 / 10.0;
+            let at = r.seek(secs, 0, length).unwrap();
+            // A sector there lasts so long, or there is none.
+            let coarse = if secs < 20.0 { 0.5 } else if (79.9..81.5).contains(&secs) { 1.1 } else { 0.3 };
+            assert!((-0.3..=coarse).contains(&(secs - at)), "{at} for {secs}");
+            r.prime().unwrap();
+            assert_eq!(r.start_pts, Some((at * 90_000.0).round() as i64), "{secs}");
         }
     }
 
@@ -913,14 +977,183 @@ pub(crate) mod tests {
         assert!(versions[0].picked && tracks.iter().all(|t| versions[0].has(t.subtrack)));
     }
 
+    /// A pack whose first sample is its number, of `bits` at `rate` (as the packets write them), and those that follow
+    /// count on in the bytes.
+    fn numbered(n: u32, bits: u8, rate: u8) -> Vec<u8> {
+        let mut s = lpcm_pack(n as u64);
+        s[35..37].copy_from_slice(&[bits, rate]);
+        for (i, b) in s[40..].iter_mut().enumerate() {
+            *b = (n as usize + i / 7) as u8;
+        }
+        s[40..42].copy_from_slice(&(n as u16).to_be_bytes());
+        s
+    }
+
+    /// The numbers of the packs a track is made of, 48 kHz 16-bit stereo.
+    fn packs_of(path: &str, title: &Title, track: usize) -> Result<Vec<i32>> {
+        let mut r = Reader::new(path, title, track)?;
+        let (mut all, mut some) = (Vec::new(), Vec::new());
+        while r.pcm(&mut some)? {
+            all.append(&mut some);
+        }
+        assert_eq!(all.len() % (2008 / 2), 0);
+        Ok(all.chunks(2008 / 2).map(|p| p[0] >> 16).collect())
+    }
+
+    /// Images made of files of 1 GB have each AOB's last sector in a part of its own: it belongs to the file, and
+    /// what comes after it isn't moved up.
+    #[test]
+    fn files_in_parts() {
+        let ifo = || ats_ifo(1, &[(256, &[(0, 3), (4, 7), (8, 11)])]);
+        let aob = |from: u32, to: u32| -> (u32, Vec<u8>) { ((to - from) * SECTOR as u32, (from..to).flat_map(|n| numbered(n, 0x0f, 0x0f)).collect()) };
+        let image = |parts: &[(&str, u32, u32)]| {
+            let mut files = vec![("ATS_01_0.IFO", 2 * SECTOR as u32, ifo())];
+            files.extend(parts.iter().map(|&(name, from, to)| (name, aob(from, to).0, aob(from, to).1)));
+            image(&files)
+        };
+        for (tag, parts) in [
+            ("whole", &[("ATS_01_1.AOB", 0, 12)][..]),
+            ("parts", &[("ATS_01_1.AOB", 0, 5), ("ATS_01_1.AOB", 5, 6), ("ATS_01_2.AOB", 6, 9), ("ATS_01_2.AOB", 9, 12)]),
+            ("three", &[("ATS_01_1.AOB", 0, 4), ("ATS_01_2.AOB", 4, 8), ("ATS_01_3.AOB", 8, 12)]),
+            ("apart", &[("ATS_01_2.AOB", 6, 12), ("ATS_01_1.AOB", 0, 5), ("ATS_01_1.AOB", 5, 6)]),
+        ] {
+            let d = iso(&format!("parts-{tag}"), &image(parts));
+            let disc = open_disc(&d.path()).unwrap();
+            for (track, first) in [(0, 0), (1, 4), (2, 8)] {
+                assert_eq!(packs_of(&d.path(), &disc.titles[0], track).unwrap(), (first..first + 4).collect::<Vec<_>>(), "{tag}, track {track}");
+            }
+        }
+        // A file missing in the middle: what lies in it or after it isn't there, instead of others' sound.
+        let d = iso("parts-gap", &image(&[("ATS_01_1.AOB", 0, 4), ("ATS_01_3.AOB", 8, 12)]));
+        let disc = open_disc(&d.path()).unwrap();
+        assert_eq!(packs_of(&d.path(), &disc.titles[0], 0).unwrap(), [0, 1, 2, 3]);
+        for track in [1, 2] {
+            assert!(packs_of(&d.path(), &disc.titles[0], track).unwrap_err().to_string().contains("missing"));
+        }
+    }
+
+    /// A stereo track of 16 bits at 44.1 kHz after one of 24 bits at 96 kHz, in one title: each is listed and played as what it
+    /// is. A change within a track is an error.
+    #[test]
+    fn tracks_of_several_formats() {
+        let mut ifo = ats_ifo(1, &[(256, &[(0, 3), (4, 8), (9, 12)])]);
+        for (j, number) in [2, 1, 2].into_iter().enumerate() {
+            ifo[SECTOR + 256 + 16 + 20 * j] = 0xc0 | number << 3;
+        }
+        let pack = |n: u32| if (4..9).contains(&n) { numbered(n, 0x0f, 0x8f) } else { numbered(n, 0x2f, 0x1f) };
+        let d = disc_with("formats", ifo, (0..11).chain(4..6).flat_map(pack).collect());
+        let listed = crate::isoformat::every(|| crate::decode::probe_disc(&d.path())).unwrap();
+        assert_eq!(listed.iter().map(|t| (t.rate, t.bits, t.channels)).collect::<Vec<_>>(), [(96_000, 24, 2), (44_100, 16, 2), (96_000, 24, 2)]);
+        let play = |track: u32| {
+            let mut decoder = crate::decode::Decoder::open(&d.path(), 10100 + track).unwrap();
+            let mut n = 0;
+            let ended = loop {
+                match decoder.next() {
+                    Ok(Some(c)) => n += c.data.len() / 2,
+                    Ok(None) => break true,
+                    Err(e) => break !e.to_string().contains("changes"),
+                }
+            };
+            (decoder.fmt.rate, decoder.fmt.bits, n, ended)
+        };
+        assert_eq!(play(1), (96_000, 24, 4 * 2008 / 6, true));
+        assert_eq!(play(2), (44_100, 16, 5 * 2008 / 4, true));
+        assert_eq!(play(3), (96_000, 24, 2 * 2008 / 12 * 2, false));
+    }
+
+    /// What can't be read of a disc is left out and told of; the rest is there. Its DVD-Video part doesn't take its place.
+    #[test]
+    fn cut_images_keep_what_there_is() {
+        let ifo = || ats_ifo(2, &[(256, &[(0, 3)]), (512, &[(4, 7)])]);
+        let aob = || -> Vec<u8> { (0..8).flat_map(|n| numbered(n, 0x0f, 0x0f)).collect() };
+        let whole = image(&[("ATS_01_0.IFO", 2 * SECTOR as u32, ifo()), ("ATS_01_1.AOB", 8 * SECTOR as u32, aob())]);
+        // The same with a VIDEO_TS folder beside it, which is empty.
+        let mut hybrid = whole.clone();
+        let r = record("VIDEO_TS", 17, SECTOR as u32, true, false);
+        let after = hybrid[18 * SECTOR] as usize;
+        hybrid[18 * SECTOR + after..][..r.len()].copy_from_slice(&r);
+        let read = |tag: &str, img: &[u8]| {
+            let d = iso(tag, img);
+            let disc = open_disc(&d.path());
+            let kind = crate::dvd::kind(&d.path()).ok();
+            (disc.map(|d| (d.titles.iter().map(|t| t.title).collect::<Vec<_>>(), d.left_out.len())).ok(), kind)
+        };
+        use crate::dvd::Kind;
+        let end = whole.len();
+        assert_eq!(read("cut-0", &whole), (Some((vec![1, 2], 0)), Some(Kind::Audio)));
+        assert_eq!(read("cut-1", &whole[..end - 4 * SECTOR]), (Some((vec![1], 1)), Some(Kind::Audio)));
+        assert_eq!(read("cut-2", &hybrid[..end - 4 * SECTOR]), (Some((vec![1], 1)), Some(Kind::Audio)));
+        assert_eq!(read("cut-3", &hybrid[..end - 8 * SECTOR]), (None, None));
+        // An AUDIO_TS that lies nowhere, on a disc whose DVD-Video part does.
+        let mut nowhere = hybrid.clone();
+        nowhere[18 * SECTOR + 2..][..4].copy_from_slice(&100_000u32.to_le_bytes());
+        assert_eq!(read("cut-7", &nowhere), (None, Some(Kind::Video)));
+        // Titles that point into VIDEO_TS: no AOB.
+        let mut lead = image(&[("ATS_01_0.IFO", 2 * SECTOR as u32, ifo())]);
+        assert_eq!(read("cut-4", &lead), (None, None));
+        lead[18 * SECTOR + after..][..r.len()].copy_from_slice(&r);
+        assert_eq!(read("cut-5", &lead), (None, Some(Kind::Video)));
+        // A listing with something left out is reported, so that it isn't kept.
+        let d = iso("cut-6", &whole[..end - 4 * SECTOR]);
+        let before = crate::errlog::reported_here();
+        assert_eq!(crate::decode::probe_disc(&d.path()).unwrap().len(), 1);
+        assert_eq!(crate::errlog::reported_here(), before + 1);
+    }
+
+    /// A damaged pointer near 4 GB, where a sum in 32 bits runs over.
+    #[test]
+    fn title_pointers_past_the_table() {
+        let mut ifo = ats_ifo(4, &[(256, &[(0, 1)])]);
+        for (n, to) in [0xffff_fff8u32, SECTOR as u32 - 15, u32::MAX].into_iter().enumerate() {
+            ifo[SECTOR + 20 + 8 * n..][..4].copy_from_slice(&to.to_be_bytes());
+        }
+        let d = disc("pointers", ifo, 2);
+        assert_eq!(open_disc(&d.path()).unwrap().titles.iter().map(|t| t.title).collect::<Vec<_>>(), [1]);
+    }
+
+    /// How long the reader takes for a unit of a real disc: the first title's first track of the image that `BARFOO_DVDA_SPEED` names.
+    #[test]
+    #[ignore = "times a real image"]
+    fn reader_speed() {
+        let path = std::env::var("BARFOO_DVDA_SPEED").unwrap();
+        let title = open_disc(&path).unwrap().titles[0].clone();
+        let mut best = [f64::MAX; 2];
+        let (mut units, mut sum) = (0u64, 0usize);
+        for _ in 0..12 {
+            let mut r = Reader::new(&path, &title, 0).unwrap();
+            let t = std::time::Instant::now();
+            units = 0;
+            if title.tracks[0].format.mlp {
+                while let Some(u) = r.next().unwrap() {
+                    (units, sum) = (units + 1, sum + u.len());
+                }
+            } else {
+                let mut out = Vec::new();
+                while r.pcm(&mut out).unwrap() {
+                    units += 1;
+                }
+            }
+            best[0] = best[0].min(t.elapsed().as_nanos() as f64 / units as f64);
+            // Only the file.
+            let (mut src, t) = (Sectors::open(&path).unwrap(), std::time::Instant::now());
+            for rel in title.tracks[0].first_sector..=title.tracks[0].last_sector {
+                if let Some((lsn, left)) = place(&title.extents, rel) {
+                    sum += src.get(lsn, left).unwrap()[0] as usize;
+                }
+            }
+            best[1] = best[1].min(t.elapsed().as_nanos() as f64 / units as f64);
+        }
+        println!("{units} units: {:.0} ns each, of which {:.0} for the file ({sum})", best[0], best[1]);
+    }
+
     /// A title count larger than the table's one sector holds: the search pointers stop at
     /// the end of the sector, and the title that is there is still found.
     #[test]
     fn title_count_past_the_table() {
         let d = disc("count", ats_ifo(0xffff, &[(1900, &[(0, 1)])]), 2);
-        let titles = open_disc(&d.path()).unwrap();
+        let titles = &open_disc(&d.path()).unwrap().titles;
         assert_eq!(titles.len(), 1);
-        assert_eq!((titles[0].title, titles[0].tracks.len(), titles[0].rate), (1, 1, 48_000));
+        assert_eq!((titles[0].title, titles[0].tracks.len(), titles[0].sound.rate), (1, 1, 48_000));
     }
 
     /// A first sector at the top of the u32 range: the search for the title's stream
@@ -928,7 +1161,7 @@ pub(crate) mod tests {
     #[test]
     fn first_sector_at_the_top_of_the_range() {
         let d = disc("top", ats_ifo(2, &[(256, &[(0, 1)]), (512, &[(0xffff_fff0, 0xffff_ffff)])]), 2);
-        let titles = open_disc(&d.path()).unwrap();
+        let titles = &open_disc(&d.path()).unwrap().titles;
         assert_eq!(titles.iter().map(|t| t.title).collect::<Vec<_>>(), [1]);
     }
 
@@ -937,19 +1170,34 @@ pub(crate) mod tests {
     #[test]
     fn track_past_the_aob_sectors() {
         let d = disc("missing", ats_ifo(1, &[(256, &[(0, 1), (5, 9)])]), 2);
-        let titles = open_disc(&d.path()).unwrap();
+        let titles = &open_disc(&d.path()).unwrap().titles;
         assert_eq!(titles[0].tracks.len(), 2);
         let mut r = Reader::new(&d.path(), &titles[0], 0).unwrap();
-        assert!(r.next().unwrap().is_some_and(|p| !p.is_empty()));
+        assert!(r.pcm(&mut Vec::new()).unwrap());
         let e = Reader::new(&d.path(), &titles[0], 1).err().expect("a reader for a track with no audio");
         assert!(e.to_string().contains("missing"), "{e}");
+    }
+
+    /// Packs whose sound is encrypted: the disc is refused, and the reason told.
+    #[test]
+    fn encrypted_discs_are_refused() {
+        let mut pack = lpcm_pack(0);
+        pack[20] |= 0x10;
+        let d = disc_with("cppm", ats_ifo(1, &[(256, &[(0, 1)])]), pack.repeat(2));
+        assert!(open_disc(&d.path()).unwrap_err().to_string().contains("CPPM"));
+        // Only from the second pack on: its noise isn't given out.
+        let d = disc_with("cppm-later", ats_ifo(1, &[(256, &[(0, 1)])]), [lpcm_pack(0), pack].concat());
+        let title = open_disc(&d.path()).unwrap().titles[0].clone();
+        let (mut r, mut out) = (Reader::new(&d.path(), &title, 0).unwrap(), Vec::new());
+        assert!(r.pcm(&mut out).unwrap() && out.len() == 2008 / 2);
+        assert!(r.pcm(&mut out).unwrap_err().to_string().contains("CPPM"));
     }
 
     /// A track whose first sector comes after its last (a damaged sector pointer): no reader.
     #[test]
     fn track_ending_before_it_starts() {
         let d = disc("backwards", ats_ifo(1, &[(256, &[(0, 1), (1, 0)])]), 2);
-        let titles = open_disc(&d.path()).unwrap();
+        let titles = &open_disc(&d.path()).unwrap().titles;
         assert_eq!(titles[0].tracks.len(), 2);
         assert!(Reader::new(&d.path(), &titles[0], 1).is_err());
     }
@@ -959,11 +1207,11 @@ pub(crate) mod tests {
     #[test]
     fn audio_ts_ifo_read_is_capped() {
         let big: Vec<u8> = (0..AUDIO_TS_IFO_SECTORS * SECTOR).map(|n| (n % 251) as u8).collect();
-        let d = Temp::new("amg-big", &image(&[("AUDIO_TS.IFO", u32::MAX, big.clone())]));
+        let d = iso("amg-big", &image(&[("AUDIO_TS.IFO", u32::MAX, big.clone())]));
         let got = audio_ts_ifo(&d.path()).unwrap();
         assert!(got == big, "read {} bytes", got.len());
         let small: Vec<u8> = (0..5000).map(|n| (n % 251) as u8).collect();
-        let d = Temp::new("amg-small", &image(&[("AUDIO_TS.IFO", small.len() as u32, small.clone())]));
+        let d = iso("amg-small", &image(&[("AUDIO_TS.IFO", small.len() as u32, small.clone())]));
         assert_eq!(audio_ts_ifo(&d.path()).unwrap(), small);
     }
 
@@ -1000,6 +1248,29 @@ pub(crate) mod tests {
         s
     }
 
+    /// Bytes of an MLP stream in each pack.
+    const PIECE: usize = SECTOR - 37;
+
+    /// A disc of an MLP stream in two tracks, and the first unit of the second: the first to begin in the pack that `split`
+    /// chooses, told the first to begin in each and where each unit starts.
+    fn mlp_disc(tag: &str, units: &[Vec<u8>], split: impl Fn(&[usize], &[usize]) -> usize) -> (Temp, usize) {
+        let (mut starts, mut stream) = (Vec::new(), Vec::new());
+        for u in units {
+            starts.push(stream.len());
+            stream.extend_from_slice(u);
+        }
+        let firsts: Vec<usize> = (0..stream.len().div_ceil(PIECE)).map(|n| starts.partition_point(|s| *s < n * PIECE)).collect();
+        let aob = stream.chunks(PIECE).enumerate().flat_map(|(n, c)| {
+            let unit = firsts[n].min(units.len() - 1);
+            mlp_pack(75 * unit as u64, c, starts[unit].max(n * PIECE) - n * PIECE)
+        }).collect();
+        let split = split(&firsts, &starts);
+        let middle = firsts[split];
+        let mut ifo = ats_ifo(1, &[(256, &[(0, split as u32 - 1), (split as u32, firsts.len() as u32 - 1)])]);
+        set_times(&mut ifo, &[(0, 75 * middle as u32), (75 * middle as u32, 75 * (units.len() - middle) as u32)]);
+        (disc_with(tag, ifo, aob), middle)
+    }
+
     /// Two tracks of one MLP stream, the second starting between sync points: played one after
     /// the other they give every sample once, and seeks in both land on the sample.
     #[test]
@@ -1012,35 +1283,10 @@ pub(crate) mod tests {
         for u in &units {
             decoder.decode(u, &mut samples).unwrap();
         }
-        let mut starts = Vec::new();
-        let mut stream = Vec::new();
-        for u in &units {
-            starts.push(stream.len());
-            stream.extend_from_slice(u);
-        }
-        // Which unit is the first to begin in each pack.
-        const PIECE: usize = SECTOR - 37;
-        let firsts: Vec<usize> = (0..stream.len().div_ceil(PIECE)).map(|n| starts.partition_point(|s| *s < n * PIECE)).collect();
-        assert!(firsts.iter().zip(stream.chunks(PIECE)).enumerate().all(|(n, (f, c))| starts[*f] < n * PIECE + c.len()));
-        let aob: Vec<u8> =
-            stream.chunks(PIECE).enumerate().flat_map(|(n, c)| mlp_pack(75 * firsts[n] as u64, c, starts[firsts[n]] - n * PIECE)).collect();
-        let packs = firsts.len() as u32;
-        let split = (packs / 3..packs).find(|n| units[firsts[*n as usize]].get(4..8) != Some(&MLP_SYNC[..])).unwrap();
-        let middle = firsts[split as usize];
-        let mut ifo = ats_ifo(1, &[(256, &[(0, split - 1), (split, packs - 1)])]);
-        for (j, (from, to)) in [(0, middle), (middle, units.len())].into_iter().enumerate() {
-            let e = SECTOR + 256 + 16 + 20 * j;
-            ifo[e + 6..e + 10].copy_from_slice(&(75 * from as u32).to_be_bytes());
-            ifo[e + 10..e + 14].copy_from_slice(&(75 * (to - from) as u32).to_be_bytes());
-        }
-        let d = Temp::new("mlp", &image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]));
-        let rest = |d: &mut crate::decode::Decoder| {
-            let mut out = Vec::new();
-            while let Some(c) = d.next().unwrap() {
-                out.extend(c.data);
-            }
-            out
-        };
+        let (d, middle) = mlp_disc("mlp", &units, |firsts, starts| {
+            assert!(firsts.iter().enumerate().all(|(n, f)| starts[*f] < (n + 1) * PIECE));
+            (firsts.len() / 3..firsts.len()).find(|n| units[firsts[*n]].get(4..8) != Some(&MLP_SYNC[..])).unwrap()
+        });
         let (first, second) = samples.split_at(middle * 40 * 6);
         for (track, samples) in [(10101, first), (10102, second)] {
             let mut d = crate::decode::Decoder::open(&d.path(), track).unwrap();
@@ -1051,6 +1297,47 @@ pub(crate) mod tests {
                 d.seek(at as f64 / 48000.0).unwrap();
                 assert!(rest(&mut d) == samples[at * 6..], "track {track} from {at}");
             }
+        }
+    }
+
+    /// Tracks of one stream in different formats, the second's first sector beginning with the first's last units: each track
+    /// is in its own.
+    #[test]
+    fn mlp_tracks_in_other_formats() {
+        use crate::mlp::{self, made::{random_stream, Kind, Plan, Rng}};
+        const MLP: Kind = mlp::made::MLP;
+        // The rate's code, the channels' assignment.
+        for (first, second) in [((0, 20), (0, 1)), ((0, 1), (0, 20)), ((0, 1), (1, 1)), ((0, 20), (0, 20))] {
+            let made = |seed, (rate_code, assignment): (u8, u8)| {
+                let units = random_stream(&mut Rng(seed), Plan { rate_code, assignment, units: 1200, spare: 0, loud: false, kind: MLP });
+                let (mut decoder, mut samples) = (mlp::Decoder::new(), Vec::new());
+                units.iter().for_each(|u| assert!(decoder.decode(u, &mut samples).is_ok()));
+                (units, samples, decoder.format().unwrap())
+            };
+            let ((mut units, _, _), (more, samples, format)) = (made(5, first), made(6, second));
+            // The first's last units, in the sector where the second begins, have no sync.
+            loop {
+                let len: usize = units.iter().map(Vec::len).sum();
+                let (mut at, mut last) = (len, units.len());
+                while at - units[last - 1].len() >= len / PIECE * PIECE {
+                    last -= 1;
+                    at -= units[last].len();
+                }
+                if last < units.len() && !units[last..].iter().any(|u| mlp::has_sync(u)) {
+                    break;
+                }
+                units.pop();
+            }
+            let begin = units.len();
+            units.extend(more);
+            // The sector in which the second stream begins.
+            let tag = format!("mlp-{}-{}", first.1 + 100 * first.0, second.1 + 100 * second.0);
+            let (d, middle) = mlp_disc(&tag, &units, |_, starts| starts[begin] / PIECE);
+            assert!(middle < begin, "none of the first's units begins there");
+            let mut d = crate::decode::Decoder::open(&d.path(), 10102).unwrap();
+            assert_eq!((d.fmt.rate, d.fmt.channels as usize), (format.rate, format.channels()), "{first:?} {second:?}");
+            let all = rest(&mut d);
+            assert!(all.len() >= samples.len() && all[all.len() - samples.len()..] == samples, "{first:?} {second:?}");
         }
     }
 }
