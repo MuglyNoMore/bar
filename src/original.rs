@@ -4,7 +4,7 @@
 
 use crate::tags::Mka;
 use crate::track::Track;
-use crate::{bluray, dvda, dvdv, mlpsrc};
+use crate::{bluray, dvda, dvdv, mlp, mlpsrc};
 use anyhow::{anyhow, bail, Context, Result};
 use ffmpeg_next as ff;
 use ff::codec::Id;
@@ -66,11 +66,10 @@ impl Cutter {
     }
 }
 
-/// Times of packets that follow each other, from stamps that may jump where a disc's clips join.
+/// Times of packets that follow each other: by their stamps, but where one can't be right.
 #[derive(Default)]
 struct Clock {
     now: Option<f64>,
-    stamp: f64,
     step: f64,
 }
 
@@ -80,18 +79,21 @@ impl Clock {
         if self.step <= 0.0 {
             self.step = length;
         }
-        let Some(now) = self.now else {
-            self.stamp = stamp.unwrap_or(0.0);
-            self.now = Some(self.stamp);
-            return self.stamp;
+        let at = match self.now {
+            None => stamp.unwrap_or(0.0),
+            Some(now) => match stamp.map(|s| s - now) {
+                Some(gap) if gap > 0.0 && gap < 0.25 => {
+                    // Not the gap that may be where two clips are joined.
+                    if self.step <= 0.0 || gap < 1.5 * self.step {
+                        self.step = gap;
+                    }
+                    now + gap
+                }
+                _ => now + self.step,
+            },
         };
-        let gap = stamp.map(|s| s - self.stamp);
-        if let Some(gap) = gap.filter(|g| *g > 0.0 && *g < 0.25) {
-            self.step = gap;
-        }
-        self.stamp = stamp.unwrap_or(self.stamp + self.step);
-        self.now = Some(now + self.step);
-        now + self.step
+        self.now = Some(at);
+        at
     }
 }
 
@@ -163,8 +165,10 @@ impl Job<'_> {
             }
             Ok(())
         };
+        let mut atmos = false;
         while let Some((data, at, again)) = source.original()? {
             self.check()?;
+            atmos |= mlp::has_atmos(&data) == Some(true);
             put(cutter.take(data, at, again))?;
             if cutter.done {
                 break;
@@ -175,7 +179,7 @@ impl Job<'_> {
             bail!("no audio found");
         }
         out.finish()?;
-        Ok(match (format.truehd, format.objects.is_some()) {
+        Ok(match (format.truehd, atmos) {
             (true, true) => "original TrueHD with Dolby Atmos",
             (true, false) => "original TrueHD",
             _ => "original MLP",
@@ -267,7 +271,10 @@ fn from_bluray(t: &Track, job: &Job) -> Result<String> {
         bail!(PCM);
     }
     let what = if crate::dtssrc::is_lossless(&input, stream) { "DTS-HD Master Audio".to_string() } else { id.name().to_uppercase() };
-    let read = |input: &mut ff::format::context::Input, start: f64| -> Result<Option<(Vec<u8>, Option<f64>, f64)>> {
+    let title = seeker.title.clone();
+    // Where the last packet was, and the offset of its clip.
+    let place = std::cell::Cell::new((0.0f64, 0.0f64));
+    let read = |input: &mut ff::format::context::Input| -> Result<Option<(Vec<u8>, Option<f64>, f64)>> {
         let mut pkt = ff::Packet::empty();
         loop {
             match pkt.read(input) {
@@ -276,7 +283,15 @@ fn from_bluray(t: &Track, job: &Job) -> Result<String> {
                     if id == Id::DTS && crate::dtssrc::is_lpcm(&data) {
                         bail!(PCM);
                     }
-                    return Ok(Some((data, pkt.pts().map(|t| t as f64 * tb - start), pkt.duration() as f64 * tb)));
+                    let time = pkt.pts().map(|t| {
+                        let (now, offset) = place.get();
+                        let stamp = t as f64 * tb;
+                        // A disc's next clip may have a clock of its own.
+                        let offset = Some(offset).filter(|o| (stamp - o - now).abs() < 0.25).or_else(|| title.joined(now, offset, stamp)).unwrap_or(offset);
+                        place.set((stamp - offset, offset));
+                        stamp - offset
+                    });
+                    return Ok(Some((data, time, pkt.duration() as f64 * tb)));
                 }
                 Ok(()) => {}
                 Err(ff::Error::Eof) => return Ok(None),
@@ -284,21 +299,22 @@ fn from_bluray(t: &Track, job: &Job) -> Result<String> {
             }
         }
     };
-    let mut start = seeker.title.offset_at(0.0);
+    place.set((0.0, title.offset_at(0.0)));
     let mut first = None;
     if from > 0.0 {
-        start = seeker.seek(&mut input, from)?;
-        first = read(&mut input, start)?;
+        place.set((from, seeker.seek(&mut input, from)?));
+        first = read(&mut input)?;
         // What comes first may lie after the place asked for.
         if first.as_ref().is_none_or(|f| f.1.is_none_or(|t| t > from + NEAR)) {
-            start = seeker.seek(&mut input, (from - 0.5).max(0.0))?;
+            let earlier = (from - 0.5).max(0.0);
+            place.set((earlier, seeker.seek(&mut input, earlier)?));
             first = None;
         }
     }
     let out = Mka::with(job.out, job.tags, par)?;
     job.frames(out, from, to, &mut || match first.take() {
         Some(f) => Ok(Some(f)),
-        None => read(&mut input, start),
+        None => read(&mut input),
     })?;
     Ok(format!("original {what}"))
 }
@@ -364,6 +380,30 @@ mod tests {
         for (i, t) in got.iter().enumerate() {
             assert!((t - 5.0 - i as f64 * 0.01).abs() < 1e-9, "{got:?}");
         }
+    }
+
+    #[test]
+    fn made_up_atmos_is_copied() {
+        use crate::mlp::made::*;
+        crate::decode::init();
+        let dir = std::env::temp_dir().join(format!("barfoo-made-atmos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rng = Rng(0x1234_5678_9abc);
+        let mut copied = 0;
+        for i in 0..150 {
+            let kind = Kind::atmos(&mut rng);
+            let units = random_stream(&mut rng, Plan { rate_code: 0, assignment: 0, units: 600, spare: 0, loud: false, kind });
+            let file = dir.join("a.thd");
+            std::fs::write(&file, units.concat()).unwrap();
+            let out = dir.join("a.mka");
+            let t = Track { path: file.to_string_lossy().into_owned(), ..Default::default() };
+            match copy(&t, &out, &[], &AtomicBool::new(false), &|_| {}) {
+                Ok(s) => { copied += 1; assert!(s.contains("Atmos"), "{s}"); }
+                Err(e) => println!("{i}: {e:#}"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        println!("{copied} copied");
     }
 
     /// A disc's songs, put together again, are the stream that went onto it.

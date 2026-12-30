@@ -185,6 +185,19 @@ impl Mlp {
         if let Some(t) = time.filter(|_| !self.settled) {
             (self.base, self.count) = (t.max(0.0), 0);
         }
+        // A disc's next clip may have a clock of its own.
+        let now = self.base + self.count as f64 / self.fmt.rate.max(1) as f64;
+        if let (Units::File { bd: Some(bd), start, .. }, Some(t), true) = (&mut self.units, time, self.settled) {
+            if (t - now).abs() > 0.25 {
+                if let Some(offset) = bd.title.joined(now, *start, t + *start) {
+                    let at = t + *start - offset;
+                    *start = offset;
+                    // A clip's first unit starts with it.
+                    let from = bd.title.clips.iter().map(|c| c.start).find(|s| (s - at).abs() < 0.02);
+                    (self.base, self.count) = (from.unwrap_or(at), 0);
+                }
+            }
+        }
         self.data.clear();
         let got = self.decoder.decode(&unit, &mut self.data);
         let samples = match self.decoder.format() {
@@ -195,7 +208,7 @@ impl Mlp {
             }
             None => 0,
         };
-        let again = matches!(got, Ok(0)) && self.count > 0;
+        let again = matches!(got, Ok(0)) && samples > 0;
         let at = self.base + self.count as f64 / self.fmt.rate.max(1) as f64;
         if !again {
             self.count += samples;

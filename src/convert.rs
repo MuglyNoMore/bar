@@ -204,7 +204,9 @@ pub fn spawn(tracks: Vec<Track>, settings: Settings, cancel: Arc<AtomicBool>) ->
                     break;
                 }
                 worker.borrow_mut().begin(i);
-                let r = convert(&tracks[i], &s, &taken, &cancel, &|f| {
+                let t = &tracks[i];
+                let _doing = crate::crashlog::Doing::new(format!("{} #{} ({}) as {:?}", t.path, t.subtrack, t.codec, s.codec));
+                let report = |f| {
                     let _ = tx.send(Progress::At(i, f));
                     let mut worker = worker.borrow_mut();
                     let (change, left) = worker.progress(f);
@@ -217,7 +219,10 @@ pub fn spawn(tracks: Vec<Track>, settings: Settings, cancel: Arc<AtomicBool>) ->
                     if f < 1.0 {
                         worker.hold(&cancel);
                     }
-                });
+                };
+                // A track that trips a fault in barfoo is reported, and the others go on.
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert(t, &s, &taken, &cancel, &report)))
+                    .unwrap_or_else(|p| Err(anyhow::anyhow!("barfoo failed at it ({})", crate::errlog::panic_text(&*p))));
                 if r.is_err() {
                     worker.borrow_mut().failed();
                 }

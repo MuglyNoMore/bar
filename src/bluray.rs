@@ -368,6 +368,12 @@ impl Title {
         before.take_while(|c| (c.in_time - c.start - offset).abs() < 0.001).last().map_or(0.0, |c| c.start)
     }
 
+    /// A packet around `now` has a stamp (in seconds) that doesn't go on where the last one was: the offset of
+    /// the clip that begins there with it.
+    pub fn joined(&self, now: f64, offset: f64, stamp: f64) -> Option<f64> {
+        self.clips.iter().filter(|c| (c.start - now).abs() < 1.0).map(|c| (c.start, c.in_time - c.start)).find(|(start, o)| (o - offset).abs() > 0.001 && (stamp - o - start).abs() < 1.0).map(|c| c.1)
+    }
+
     /// Songs: the chapters, with a stub of under two seconds at the end folded into the one
     /// before. A playlist without chapters is one song. At most 99 (the subtrack numbering).
     pub fn songs(&self) -> Vec<(f64, f64)> {
@@ -533,7 +539,8 @@ impl ClipFile {
     fn open(bd: &Handle, id: &str) -> Option<Self> {
         let name = CString::new(format!("BDMV/STREAM/{id}.m2ts")).ok()?;
         let f = unsafe { bd_open_file_dec(bd.0, name.as_ptr()) };
-        (!f.is_null()).then_some(ClipFile(f, 0))
+        // Only made for a file that is open: dropping it closes the file.
+        (!f.is_null()).then(|| ClipFile(f, 0))
     }
 
     fn seek(&mut self, to: u64) -> bool {
