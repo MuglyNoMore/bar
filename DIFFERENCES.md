@@ -9,14 +9,11 @@ number is only in the branch's name: the program still calls itself 0.1.2.
 | Convert to MKA (original track, not converted; keeps Dolby Atmos and DTS:X) | Yes | Yes | No |
 | Setting: empty all playlists when barfoo closes | Yes, **on** by default on Windows | Yes, **off** by default | No, only the tick for a single playlist |
 | `crash.log` beside `barfoo.db` | Yes | Yes | No |
-| Name files from the XML used for tagging | Yes | No | No |
+| Name files from the XML used for tagging | Yes | Yes | No |
 
 Everything else is the same in all three.
 
-## Only in this branch
+## The one difference from the pull request
 
-- **Naming files from the tagging XML**, in Look up tags: renames audio files and disc images in their folder, with a pattern for each. A
-  disc's XML and a hybrid WavPack's correction file are renamed along with it. It is in `src/fileops.rs`, `src/ui/lookup.rs`,
-  `src/ui/actions.rs`, `src/titlefmt.rs` and `src/metabase.rs`.
-- **Playlists are emptied on close unless told otherwise.** On Windows this is so until it is changed in Settings > Library, or while a
-  file named `keep-playlist` is beside the program. The code is in `src/db.rs`.
+**Playlists are emptied on close unless told otherwise.** In this branch, on Windows, this is so until it is changed in Settings > Library,
+or while no file named `keep-playlist` is beside the program. In the pull request it is off until it is ticked. The code is in `src/db.rs`.
