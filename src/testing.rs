@@ -76,8 +76,15 @@ pub fn told(from: &str, args: &[&str]) -> Vec<u8> {
 /// The samples that it makes of a file's sound with this number, left-justified.
 pub fn floats(from: &str, stream: usize) -> Vec<i32> {
     let to = Temp(path("floats"));
+    // Opus by the decoder that barfoo has: the program may prefer the other one.
+    let file = std::fs::read(from).unwrap();
+    let opus = file.windows(8).any(|w| w == b"OpusHead" || &w[..4] == b"dOps").then(|| crate::avcodec::decoder_name(crate::demux::Codec::Opus)).flatten();
+    let by = format!("-c:a:{stream}");
+    let mut args = opus.as_ref().map_or(vec![], |name| vec![&by[..], name]);
+    let map = format!("0:a:{stream}");
     // libopus gives 16 bits unless asked.
-    ffmpeg(&["-request_sample_fmt", "flt", "-i", from, "-map", &format!("0:a:{stream}"), "-f", "f32le", to.path()]);
+    args.extend(["-request_sample_fmt", "flt", "-i", from, "-map", &map, "-f", "f32le", to.path()]);
+    ffmpeg(&args);
     let data = std::fs::read(to.path()).unwrap();
     data.as_chunks::<4>().0.iter().map(|b| (f64::from(f32::from_le_bytes(*b)) * 2147483648.0) as i32).collect()
 }

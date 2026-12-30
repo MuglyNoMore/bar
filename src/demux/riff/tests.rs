@@ -36,6 +36,27 @@ fn all(d: &mut Input) -> Vec<Packet> {
 /// What is heard from here on, and when it begins. Holes in it are filled with silence.
 fn heard(d: &mut Input, most: usize) -> (i64, Vec<i32>) {
     let channels = usize::from(d.stream().params.channels);
+    // What barfoo decodes by itself: libavcodec may have no decoder for it.
+    if let Ok(mut c) = decoder(&d.stream().params) {
+        let (mut out, mut p, mut first) = (Vec::new(), Packet::default(), None);
+        while out.len() < most.saturating_mul(channels) && d.read(&mut p).unwrap() {
+            let begin = *first.get_or_insert(p.time.unwrap());
+            let mut some = Vec::new();
+            c.decode(&p.data, &mut some).unwrap();
+            if c.float_bits() == Some(64) {
+                some = some.as_chunks::<2>().0.iter().map(|w| {
+                    let [a, b] = w.map(i32::to_ne_bytes);
+                    (f64::from_ne_bytes([a, b].concat().try_into().unwrap()) * 2147483648.0) as i32
+                }).collect();
+            }
+            out.resize(out.len().max((p.time.unwrap_or(begin + (out.len() / channels) as i64) - begin) as usize * channels), 0);
+            out.extend(some);
+        }
+        if let Length::Exact(end) = d.stream().length {
+            out.truncate((end - first.unwrap()) as usize * channels);
+        }
+        return (first.unwrap(), out);
+    }
     let mut c = Decoder::new(d.stream()).unwrap();
     let (mut out, mut p, mut first, mut ended) = (Vec::new(), Packet::default(), None, false);
     while out.len() < most * channels {
@@ -114,8 +135,16 @@ fn packets_as_ffmpegs() {
         assert!((-10..rate / 7).contains(&(len - 4 * rate)), "{k}: {:?}", s.length);
         assert!((end - 4 * rate).abs() < rate / 7, "{k}: {end}");
         assert!(ours.windows(2).all(|w| w[0].frames == 0 || w[1].time == Some(w[0].time.unwrap() + i64::from(w[0].frames))), "{k}");
+        if ["pcm_s", "pcm_u", " tta"].iter().any(|c| args.contains(c) || k.contains(c)) {
+            assert!(heard(&mut open(&f.0, Want::Audio).unwrap(), usize::MAX) == (0, integers(&f.0)), "{k}: other samples");
+        }
         sought(&f.0);
     }
+}
+
+/// The samples that FFmpeg's program makes of a file without loss, left-justified.
+fn integers(path: &str) -> Vec<i32> {
+    told(path, &["-f", "s32le"]).as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect()
 }
 
 /// WAV files are cut to what they say they have.
