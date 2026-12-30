@@ -16,6 +16,7 @@ mod edit;
 mod remux;
 mod ogg;
 mod mp4;
+pub use remux::flac_to_mka;
 use remux::{remux, Edit};
 pub(crate) use edit::replace;
 

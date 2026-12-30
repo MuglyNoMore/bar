@@ -231,7 +231,8 @@ pub fn convert(ui: &Rc<Ui>) {
     g.attach(&preview_scroll, 1, 17, 2, 1);
     row(&g, 18, "If a file exists", &exists);
     let note = label("Changed audio is worked on in 64-bit float and dithered (TPDF) when the bit depth goes down. \
-                      MP3 and AAC take 24-bit input; MP3 is limited to stereo at 48 kHz, AAC to 96 kHz.");
+                      MP3 and AAC take 24-bit input; MP3 is limited to stereo at 48 kHz, AAC to 96 kHz. \
+                      MKA holds the same lossless audio as FLAC.");
     note.set_wrap(true);
     note.add_css_class("dim-label");
     g.attach(&note, 0, 19, 3, 1);

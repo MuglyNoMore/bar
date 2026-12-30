@@ -7,6 +7,8 @@ use std::path::Path;
 pub(super) enum Edit {
     FastStart,
     RemoveAll,
+    /// Only these tags, in FFmpeg's names.
+    Only(Vec<(String, String)>),
 }
 
 pub(super) fn remux(path: &str, edit: Edit) -> Result<()> {
@@ -21,12 +23,22 @@ pub(super) fn remux(path: &str, edit: Edit) -> Result<()> {
     })
 }
 
+/// Put a FLAC file's audio into a Matroska file, with `tags` (as `ffmpeg_pairs` gives them).
+pub fn flac_to_mka(from: &Path, to: &Path, tags: &[(String, String)]) -> Result<()> {
+    copy(&crate::vfs::plain(from.to_owned()), &crate::vfs::plain(to.to_owned()), "matroska", &Edit::Only(tags.to_vec()))
+}
+
 fn copy(from: &Path, to: &Path, format: &str, edit: &Edit) -> Result<()> {
     use ff::media::Type;
     ensure!(from.to_str().is_some() && to.to_str().is_some(), "invalid file name");
     let mut input = ff::format::input(from).context("read streams")?;
     let mut output = ff::format::output_as(to, format).context("open output")?;
-    let keep = !matches!(edit, Edit::RemoveAll);
+    let keep = matches!(edit, Edit::FastStart);
+    if let Edit::Only(tags) = edit {
+        let mut all = ff::Dictionary::new();
+        tags.iter().filter(|(_, v)| !v.is_empty()).for_each(|(k, v)| all.set(k, v));
+        output.set_metadata(all);
+    }
     if keep {
         output.set_metadata(input.metadata().to_owned());
         for c in input.chapters() {

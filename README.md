@@ -135,7 +135,7 @@ barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
 
 ## Utilities
 
-- **Converter** to FLAC, WavPack, MP3 or AAC, with optional remixing, resampling and bit-depth
+- **Converter** to FLAC, WavPack, MP3, AAC or MKA (FLAC in Matroska), with optional remixing, resampling and bit-depth
   reduction. **SoX precision** below **Sample rate** is remembered separately from playback.
   It affects rate changes, including DSD to PCM. Audio you don't change stays bit-exact. Processing is done in 64-bit float, with
   TPDF dither. Uses as many threads as it measures to be fastest, or as many as you set, and
