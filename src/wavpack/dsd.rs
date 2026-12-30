@@ -26,6 +26,7 @@ use crate::flac::Md5;
 use anyhow::{bail, ensure, Context, Result};
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
+use std::sync::OnceLock;
 
 /// The numbers of the fields that hold DSD audio and the MD5 of what wasn't a WAV.
 pub(super) const AUDIO: usize = 14;
@@ -363,9 +364,22 @@ fn start_table(rate: i32) -> [i32; 256] {
     table
 }
 
+compiled! {
+    /// How far two tables are from each other.
+    fn apart(a: &[i32; 256], b: &[i32; 256]) -> i32 as apart_plain
+}
+#[inline(always)]
+fn apart_plain(a: &[i32; 256], b: &[i32; 256]) -> i32 {
+    a.iter().zip(b).map(|(a, b)| (b - a).abs() >> 8).sum()
+}
 /// The rate whose starting table is most like this one.
 fn nearest_rate(table: &[i32; 256]) -> i32 {
-    let error = |rate| -> i32 { start_table(rate).iter().zip(table).map(|(a, b)| (b - a).abs() >> 8).sum() };
+    // Making one takes much longer than comparing it.
+    static KNOWN: [OnceLock<Box<[i32; 256]>>; 128] = [const { OnceLock::new() }; 128];
+    let error = |rate: i32| match KNOWN.get(rate as usize) {
+        Some(known) => apart(known.get_or_init(|| Box::new(start_table(rate))), table),
+        None => apart(&start_table(rate), table),
+    };
     let mut least = error(0);
     let mut rate = 0;
     loop {
@@ -398,6 +412,13 @@ impl Filter {
         let f = |i: usize| (b[i] as i32) << 12;
         let factor = i16::from_le_bytes([b[5], b[6]]) as i32;
         Self { f1: f(0), f2: f(1), f3: f(2), f4: f(3), f5: f(4), slope: 0, factor, value: 0 }.predict()
+    }
+    /// All of its numbers, in their order.
+    fn numbers(&self) -> [i32; 8] {
+        [self.f1, self.f2, self.f3, self.f4, self.f5, self.slope, self.factor, self.value]
+    }
+    fn of([f1, f2, f3, f4, f5, slope, factor, value]: [i32; 8]) -> Self {
+        Self { f1, f2, f3, f4, f5, slope, factor, value }
     }
     fn bytes(&self) -> [u8; 7] {
         let f = |f: i32| (f >> 12) as u8;
@@ -1318,7 +1339,8 @@ pub(super) fn tests_agree(data: &[u8]) {
         let at = write_plain::<N>(data, &mut a, &mut c, &mut out, 0, limit);
         assert_eq!(at, vector::write_high::<N>(data, &mut b, &mut d, &mut other, 0, limit));
         assert!(out[..at] == other[..at] && a.table == b.table && (c.low, c.range) == (d.low, d.range));
-        for (f, g) in a.filters[..N].iter().zip(&b.filters) {
+        // Also the filter of a second channel that isn't there: a block of two may come next.
+        for (f, g) in a.filters.iter().zip(&b.filters) {
             assert_eq!((f.bytes(), f.slope, f.value, f.f1), (g.bytes(), g.slope, g.value, g.f1));
         }
     }

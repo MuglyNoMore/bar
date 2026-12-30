@@ -55,11 +55,17 @@
 //!   high order (24-bit audio at the higher compression levels) use it, as four channels of
 //!   those need more registers than AVX2 has.
 //!
+//! On Intel's processors the second copy goes further. The bits of two frames are read by turns
+//! (`frame::read_two`), as a Rice code, too, waits for the one before it, longer than on
+//! AMD's. The next frame's header is looked for in what is buffered, and if the first frame
+//! turns out not to end there, what was read of the second is dropped. And their predictions
+//! have loops with other multiplications (the module `x86`).
+//!
 //! Both copies give the same samples and the same error reports for any input, and
 //! [`Options::portable_code_only`] forces the first, which is how the tests prove it. The
 //! `unsafe` code is confined to calling the second copy after the processor has been asked
 //! (in the modules `frame` and `crc`), to calling the AVX-512 loop likewise, to the bit reader's
-//! load, to the loads and stores of the vector code, and to MD5's assembly. Other architectures use the first copy's source, and 64-bit ARM
+//! load, to the assembly that reads two frames' codes (`bitreader::two`) and one of the prediction loops, to the loads and stores of the vector code, and to MD5's assembly. Other architectures use the first copy's source, and 64-bit ARM
 //! with it NEON's version of the second pass, for two channels at once (the module `arm`), and
 //! of CRC-16 (`crc/arm`).
 //!
@@ -73,6 +79,7 @@
 //!   Rice parameters chosen absurdly small), and it bounds what damaged input can make the
 //!   decoder buffer: at most twice the largest such frame, about 34 MiB for the largest header
 //!   the format allows, and 0.5 MiB for stereo blocks of 4096.
+//! - A seek that fails by the seek table is tried once more without it, as the table may be wrong.
 //! - Seeking in a stream whose stream info gives no total: libFLAC then guesses the upper bound
 //!   of its search and can fail to find samples near the end. Here the guess is replaced as
 //!   soon as the search learns better, so those seeks succeed.
@@ -87,7 +94,7 @@
 
 mod frame;
 mod input;
-mod output;
+pub(crate) mod output;
 mod restore;
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 mod arm;
@@ -102,6 +109,7 @@ use super::format::{
     MetadataBlock, SeekPoint, StreamInfo, VorbisComment, BLOCK_PADDING, SEEKPOINT_PLACEHOLDER, STREAM_MARKER,
 };
 use super::md5::Md5;
+use super::pack;
 use super::metadata_read;
 use frame::{Assignment, Fault, FrameHeader, HeaderContext, HeaderOutcome, ReadFrame, MAX_HEADER_LENGTH};
 use input::Input;
@@ -126,7 +134,8 @@ pub struct Options {
 /// Where a sample sits in the `i32` it is delivered in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Justify {
-    /// The sample's value as it is: a 16-bit sample is between -32768 and 32767.
+    /// The sample's value as it is: a 16-bit sample is between -32768 and 32767. For tests.
+    #[cfg(test)]
     Right,
     /// Shifted up to fill the `i32`: full scale is the same at every sample size.
     Left,
@@ -148,62 +157,16 @@ pub struct BlockInfo {
     pub sample_rate: u32,
 }
 
-/// A block of decoded audio, one slice per channel, borrowed from the decoder's buffers.
-#[derive(Clone, Copy, Debug)]
-pub struct Block<'a> {
-    info: BlockInfo,
-    /// The channels one after another, `stride` apart, or one channel's worth of zeros shared
-    /// by every channel of a silent block (`stride` 0).
-    planes: &'a [i32],
-    stride: usize,
-    /// Samples at the start of each channel that are not part of the block.
-    skip: usize,
-}
-
-impl<'a> Block<'a> {
-    pub fn info(&self) -> BlockInfo {
-        self.info
-    }
-
-    /// Number of the block's first sample.
-    pub fn first_sample(&self) -> u64 {
-        self.info.first_sample
-    }
-
-    /// Samples per channel.
-    pub fn samples(&self) -> usize {
-        self.info.samples as usize
-    }
-
-    pub fn channels(&self) -> usize {
-        self.info.channels as usize
-    }
-
-    pub fn bits_per_sample(&self) -> u32 {
-        self.info.bits_per_sample
-    }
-
-    pub fn sample_rate(&self) -> u32 {
-        self.info.sample_rate
-    }
-
-    /// The samples of one channel, right-justified. Empty if there is no such channel.
-    pub fn channel(&self, index: usize) -> &'a [i32] {
-        if index >= self.channels() {
-            return &[];
+impl BlockInfo {
+    /// A frame without its first `skip` samples.
+    fn of(header: &FrameHeader, skip: u32) -> BlockInfo {
+        BlockInfo {
+            first_sample: header.sample_number.wrapping_add(u64::from(skip)),
+            samples: header.blocksize - skip,
+            channels: header.channels,
+            bits_per_sample: header.bits_per_sample,
+            sample_rate: header.sample_rate,
         }
-        let start = index * self.stride + self.skip;
-        self.planes.get(start..start + self.samples()).unwrap_or(&[])
-    }
-
-    /// Appends the block to `out` as interleaved samples.
-    pub fn interleave_into(&self, out: &mut Vec<i32>, justify: Justify) {
-        let mut planes: [&[i32]; 8] = [&[]; 8];
-        let channels = self.channels().min(8);
-        for (index, plane) in planes.iter_mut().enumerate().take(channels) {
-            *plane = self.channel(index);
-        }
-        output::interleave(out, &planes[..channels], shift_for(justify, self.info.bits_per_sample));
     }
 }
 
@@ -271,6 +234,7 @@ const MAX_FRAME_BYTES: usize = 64 + 8 * (512 + 65535 * BYTES_PER_SAMPLE_LIMIT);
 
 fn shift_for(justify: Justify, bits_per_sample: u32) -> u32 {
     match justify {
+        #[cfg(test)]
         Justify::Right => 0,
         Justify::Left => 32u32.saturating_sub(bits_per_sample),
     }
@@ -301,16 +265,6 @@ struct SilenceRun {
     channels: u32,
     bits_per_sample: u32,
     sample_rate: u32,
-}
-
-/// What `step` produced.
-enum Delivered {
-    /// The block is in the sample buffers.
-    Frame { info: BlockInfo, skip: usize, stride: usize },
-    /// The block is silence.
-    Silence(BlockInfo),
-    /// The block has already been appended to the caller's vector.
-    Appended(BlockInfo),
 }
 
 /// A frame decoded ahead of its turn, together with the frame before it (see
@@ -355,6 +309,8 @@ pub struct Decoder<R> {
     tags: Option<usize>,
     /// Stream offset of the first frame (0 if the metadata did not end properly).
     first_frame_offset: u64,
+    /// See [`Self::first_sample`].
+    first_sample: Option<u64>,
     /// Stream offset where the search for audio began.
     audio_start: u64,
 
@@ -377,10 +333,10 @@ pub struct Decoder<R> {
     /// comes.
     ahead_samples: Vec<i32>,
     ahead: Option<Ahead>,
-    /// A side channel of 33-bit samples.
+    /// Read the bits of two frames by turns.
+    by_turns: bool,
+    /// A side channel whose samples need 33 bits.
     wide: Vec<i64>,
-    /// Zeros for silent blocks.
-    silence_samples: Vec<i32>,
     /// Scratch space for the bytes that go into the MD5.
     packed: Vec<u8>,
     pending: Option<Pending>,
@@ -400,8 +356,8 @@ pub struct Decoder<R> {
 
 impl<R: Read> Decoder<R> {
     /// Opens a stream: skips any ID3v2 tags in front, checks the `fLaC` marker and reads all the
-    /// metadata. The first call to [`Self::next_block`] or [`Self::read_interleaved`] gives the
-    /// first block of audio.
+    /// metadata. The first call to [`Self::read_interleaved`] gives the first block of
+    /// audio.
     pub fn new(reader: R) -> Result<Self> {
         Self::with_options(reader, Options::default())
     }
@@ -417,6 +373,7 @@ impl<R: Read> Decoder<R> {
             seek_table: None,
             tags: None,
             first_frame_offset: 0,
+            first_sample: None,
             audio_start: 0,
             fixed_block_size: 0,
             samples_decoded: 0,
@@ -432,8 +389,8 @@ impl<R: Read> Decoder<R> {
             samples: Vec::new(),
             ahead_samples: Vec::new(),
             ahead: None,
+            by_turns: frame::reading_two_pays(options.portable_code_only),
             wide: Vec::new(),
-            silence_samples: Vec::new(),
             packed: Vec::new(),
             pending: None,
             pending_offset: 0,
@@ -455,7 +412,7 @@ impl<R: Read> Decoder<R> {
         &self.stream_info
     }
 
-    /// Every metadata block, in stream order. Padding is listed by its length only.
+    /// Every metadata block, in stream order.
     pub fn metadata(&self) -> &[MetadataBlock] {
         &self.metadata
     }
@@ -475,41 +432,17 @@ impl<R: Read> Decoder<R> {
         self.tags().and_then(metadata_read::channel_mask)
     }
 
-    /// The stream's seek table, if it has one.
-    pub fn seek_table(&self) -> Option<&[SeekPoint]> {
-        match self.seek_table.and_then(|i| self.metadata.get(i)) {
-            Some(MetadataBlock::SeekTable(points)) => Some(points),
-            _ => None,
-        }
+    /// The number the stream's first sample has, by the header of its first frame: not 0 in a stream cut from
+    /// a longer one. `None` when what follows the metadata is no frame header.
+    pub fn first_sample(&self) -> Option<u64> {
+        self.first_sample
     }
 
-    /// Decodes the next block. The samples are borrowed from the decoder, one slice per
-    /// channel, right-justified. `None` at the end of the stream.
-    ///
-    /// An `Err` is an I/O error, or [`Error::Decode`] when the stream ended and not one frame
-    /// of it could be decoded. Damage that could be skipped is not an error: see
-    /// [`Self::take_errors`].
-    pub fn next_block(&mut self) -> Result<Option<Block<'_>>> {
-        Ok(match self.step(None)? {
-            None => None,
-            Some(Delivered::Frame { info, skip, stride }) => Some(Block { info, planes: &self.samples, stride, skip }),
-            Some(Delivered::Silence(info)) => Some(Block { info, planes: &self.silence_samples, stride: 0, skip: 0 }),
-            // `step` appends only when it is given a vector.
-            Some(Delivered::Appended(info)) => Some(Block { info, planes: &[], stride: 0, skip: 0 }),
-        })
-    }
-
-    /// Decodes the next block and appends it to `out` as interleaved samples:
-    /// `samples * channels` values, the channels of each sample in order. Returns the block's
-    /// description, or `None` at the end of the stream (errors as for [`Self::next_block`]).
-    ///
-    /// This is the fastest way to get interleaved audio: for stereo the decorrelation, the
-    /// interleaving and the justification are done in one pass.
-    pub fn read_interleaved(&mut self, out: &mut Vec<i32>, justify: Justify) -> Result<Option<BlockInfo>> {
-        Ok(match self.step(Some((out, justify)))? {
-            None => None,
-            Some(Delivered::Appended(info) | Delivered::Silence(info) | Delivered::Frame { info, .. }) => Some(info),
-        })
+    /// The stream info's total, 0 when it gives none. Numbers count from the start of the stream this one was cut from, if it
+    /// was: a total that isn't past the first of them can't be that stream's, and says nothing of the last one here.
+    fn total_samples(&self) -> u64 {
+        let total = if self.has_stream_info { self.stream_info.total_samples } else { 0 };
+        if total > self.first_sample.unwrap_or(0) { total } else { 0 }
     }
 
     /// Sample number of the next block: where decoding stands in the stream.
@@ -586,6 +519,13 @@ impl<R: Read> Decoder<R> {
         if !self.has_stream_info && !self.prime_from_first_frame()? {
             return Err(Error::Metadata("no stream info block, and no frame to take its place"));
         }
+        if self.pending.is_none() {
+            self.input.fill(MAX_HEADER_LENGTH)?;
+            let data = self.input.data();
+            if let (Some(0), HeaderOutcome::Header(header)) = (find_sync(data), frame::parse_header(data, &self.header_context())) {
+                self.first_sample = Some(header.sample_number);
+            }
+        }
         if self.options.verify_md5 && self.has_stream_info && self.stream_info.md5 != [0; 16] {
             self.md5 = Some(Md5::new());
         }
@@ -613,7 +553,7 @@ impl<R: Read> Decoder<R> {
                 if !self.input.skip(u64::from(length))? {
                     return Err(TRUNCATED);
                 }
-                self.metadata.push(MetadataBlock::Padding(length));
+                self.metadata.push(MetadataBlock::Other);
             } else {
                 let body = self.input.read_vec(length as usize)?;
                 if body.len() < length as usize {
@@ -664,6 +604,7 @@ impl<R: Read> Decoder<R> {
                 bits_per_sample: pending.header.bits_per_sample,
                 ..StreamInfo::default()
             };
+            self.first_sample = Some(pending.header.sample_number);
         }
         Ok(true)
     }
@@ -760,9 +701,9 @@ impl<R: Read> Decoder<R> {
                     (Verdict::Frame { header: ahead.header, wide_side: false, length: ahead.length }, None)
                 }
                 None => {
-                    let Self { input, samples, ahead_samples, wide, .. } = self;
+                    let Self { input, samples, ahead_samples, wide, by_turns, .. } = self;
                     let ahead_samples = look_ahead.then_some(ahead_samples);
-                    judge_frame(input.data(), at_eof, &context, samples, wide, ahead_samples, portable)
+                    judge_frame(input.data(), at_eof, &context, samples, wide, ahead_samples, *by_turns, portable)
                 }
             };
             match verdict {
@@ -796,8 +737,8 @@ impl<R: Read> Decoder<R> {
 
     /// Drops a frame that parsed but turned out to be bad, and goes back to just after its sync
     /// code to search on, as libFLAC does.
-    fn reject(&mut self, kind: FrameErrorKind, raw: &RawFrame) {
-        self.report(kind, raw.offset);
+    fn reject(&mut self, raw: &RawFrame) {
+        self.report(FrameErrorKind::OutOfBounds, raw.offset);
         self.error_has_been_sent = false;
         self.input.rewind_to(raw.offset + 2);
     }
@@ -831,8 +772,8 @@ impl<R: Read> Decoder<R> {
         let total = blocksize * header.channels as usize;
         let wide = if raw.wide_side { self.wide.get(..blocksize) } else { None };
         let Some(planes) = self.samples.get_mut(..total) else { return false };
-        if !output::finish_planar(planes, blocksize, header.assignment, wide, header.bits_per_sample) {
-            self.reject(FrameErrorKind::OutOfBounds, &raw);
+        if !output::finish_planar(planes, blocksize, header.assignment, wide, header.bits_per_sample, self.options.portable_code_only) {
+            self.reject(&raw);
             return false;
         }
 
@@ -881,15 +822,15 @@ impl<R: Read> Decoder<R> {
         true
     }
 
-    /// Adds a block to the running MD5.
-    fn hash_planes(md5: &mut Md5, packed: &mut Vec<u8>, planes: &[&[i32]], bits_per_sample: u32) {
-        output::pack_for_md5(packed, planes, (bits_per_sample as usize + 7) / 8);
-        md5.update(packed);
-    }
-
-    /// Produces the next block: silence that is due, the frame that is waiting, or a newly
-    /// decoded frame. With `sink`, the block is appended there as interleaved samples.
-    fn step(&mut self, mut sink: Option<(&mut Vec<i32>, Justify)>) -> Result<Option<Delivered>> {
+    /// Decodes the next block and appends it to `out` as interleaved samples:
+    /// `samples * channels` values, the channels of each sample in order. Returns the block's
+    /// description, or `None` at the end of the stream. A block is silence that is due, the frame
+    /// that is waiting, or a newly decoded frame.
+    ///
+    /// An `Err` is an I/O error, or [`Error::Decode`] when the stream ended and not one frame
+    /// of it could be decoded. Damage that could be skipped is not an error: see
+    /// [`Self::take_errors`].
+    pub fn read_interleaved(&mut self, out: &mut Vec<i32>, justify: Justify) -> Result<Option<BlockInfo>> {
         loop {
             // Silence standing in for lost frames comes before the frame that revealed the gap.
             if let Some(run) = self.silence.as_mut() {
@@ -910,18 +851,8 @@ impl<R: Read> Decoder<R> {
                         self.packed.resize(count * ((info.bits_per_sample as usize + 7) / 8), 0);
                         md5.update(&self.packed);
                     }
-                    return Ok(Some(match sink.as_mut() {
-                        Some((out, _)) => {
-                            out.resize(out.len() + count, 0);
-                            Delivered::Appended(info)
-                        }
-                        None => {
-                            if self.silence_samples.len() < samples as usize {
-                                self.silence_samples.resize(samples as usize, 0);
-                            }
-                            Delivered::Silence(info)
-                        }
-                    }));
+                    out.resize(out.len() + count, 0);
+                    return Ok(Some(info));
                 }
                 self.silence = None;
             }
@@ -930,29 +861,18 @@ impl<R: Read> Decoder<R> {
                 let header = pending.header;
                 let stride = header.blocksize as usize;
                 let skip = (pending.skip as usize).min(stride);
-                let info = BlockInfo {
-                    first_sample: header.sample_number.wrapping_add(skip as u64),
-                    samples: (stride - skip) as u32,
-                    channels: header.channels,
-                    bits_per_sample: header.bits_per_sample,
-                    sample_rate: header.sample_rate,
-                };
-                if self.md5.is_some() || sink.is_some() {
-                    let mut planes: [&[i32]; 8] = [&[]; 8];
-                    let channels = (header.channels as usize).min(8);
-                    for (plane, whole) in planes.iter_mut().zip(self.samples.chunks_exact(stride.max(1))).take(channels) {
-                        *plane = &whole[skip..];
-                    }
-                    let planes = &planes[..channels];
-                    if let Some(md5) = self.md5.as_mut() {
-                        Self::hash_planes(md5, &mut self.packed, planes, header.bits_per_sample);
-                    }
-                    if let Some((out, justify)) = sink.as_mut() {
-                        output::interleave(out, planes, shift_for(*justify, header.bits_per_sample));
-                        return Ok(Some(Delivered::Appended(info)));
-                    }
+                let mut planes: [&[i32]; 8] = [&[]; 8];
+                let channels = (header.channels as usize).min(8);
+                for (plane, whole) in planes.iter_mut().zip(self.samples.chunks_exact(stride.max(1))).take(channels) {
+                    *plane = &whole[skip..];
                 }
-                return Ok(Some(Delivered::Frame { info, skip, stride }));
+                let planes = &planes[..channels];
+                if let Some(md5) = self.md5.as_mut() {
+                    output::pack_for_md5(&mut self.packed, planes, (header.bits_per_sample as usize + 7) / 8);
+                    md5.update(&self.packed);
+                }
+                output::interleave(out, planes, shift_for(justify, header.bits_per_sample));
+                return Ok(Some(BlockInfo::of(&header, skip as u32)));
             }
 
             if self.finished {
@@ -972,49 +892,38 @@ impl<R: Read> Decoder<R> {
             // The common case for interleaved stereo: finish the frame straight into the
             // caller's vector, one pass over the two channels.
             let header = raw.header;
-            if let Some((out, justify)) = sink.as_mut() {
-                if header.channels == 2
-                    && !raw.wide_side
-                    && self.trim_to.is_none()
-                    && !self.is_after_gap(&header)
-                {
-                    let blocksize = header.blocksize as usize;
-                    let shift = shift_for(*justify, header.bits_per_sample);
-                    let start = out.len();
-                    let finished = match self.samples.get(..2 * blocksize) {
-                        Some(planes) => {
-                            let (first, second) = planes.split_at(blocksize);
-                            output::finish_stereo_interleaved(
-                                out,
-                                first,
-                                second,
-                                header.assignment,
-                                header.bits_per_sample,
-                                shift,
-                                self.options.portable_code_only,
-                            )
-                        }
-                        None => false,
-                    };
-                    if !finished {
-                        self.reject(FrameErrorKind::OutOfBounds, &raw);
-                        continue;
+            if header.channels == 2 && !raw.wide_side && self.trim_to.is_none() && !self.is_after_gap(&header) {
+                let blocksize = header.blocksize as usize;
+                let shift = shift_for(justify, header.bits_per_sample);
+                let start = out.len();
+                let finished = match self.samples.get(..2 * blocksize) {
+                    Some(planes) => {
+                        let (first, second) = planes.split_at(blocksize);
+                        output::finish_stereo_interleaved(
+                            out,
+                            first,
+                            second,
+                            header.assignment,
+                            header.bits_per_sample,
+                            shift,
+                            self.options.portable_code_only,
+                        )
                     }
-                    if let Some(md5) = self.md5.as_mut() {
-                        let bytes = (header.bits_per_sample as usize + 7) / 8;
-                        output::pack_interleaved_for_md5(&mut self.packed, &out[start..], bytes, shift);
-                        md5.update(&self.packed);
-                    }
-                    self.error_has_been_sent = false;
-                    self.accept(&header);
-                    return Ok(Some(Delivered::Appended(BlockInfo {
-                        first_sample: header.sample_number,
-                        samples: header.blocksize,
-                        channels: 2,
-                        bits_per_sample: header.bits_per_sample,
-                        sample_rate: header.sample_rate,
-                    })));
+                    None => false,
+                };
+                if !finished {
+                    self.reject(&raw);
+                    continue;
                 }
+                if let Some(md5) = self.md5.as_mut() {
+                    let bytes = (header.bits_per_sample as usize + 7) / 8;
+                    self.packed.clear();
+                    pack::interleaved(&mut self.packed, &out[start..], bytes, shift);
+                    md5.update(&self.packed);
+                }
+                self.error_has_been_sent = false;
+                self.accept(&header);
+                return Ok(Some(BlockInfo::of(&header, 0)));
             }
             // Everything else is finished in place and handed out by the code above.
             self.finish_into_pending(raw);
@@ -1023,6 +932,31 @@ impl<R: Read> Decoder<R> {
 }
 
 impl<R: Read + Seek> Decoder<R> {
+    /// The number of the sample after the last whole frame, for a stream whose info gives no total. It is looked for from the
+    /// end, so nothing can be read afterwards.
+    pub fn end(mut self) -> Result<Option<u64>> {
+        let length = self.input.stream_length()?;
+        self.is_seeking = true;
+        let mut back = 1u64 << 16;
+        loop {
+            let from = length.saturating_sub(back).max(self.first_frame_offset);
+            self.input.seek_to(from)?;
+            self.ahead = None;
+            self.unparseable_frame_count = 0;
+            let mut end = None;
+            while let Some(raw) = self.read_frame()? {
+                let header = raw.header;
+                if self.finish_into_pending(raw) {
+                    end = Some(header.sample_number.saturating_add(u64::from(header.blocksize)));
+                }
+            }
+            if end.is_some() || from <= self.first_frame_offset {
+                return Ok(end);
+            }
+            back = back.saturating_mul(4);
+        }
+    }
+
     /// Moves to a sample: the next block starts exactly at `sample`.
     ///
     /// The seek table is used when the stream has one; otherwise, and between seek points, the
@@ -1032,7 +966,7 @@ impl<R: Read + Seek> Decoder<R> {
     /// Seeking at or past the end of the stream, or in a stream too damaged to find the frame,
     /// is an [`Error::Seek`]; the decoder is then where it was before the call.
     pub fn seek(&mut self, sample: u64) -> Result<()> {
-        let total_samples = if self.has_stream_info { self.stream_info.total_samples } else { 0 };
+        let total_samples = self.total_samples();
         if total_samples > 0 && sample >= total_samples {
             return Err(Error::Seek("the sample is past the end of the stream"));
         }
@@ -1057,7 +991,12 @@ impl<R: Read + Seek> Decoder<R> {
         self.ahead = None;
         self.trim_to = None;
         self.is_seeking = true;
-        let outcome = self.seek_to_absolute_sample(stream_length, sample);
+        let mut outcome = self.seek_to_absolute_sample(stream_length, sample, true);
+        if self.seek_table.is_some() && matches!(outcome, Ok(None)) {
+            // The table may be wrong, or bytes missing between two of its points: look without it.
+            self.samples_decoded = 0;
+            outcome = self.seek_to_absolute_sample(stream_length, sample, false);
+        }
         self.is_seeking = false;
         self.silence = None;
         self.trim_to = None;
@@ -1087,11 +1026,12 @@ impl<R: Read + Seek> Decoder<R> {
         }
     }
 
-    /// libFLAC's `seek_to_absolute_sample_`. `Ok(None)` is libFLAC's seek error.
-    fn seek_to_absolute_sample(&mut self, stream_length: u64, target: u64) -> Result<Option<Pending>> {
+    /// libFLAC's `seek_to_absolute_sample_`. `Ok(None)` is libFLAC's seek error. `table` says whether to go by the seek
+    /// table, whose points are taken for firm bounds.
+    fn seek_to_absolute_sample(&mut self, stream_length: u64, target: u64, table: bool) -> Result<Option<Pending>> {
         let first_frame_offset = self.first_frame_offset;
         let info = &self.stream_info;
-        let total_samples = if self.has_stream_info { info.total_samples } else { 0 };
+        let total_samples = self.total_samples();
         let (min_blocksize, max_blocksize) = (info.min_blocksize, info.max_blocksize);
         let (min_framesize, max_framesize) = (info.min_framesize, info.max_framesize);
         // "take these from the current frame in case they've changed mid-stream"
@@ -1109,7 +1049,7 @@ impl<R: Read + Seek> Decoder<R> {
 
         // The bounds of the search, first from where the decoder stands...
         let mut lower_bound = first_frame_offset;
-        let mut lower_bound_sample = 0u64;
+        let mut lower_bound_sample = self.first_sample.unwrap_or(0).min(target);
         let mut upper_bound = stream_length;
         let mut upper_bound_sample = if total_samples > 0 { total_samples } else { target };
         // Without a total the upper sample bound is a guess ("estimate it") until something
@@ -1130,7 +1070,7 @@ impl<R: Read + Seek> Decoder<R> {
 
         // ...then from the seek table. Points with no samples or past the end are ignored, "to
         // protect against invalid seek tables".
-        if let Some(MetadataBlock::SeekTable(points)) = self.seek_table.and_then(|i| self.metadata.get(i)) {
+        if let Some(MetadataBlock::SeekTable(points)) = self.seek_table.filter(|_| table).and_then(|i| self.metadata.get(i)) {
             let usable = |p: &&SeekPoint| {
                 p.sample_number != SEEKPOINT_PLACEHOLDER
                     && p.frame_samples > 0
@@ -1276,6 +1216,10 @@ impl<R: Read + Seek> Decoder<R> {
     }
 }
 
+/// Frames of fewer samples than this aren't read by turns: what goes on around their codes takes longer than those.
+#[cfg(target_arch = "x86_64")]
+const FEW_SAMPLES: usize = 512;
+
 /// Position of the first sync code in `data`: 0xff followed by 0xf8 or 0xf9.
 #[inline]
 fn find_sync(data: &[u8]) -> Option<usize> {
@@ -1298,13 +1242,17 @@ fn find_sync(data: &[u8]) -> Option<usize> {
 /// together, which is quicker than one after the other (see [`frame::undo_predictions`]). It
 /// comes back as an [`Ahead`] with an offset counted from the start of `data`. Nothing is
 /// decided about that frame here; whatever is wrong with it is found when its turn comes.
+///
+/// With `by_turns`, the bits of the two are read by turns as well ([`frame::read_two`]), if the next frame's header can be
+/// found.
 fn judge_frame(
     data: &[u8],
     at_eof: bool,
     context: &HeaderContext,
     samples: &mut Vec<i32>,
     wide: &mut Vec<i64>,
-    ahead_samples: Option<&mut Vec<i32>>,
+    #[allow(unused_mut)] mut ahead_samples: Option<&mut Vec<i32>>,
+    by_turns: bool,
     portable: bool,
 ) -> (Verdict, Option<Ahead>) {
     let header = match frame::parse_header(data, context) {
@@ -1345,30 +1293,58 @@ fn judge_frame(
     };
 
     let subframe_data = &data[header.length..usable];
-    let bits = match frame::read_subframes(subframe_data, &header, &mut samples[..total], wide, portable) {
+    // The next frame will be parsed knowing what accepting this one teaches the decoder: the stream's fixed block size.
+    let mut next_context = *context;
+    if header.next_fixed_block_size != 0 {
+        next_context.fixed_block_size = header.next_fixed_block_size;
+    }
+    // The next frame's place and header, and what was read of it, if it was read along with this one.
+    #[allow(unused_mut)]
+    let mut along: Option<(usize, FrameHeader, frame::FrameBits)> = None;
+    // (The label has no use where there is only one way.)
+    #[allow(unused_labels)]
+    let read = 'read: {
+        #[cfg(target_arch = "x86_64")]
+        if let (true, Some(ahead_samples)) = (by_turns && blocksize >= FEW_SAMPLES, ahead_samples.as_deref_mut()) {
+            // SAFETY: `by_turns` is only set where the processor has what `read_two` is compiled for, AVX2 among it.
+            if let Some((at, next)) = unsafe { find_next(&data[..usable], &header, &next_context) } {
+                let next_total = next.blocksize as usize * next.channels as usize;
+                if ahead_samples.len() < next_total {
+                    ahead_samples.resize(next_total, 0);
+                }
+                let first = frame::Frame { data: subframe_data, header: &header, samples: &mut samples[..total], wide: &mut *wide };
+                let next_data = &data[at + next.length..];
+                let next_data = &next_data[..next_data.len().min(frame_byte_limit(&next))];
+                let second = frame::Frame { data: next_data, header: &next, samples: &mut ahead_samples[..next_total], wide: &mut [] };
+                // SAFETY: as above.
+                let (read, next_bits) = unsafe { frame::read_two(first, second) };
+                along = next_bits.map(|bits| (at, next, bits));
+                break 'read read;
+            }
+        }
+        let _ = by_turns;
+        frame::read_subframes(subframe_data, &header, &mut samples[..total], wide, portable)
+    };
+    let bits = match read {
         Ok(bits) => bits,
         Err(Fault::Truncated) => return too_short(usable),
         Err(Fault::Bad(kind)) => return reject(Some(kind)),
     };
-    let crc_at = header.length + bits.length;
-    let Some(crc_bytes) = data.get(crc_at..crc_at + 2) else {
-        return if at_eof { reject(None) } else { (Verdict::NeedMore(crc_at + 2), None) };
-    };
-    let crc = if portable { crc16_portable(&data[..crc_at]) } else { crc16(&data[..crc_at]) };
-    if crc != u16::from_be_bytes([crc_bytes[0], crc_bytes[1]]) {
-        return reject(Some(FrameErrorKind::CrcMismatch));
+    let length = header.length + bits.length + 2;
+    match crc_matches(data, length, portable) {
+        Some(true) => {}
+        Some(false) => return reject(Some(FrameErrorKind::CrcMismatch)),
+        None => return if at_eof { reject(None) } else { (Verdict::NeedMore(length), None) },
     }
-    let length = crc_at + 2;
 
-    // The frame is good. Is the next one there to share the second pass? It will be parsed
-    // knowing what accepting this frame teaches the decoder: the stream's fixed block size.
+    // The frame is good. Is the next one there to share the second pass?
     let mut ahead = None;
     if let Some(ahead_samples) = ahead_samples {
-        let mut context = *context;
-        if header.next_fixed_block_size != 0 {
-            context.fixed_block_size = header.next_fixed_block_size;
-        }
-        if let Some((next, next_bits)) = read_ahead(&data[length..], &context, ahead_samples, portable) {
+        let next = match along {
+            Some((at, next, next_bits)) if at == length => check_ahead(&data[length..], &next_context, next, next_bits, portable),
+            _ => read_ahead(&data[length..], &next_context, ahead_samples, portable),
+        };
+        if let Some((next, next_bits)) = next {
             let next_total = next.header.blocksize as usize * next.header.channels as usize;
             if let Some(next_samples) = ahead_samples.get_mut(..next_total) {
                 ahead = Some((Ahead { offset: length as u64, ..next }, next_bits, next_samples));
@@ -1379,18 +1355,18 @@ fn judge_frame(
     match ahead {
         Some((next, next_bits, next_samples)) => {
             let next_frame = ReadFrame { bits: &next_bits, samples: next_samples };
-            let wide_side = frame::undo_predictions(frame, Some(next_frame), wide, portable);
-            (Verdict::Frame { header, wide_side, length }, Some(next))
+            let undone = frame::undo_predictions(frame, Some(next_frame), wide, portable);
+            (Verdict::Frame { header, wide_side: undone.wide_side, length }, (!undone.ahead_lost).then_some(next))
         }
         None => {
-            let wide_side = frame::undo_predictions(frame, None, wide, portable);
-            (Verdict::Frame { header, wide_side, length }, None)
+            let undone = frame::undo_predictions(frame, None, wide, portable);
+            (Verdict::Frame { header, wide_side: undone.wide_side, length }, None)
         }
     }
 }
 
 /// The first pass over the frame at the start of `data`, if there is a whole sound frame
-/// there that makes no use of the buffer for 33-bit samples: its header, its bits read into
+/// there that can be read without the buffer for 33-bit samples: its header, its bits read into
 /// `samples`, its CRC-16 checked. `None` otherwise, whatever the reason.
 fn read_ahead(
     data: &[u8],
@@ -1402,9 +1378,6 @@ fn read_ahead(
         return None;
     }
     let HeaderOutcome::Header(header) = frame::parse_header(data, context) else { return None };
-    if header.bits_per_sample == 32 && header.assignment != Assignment::Independent {
-        return None;
-    }
     let total = header.blocksize as usize * header.channels as usize;
     if samples.len() < total {
         samples.resize(total, 0);
@@ -1412,11 +1385,352 @@ fn read_ahead(
     let usable = data.len().min(frame_byte_limit(&header));
     let subframe_data = data.get(header.length..usable)?;
     let bits = frame::read_subframes(subframe_data, &header, &mut samples[..total], &mut [], portable).ok()?;
-    let crc_at = header.length + bits.length;
-    let crc_bytes = data.get(crc_at..crc_at + 2)?;
-    let crc = if portable { crc16_portable(&data[..crc_at]) } else { crc16(&data[..crc_at]) };
-    if crc != u16::from_be_bytes([crc_bytes[0], crc_bytes[1]]) {
-        return None;
+    check_ahead(data, context, header, bits, portable)
+}
+
+/// The end of [`read_ahead`]: the frame at the start of `data`, whose bits are read, if its CRC-16 matches.
+fn check_ahead(
+    data: &[u8],
+    context: &HeaderContext,
+    header: FrameHeader,
+    bits: frame::FrameBits,
+    portable: bool,
+) -> Option<(Ahead, frame::FrameBits)> {
+    let length = header.length + bits.length + 2;
+    crc_matches(data, length, portable)?.then_some((Ahead { offset: 0, context: *context, header, length }, bits))
+}
+
+/// Whether the CRC-16 at the end of a frame of `length` bytes is that of the others. `None` if they aren't all there.
+fn crc_matches(data: &[u8], length: usize, portable: bool) -> Option<bool> {
+    let (frame, crc) = data.get(..length)?.split_last_chunk::<2>()?;
+    let sum = if portable { crc16_portable(frame) } else { crc16(frame) };
+    Some(sum == u16::from_be_bytes(*crc))
+}
+
+/// The first of the places from `from` on, thirty-two at a time, where a sync code begins, or where the few places left begin.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn skip_to_sync(data: &[u8], mut from: usize) -> usize {
+    use std::arch::x86_64::*;
+    while let Some(bytes) = data.get(from..from + 33) {
+        // SAFETY: both loads are within the thirty-three bytes.
+        let (first, second) = unsafe { (_mm256_loadu_si256(bytes.as_ptr().cast()), _mm256_loadu_si256(bytes.as_ptr().add(1).cast())) };
+        let first = _mm256_cmpeq_epi8(first, _mm256_set1_epi8(-1));
+        let second = _mm256_cmpeq_epi8(_mm256_and_si256(second, _mm256_set1_epi8(-2)), _mm256_set1_epi8(-8));
+        let found = _mm256_movemask_epi8(_mm256_and_si256(first, second)) as u32;
+        if found != 0 {
+            return from + found.trailing_zeros() as usize;
+        }
+        from += 32;
     }
-    Some((Ahead { offset: 0, context: *context, header, length: crc_at + 2 }, bits))
+    from
+}
+
+/// Where in `data` the frame after the one at its start seems to begin, and its header: the first that goes on from `header` and is
+/// of the same kind. Whether it is one shows once the frame before it is read and ends there.
+///
+/// It looks no further than a frame reaches whose samples aren't compressed, and at no more than [`MOST_PLACES`]: data that is
+/// full of headers would otherwise be gone through again for each of them.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn find_next(data: &[u8], header: &FrameHeader, context: &HeaderContext) -> Option<(usize, FrameHeader)> {
+    let channels = header.channels as usize;
+    let longest = header.length + channels * (16 + header.blocksize as usize * (header.bits_per_sample as usize + 1) / 8);
+    let data = &data[..data.len().min(longest + MAX_HEADER_LENGTH)];
+    // Every channel takes a byte at least.
+    let mut at = header.length + channels;
+    for _ in 0..MOST_PLACES {
+        at = skip_to_sync(data, at);
+        at += find_sync(data.get(at..)?)?;
+        if let HeaderOutcome::Header(next) = frame::parse_header(&data[at..], context) {
+            if next.sample_number == header.sample_number.wrapping_add(u64::from(header.blocksize))
+                && next.channels == header.channels
+                && next.bits_per_sample == header.bits_per_sample
+                && next.sample_rate == header.sample_rate
+            {
+                return Some((at, next));
+            }
+        }
+        at += 1;
+    }
+    None
+}
+
+/// How many places with a sync code [`find_next`] looks at. In sound there is one by chance every 32 KiB or so.
+#[cfg(target_arch = "x86_64")]
+const MOST_PLACES: usize = 64;
+
+#[cfg(test)]
+mod tests {
+    use super::super::encoder::{Config, Encoder};
+    use super::super::format::BLOCK_SEEKTABLE;
+    use super::super::made::Lcg;
+    use super::*;
+    use std::io::Cursor;
+
+    /// Something like music in 16-bit stereo, encoded, with a seek point every 10,000 samples, and where its audio begins.
+    fn made(frames: usize) -> (Vec<u8>, Vec<i32>, usize) {
+        let mut x = 1u32;
+        let samples: Vec<i32> = (0..frames * 2)
+            .map(|i| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (((i / 2) as f64 * 0.03).sin() * 9000.0) as i32 + (x >> (20 + i / 40_000 % 4)) as i32
+            })
+            .collect();
+        let points = frames.div_ceil(10_000);
+        let config = Config { padding: Some(points as u32 * 18), ..Config::new(44_100, 2, 16) };
+        let mut e = Encoder::new_seekable(Cursor::new(Vec::new()), config).unwrap();
+        e.write_interleaved(&samples).unwrap();
+        let mut file = e.finish().unwrap().into_inner();
+        let audio = Decoder::new(Cursor::new(&file)).unwrap().first_frame_offset as usize;
+        // The padding, which is the last block, becomes the seek table.
+        let table = audio - points * 18;
+        file[table - 4] = 0x80 | BLOCK_SEEKTABLE;
+        let (mut at, mut frame) = (audio, 0);
+        for (i, point) in file.clone()[table..audio].chunks_exact(18).enumerate() {
+            assert_eq!(point, [0; 18]);
+            let wanted = i * 10_000 / 4096;
+            while frame < wanted {
+                frame += 1;
+                let number: Vec<u8> = if frame < 128 { vec![frame as u8] } else { char::from_u32(frame as u32).unwrap().to_string().into_bytes() };
+                at += 1 + file[at + 1..].windows(4 + number.len()).position(|w| w[..4] == file[audio..audio + 4] && w[4..] == number[..]).unwrap();
+            }
+            let place = table + i * 18;
+            file[place..place + 8].copy_from_slice(&(frame as u64 * 4096).to_be_bytes());
+            file[place + 8..place + 16].copy_from_slice(&((at - audio) as u64).to_be_bytes());
+            file[place + 16..place + 18].copy_from_slice(&4096u16.to_be_bytes());
+        }
+        (file, samples, audio)
+    }
+
+    /// The next frame is found behind headers of others, but not behind any number of them, nor where no frame reaches.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_next_frame_is_looked_for_nearby() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let (file, _, audio) = made(40_000);
+        let start = &file[audio..audio + 4];
+        let frame = |number: u8| &file[audio + file[audio..].windows(5).position(|w| w[..4] == *start && w[4] == number).unwrap()..][..6];
+        let context = HeaderContext { bits_per_sample: 16, sample_rate: 44_100, ..HeaderContext::default() };
+        let HeaderOutcome::Header(header) = frame::parse_header(&[frame(0), &[0; 16]].concat(), &context) else { panic!("no header") };
+        assert_eq!(header.length, 6);
+        for (others, zeros, found) in [(0, 2, true), (63, 2, true), (64, 2, false), (3, 16_000, true), (3, 40_000, false)] {
+            let data = [frame(0), &vec![0; zeros], &frame(5).repeat(others), frame(1), &[0; 40]].concat();
+            // SAFETY: there is AVX2.
+            let next = unsafe { find_next(&data, &header, &context) };
+            assert_eq!(next.map(|(at, _)| at), found.then_some(6 + zeros + 6 * others), "{others} others, {zeros} zeros");
+        }
+    }
+
+    /// Seeks to sample `at`, and gives the samples from there to the end.
+    fn from(d: &mut Decoder<Cursor<&Vec<u8>>>, at: u64) -> Result<Vec<i32>> {
+        d.seek(at)?;
+        let mut out = Vec::new();
+        while d.read_interleaved(&mut out, Justify::Right)?.is_some() {}
+        Ok(out)
+    }
+
+    /// Whole files and damaged ones, all kinds of frames in them: the same samples and faults with the portable code, with frames read
+    /// one after the other, and with two by turns.
+    #[test]
+    fn frames_by_turns_as_one_by_one() {
+        let mut rng = Lcg(7);
+        let mut next = move || rng.next();
+        let kinds = [(2, 16, 4096, 5), (2, 16, 4608, 8), (2, 24, 4096, 8), (6, 24, 4096, 5), (1, 8, 1152, 3), (2, 32, 4096, 5), (3, 20, 576, 8), (2, 24, 192, 6)];
+        for (channels, bits, block, level) in kinds {
+            let frames = 11 * block + 77;
+            let mut held = vec![0f64; channels];
+            let samples: Vec<i32> = (0..frames * channels)
+                .map(|i| {
+                    let (at, channel) = (i / channels, i % channels);
+                    // Loud and soft stretches, one of silence, and steps that give long codes.
+                    let loud = [0.3, 0.02, 0.0, 0.9, 0.0005][at * 5 / frames];
+                    held[channel] = 0.95 * held[channel] + 0.05 * (f64::from(next()) / f64::from(1u32 << 30) - 1.0);
+                    let step = if next() % 3000 == 0 { 0.9 } else { 0.0 };
+                    let v = (loud * ((at as f64 * 0.02 + channel as f64).sin() * 0.7 + held[channel]) + loud * step).clamp(-0.99, 0.99);
+                    (v * f64::from(1u32 << (bits - 1))) as i32
+                })
+                .collect();
+            let config = Config { level, block_size: Some(block as u32), streamable_subset: false, ..Config::new(48_000, channels as u32, bits) };
+            let mut e = Encoder::new_seekable(Cursor::new(Vec::new()), config).unwrap();
+            e.write_interleaved(&samples).unwrap();
+            let file = e.finish().unwrap().into_inner();
+            let audio = Decoder::new(Cursor::new(&file)).unwrap().first_frame_offset as usize;
+            for damage in 0..16 {
+                let mut file = file.clone();
+                for _ in 0..damage % 4 {
+                    let at = audio + next() as usize % (file.len() - audio - 200);
+                    match damage / 4 {
+                        0 => file[at] ^= 1 << (next() % 8),
+                        1 => drop(file.drain(at..at + 1 + next() as usize % 150)),
+                        2 => file[at..at + 100].fill(0),
+                        _ => file.truncate(at),
+                    }
+                }
+                let decode = |portable_code_only: bool, by_turns: bool| {
+                    let mut d = Decoder::with_options(Cursor::new(&file), Options { portable_code_only, ..Options::default() }).unwrap();
+                    // Where the processor can, whether or not it is quicker there.
+                    d.by_turns = by_turns && frame::two_frames_at_once_pays(portable_code_only) && cfg!(target_arch = "x86_64");
+                    let mut out = Vec::new();
+                    let mut starts = Vec::new();
+                    while let Some(block) = d.read_interleaved(&mut out, Justify::Right).unwrap_or(None) {
+                        starts.push((block.first_sample, block.samples));
+                    }
+                    let errors: Vec<_> = d.take_errors().into_iter().map(|e| (e.kind, e.byte_offset, e.sample)).collect();
+                    (out, starts, errors)
+                };
+                let want = decode(true, false);
+                if damage % 4 == 0 {
+                    assert!(want.0 == samples && want.2.is_empty());
+                }
+                for by_turns in [false, true] {
+                    let got = decode(false, by_turns);
+                    let what = format!("{channels} channels of {bits} bits, blocks of {block}, damage {damage}, by turns {by_turns}");
+                    assert_eq!((&got.1, &got.2), (&want.1, &want.2), "{what}");
+                    assert!(got.0 == want.0, "{what}");
+                }
+            }
+        }
+    }
+
+    /// Frames with bits changed at random and their checksums made right again, so that nothing but their contents is wrong: whatever has
+    /// become of predictors, shifts, wasted bits and codes, the same samples and faults from the portable code, from the processor's own,
+    /// and with frames read by turns.
+    #[test]
+    fn frames_of_any_contents_as_the_portable_code() {
+        let rounds = std::env::var("BARFOO_FLAC_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(12);
+        let mut x = 11u64;
+        let mut next = move || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as usize
+        };
+        let (mut sound, mut faults) = (0, 0);
+        for (channels, bits, block) in [(1, 16, 192), (2, 16, 576), (2, 16, 129), (3, 16, 256), (2, 24, 192), (2, 24, 1024), (5, 24, 160), (8, 24, 131), (1, 32, 192), (2, 32, 300), (4, 32, 192), (2, 8, 192)] {
+            for round in 0..rounds {
+                let loud = [0.9, 0.3, 0.01, 0.0001][round % 4] * f64::from(1u32 << (bits - 1));
+                let samples: Vec<i32> = (0..6 * block * channels)
+                    .map(|i| {
+                        let tone = ((i / channels) as f64 * 0.03 * (1 + i % channels) as f64).sin();
+                        // Lower bits of nothing now and then.
+                        (loud * (tone * 0.9 + (next() % 1024) as f64 / 10240.0)) as i32 >> (round % 3) << (round % 3)
+                    })
+                    .collect();
+                let config = Config { level: [8, 5, 0][round % 3], block_size: Some(block as u32), streamable_subset: false, ..Config::new(48_000, channels as u32, bits) };
+                let mut e = Encoder::new_seekable(Cursor::new(Vec::new()), config).unwrap();
+                e.write_interleaved(&samples).unwrap();
+                let file = e.finish().unwrap().into_inner();
+                let mut at = Decoder::new(Cursor::new(&file)).unwrap().first_frame_offset as usize;
+                let mut changed = file[..at].to_vec();
+                let context = HeaderContext { bits_per_sample: bits, sample_rate: 48_000, ..HeaderContext::default() };
+                let (mut out, mut wide) = (vec![0; block * channels], vec![0; block]);
+                while at < file.len() {
+                    let HeaderOutcome::Header(header) = frame::parse_header(&file[at..], &context) else { panic!("no header") };
+                    let body = at + header.length;
+                    let total = header.blocksize as usize * channels;
+                    let length = frame::read_subframes(&file[body..], &header, &mut out[..total], &mut wide, true).ok().unwrap().length;
+                    let mut frame = file[body..body + length].to_vec();
+                    for _ in 0..next() % 5 {
+                        // Half of them in the first channel's predictor.
+                        let place = next() % if next() % 2 == 0 { length.min(40) } else { length };
+                        frame[place] = if next() % 4 == 0 { next() as u8 } else { frame[place] ^ 1 << (next() % 8) };
+                    }
+                    frame.extend((0..300).map(|_| next() as u8));
+                    let read = frame::read_subframes(&frame, &header, &mut out[..total], &mut wide, true);
+                    frame.truncate(read.map_or(length, |bits| bits.length));
+                    let begin = changed.len();
+                    changed.extend_from_slice(&file[at..body]);
+                    changed.extend(frame);
+                    let sum = crc16_portable(&changed[begin..]);
+                    changed.extend(sum.to_be_bytes());
+                    at = body + length + 2;
+                }
+                let decode = |portable_code_only: bool, by_turns: bool, justify: Justify| {
+                    let mut d = Decoder::with_options(Cursor::new(&changed), Options { portable_code_only, ..Options::default() }).unwrap();
+                    d.by_turns = by_turns && frame::two_frames_at_once_pays(portable_code_only) && cfg!(target_arch = "x86_64");
+                    let mut out = Vec::new();
+                    let mut starts = Vec::new();
+                    while let Some(block) = d.read_interleaved(&mut out, justify).unwrap_or(None) {
+                        starts.push((block.first_sample, block.samples));
+                    }
+                    let errors: Vec<_> = d.take_errors().into_iter().map(|e| (e.kind, e.byte_offset, e.sample)).collect();
+                    (out, starts, errors)
+                };
+                for justify in [Justify::Left, Justify::Right] {
+                    let want = decode(true, false, justify);
+                    sound += want.1.len();
+                    faults += want.2.len();
+                    for by_turns in [false, true] {
+                        let got = decode(false, by_turns, justify);
+                        let what = format!("{channels} channels of {bits} bits, blocks of {block}, round {round}, by turns {by_turns}");
+                        assert_eq!((&got.1, &got.2), (&want.1, &want.2), "{what}");
+                        let differs = got.0.iter().zip(&want.0).position(|(a, b)| a != b);
+                        assert_eq!((got.0.len(), differs.map(|i| (i, got.0[i], want.0[i]))), (want.0.len(), None), "{what}");
+                    }
+                }
+            }
+        }
+        assert!(sound > 100 * rounds && faults > rounds, "{sound} sound, {faults} faults");
+    }
+
+    #[test]
+    fn a_wrong_seek_table_does_no_harm() {
+        let (file, samples, audio) = made(200_000);
+        let table = file.windows(4).position(|w| w == [0x83, 0, 1, 104]).expect("20 points are 360 bytes") + 4;
+        let with_offsets = |change: fn(u64) -> u64| {
+            let mut file = file.clone();
+            for point in file[table..table + 360].chunks_exact_mut(18) {
+                let offset = u64::from_be_bytes(point[8..16].try_into().unwrap());
+                point[8..16].copy_from_slice(&change(offset).to_be_bytes());
+            }
+            file
+        };
+        // Right; too small; too large, some past the end; nonsense.
+        for (what, file) in [("right", file.clone()), ("third", with_offsets(|o| o / 3)), ("twice", with_offsets(|o| o * 2)), ("wild", with_offsets(|o| o ^ u64::MAX / 3))] {
+            let mut d = Decoder::new(Cursor::new(&file)).unwrap();
+            assert!(matches!(&d.metadata()[d.seek_table.unwrap()], MetadataBlock::SeekTable(points) if points.len() == 20));
+            for at in [150_000, 3, 9_999, 10_000, 60_001, 199_999, 100_000] {
+                let got = from(&mut d, at).unwrap_or_else(|e| panic!("{what}, to {at}: {e}"));
+                assert!(got == samples[at as usize * 2..], "{what}, to {at}");
+            }
+        }
+        // Bytes lost in the middle, which the table knows nothing of.
+        let (gap, lost) = (audio + (file.len() - audio) / 2, (file.len() - audio) / 6);
+        let holed = [&file[..gap], &file[gap + lost..]].concat();
+        let mut d = Decoder::new(Cursor::new(&holed)).unwrap();
+        for at in [150_000u64, 60_001, 180_123, 199_999, 140_000] {
+            d.seek(at).unwrap_or_else(|e| panic!("past the gap, to {at}: {e}"));
+            let mut out = Vec::new();
+            assert_eq!(d.read_interleaved(&mut out, Justify::Right).unwrap().unwrap().first_sample, at);
+            assert!(out == samples[at as usize * 2..][..out.len()], "past the gap, to {at}");
+        }
+    }
+
+    /// The end of a stream keeps its numbers. Behind it the stream info may have the whole one's length, its own, or none.
+    #[test]
+    fn a_stream_cut_from_a_longer_one_seeks_by_its_numbers() {
+        let (file, samples, audio) = made(200_000);
+        let start = &file[audio..audio + 4];
+        let cut = audio + file[audio..].windows(5).position(|w| w[..4] == *start && w[4] == 30).unwrap();
+        let first = 30 * 4096;
+        for total in [200_000u64, 200_000 - first, 0] {
+            let mut head = file[..42].to_vec();
+            head[4] = 0x80;
+            head[22..26].copy_from_slice(&(total as u32).to_be_bytes());
+            let piece = [&head[..], &file[cut..]].concat();
+            let mut d = Decoder::new(Cursor::new(&piece)).unwrap();
+            assert_eq!(d.first_sample(), Some(first));
+            for at in [first + 5000, first, 199_999, 150_000] {
+                let got = from(&mut d, at).unwrap_or_else(|e| panic!("total {total}, to {at}: {e}"));
+                assert!(got == samples[at as usize * 2..], "total {total}, to {at}");
+            }
+            assert!(d.seek(200_000).is_err() && d.seek(first - 1).is_err());
+        }
+        // A whole stream, and one whose first header is damaged.
+        assert_eq!(Decoder::new(Cursor::new(&file)).unwrap().first_sample(), Some(0));
+        let mut damaged = file.clone();
+        damaged[audio + 4] ^= 1;
+        assert_eq!(Decoder::new(Cursor::new(&damaged)).unwrap().first_sample(), None);
+    }
 }

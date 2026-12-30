@@ -1,8 +1,10 @@
-//! Streams made up at random, which use every feature of the format, for the tests and `barfoo bench`.
-//! None is anyone's music.
+//! Streams made up at random, which use every feature of the format, for the tests and `barfoo bench`, and
+//! `encoded`, which makes them from samples in the way of a disc's. None is anyone's music.
 
 use super::*;
-use ffmpeg_next as ff;
+
+mod encoder;
+pub use encoder::encoded;
 
 pub struct Rng(pub u64);
 
@@ -23,19 +25,24 @@ impl Rng {
 }
 
 #[derive(Default)]
-struct Writer {
-    data: Vec<u8>,
+pub(super) struct Writer {
+    pub(super) data: Vec<u8>,
     len: usize,
 }
 
 impl Writer {
-    fn put(&mut self, n: u32, v: u32) {
-        for i in (0..n).rev() {
+    /// The lowest `n` bits of `v`, the first one on top.
+    pub(super) fn put(&mut self, n: u32, v: u32) {
+        let mut left = n;
+        while left > 0 {
             if self.len % 8 == 0 {
                 self.data.push(0);
             }
-            *self.data.last_mut().unwrap() |= ((v >> i & 1) as u8) << (7 - self.len % 8);
-            self.len += 1;
+            let room = 8 - self.len as u32 % 8;
+            let some = left.min(room);
+            left -= some;
+            *self.data.last_mut().unwrap() |= ((v >> left & ((1 << some) - 1)) << (room - some)) as u8;
+            self.len += some as usize;
         }
     }
     fn align16(&mut self) {
@@ -291,7 +298,7 @@ pub fn random_stream(rng: &mut Rng, plan: Plan) -> Vec<Vec<u8>> {
         }
         let format = sync.then(|| match plan.kind.truehd {
             true => plan.kind.write_sync(rng, plan.rate_code),
-            false => write_sync(plan, channels, segments.len()),
+            false => write_sync(plan.assignment, plan.rate_code, 24, channels, segments.len()),
         });
         let mut directory = Vec::new();
         let mut end = 0;
@@ -306,7 +313,6 @@ pub fn random_stream(rng: &mut Rng, plan: Plan) -> Vec<Vec<u8>> {
         if plan.kind.objects > 0 {
             if rng.one_in(3) {
                 let extra = evolution(rng, plan.kind.objects);
-                end += extra.len() / 2;
                 segments.push(extra);
             }
         } else if plan.kind.truehd && rng.one_in(3) {
@@ -315,25 +321,31 @@ pub fn random_stream(rng: &mut Rng, plan: Plan) -> Vec<Vec<u8>> {
             let parity = [len, len >> 4, len >> 8].iter().fold(15, |p, n| p ^ n & 15);
             let mut extra = (parity << 12 | len).to_be_bytes().to_vec();
             extra.extend((0..2 * len).map(|_| rng.next() as u8));
-            end += extra.len() / 2;
             segments.push(extra);
         }
-        let len = 4 + format.as_ref().map_or(0, |f| f.len()) + directory.len() + 2 * end;
-        let mut head = [(len / 512) as u8, (len / 2) as u8, 0, 0];
-        head[2..].copy_from_slice(&((n * samples) as u16).to_be_bytes());
-        let parity = head.iter().chain(&directory).fold(0, |p, b| p ^ b);
-        head[0] |= ((parity ^ parity >> 4) & 15 ^ 15) << 4;
-        units.push([&head[..], &format.unwrap_or_default(), &directory, &segments.concat()].concat());
+        units.push(access_unit((n * samples) as u16, &format.unwrap_or_default(), &directory, &segments.concat()));
     }
     units
 }
 
-fn write_sync(plan: Plan, channels: usize, substreams: usize) -> Vec<u8> {
+/// An access unit with the parity in its first four bits right. The time is that of its first sample.
+fn access_unit(time: u16, sync: &[u8], directory: &[u8], rest: &[u8]) -> Vec<u8> {
+    let len = 4 + sync.len() + directory.len() + rest.len();
+    let mut head = [(len / 512) as u8, (len / 2) as u8, 0, 0];
+    head[2..].copy_from_slice(&time.to_be_bytes());
+    let parity = head.iter().chain(directory).fold(0, |p, b| p ^ b);
+    head[0] |= ((parity ^ parity >> 4) & 15 ^ 15) << 4;
+    [&head[..], sync, directory, rest].concat()
+}
+
+fn write_sync(assignment: u8, rate_code: u8, bits: u32, channels: usize, substreams: usize) -> Vec<u8> {
     let mut d = vec![0u8; SYNC_BYTES];
     d[..4].copy_from_slice(&SYNC);
-    d[4] = if channels > 2 { 0x22 } else { 0x2f };
-    d[5] = plan.rate_code << 4 | if channels > 2 { plan.rate_code } else { 15 };
-    d[7] = plan.assignment;
+    // The second group's, if there is one.
+    let size = (bits as u8 - 16) / 4;
+    d[4] = size << 4 | if channels > 2 { size } else { 15 };
+    d[5] = rate_code << 4 | if channels > 2 { rate_code } else { 15 };
+    d[7] = assignment;
     d[8..10].copy_from_slice(&[0xb7, 0x52]);
     d[14] = 0x80;
     d[15] = 0xff;
@@ -605,8 +617,13 @@ pub fn evolution(rng: &mut Rng, channels: usize) -> Vec<u8> {
     }
     // No more, and no protection.
     frame.put(9, 0);
-    let mut d = vec![(frame.data.len() >> 8) as u8, frame.data.len() as u8];
-    d.extend(frame.data);
+    framed(&frame.data)
+}
+
+/// A frame of metadata as extra data after an access unit.
+pub(super) fn framed(frame: &[u8]) -> Vec<u8> {
+    let mut d = vec![(frame.len() >> 8) as u8, frame.len() as u8];
+    d.extend(frame);
     if d.len() % 2 == 0 {
         d.push(0);
     }
@@ -791,56 +808,4 @@ fn write_samples(w: &mut Writer, rng: &mut Rng, s: &State) {
         }
         w.put(8, 0);
     }
-}
-
-/// Made-up music through FFmpeg's encoder: the access units, and the samples left-justified.
-pub fn encoded(truehd: bool, rate: i32, layout: ff::ChannelLayout, wide: bool, length: usize) -> Option<(Vec<Vec<u8>>, Vec<i32>)> {
-    use ff::format::sample::{Sample, Type};
-    let codec = ff::encoder::find(if truehd { ff::codec::Id::TRUEHD } else { ff::codec::Id::MLP })?;
-    let format = if wide { Sample::I32(Type::Planar) } else { Sample::I16(Type::Planar) };
-    let mut enc = ff::codec::context::Context::new_with_codec(codec).encoder().audio().ok()?;
-    enc.set_rate(rate);
-    enc.set_channel_layout(layout);
-    enc.set_format(format);
-    enc.compliance(ff::codec::Compliance::Experimental);
-    let mut enc = enc.open_as(codec).ok()?;
-    let channels = layout.channels() as usize;
-    let mut rng = Rng(rate as u64 * 77 + 1);
-    let (mut units, mut samples) = (Vec::new(), Vec::new());
-    let size = enc.frame_size() as usize;
-    let mut take = |enc: &mut ff::encoder::Audio| {
-        let mut pkt = ff::Packet::empty();
-        while enc.receive_packet(&mut pkt).is_ok() {
-            units.push(pkt.data().unwrap().to_vec());
-        }
-    };
-    for n in 0..length / size {
-        let mut f = ff::frame::Audio::new(format, size, layout);
-        f.set_rate(rate as u32);
-        f.set_pts(Some((n * size) as i64));
-        let mut block = vec![0i32; size * channels];
-        for i in 0..size {
-            let t = (n * size + i) as f64;
-            for c in 0..channels {
-                let v = (t * 0.031 * (c + 1) as f64).sin() * 0.3 + (t * 0.0071).cos() * 0.2;
-                let v = (v * 8_388_608.0) as i32 + rng.from(-2000, 2000) as i32;
-                block[i * channels + c] = if wide { v << 8 } else { v >> 8 << 16 };
-            }
-        }
-        for c in 0..channels {
-            for i in 0..size {
-                let v = block[i * channels + c];
-                match wide {
-                    true => f.data_mut(c)[4 * i..4 * i + 4].copy_from_slice(&v.to_ne_bytes()),
-                    false => f.data_mut(c)[2 * i..2 * i + 2].copy_from_slice(&((v >> 16) as i16).to_ne_bytes()),
-                }
-            }
-        }
-        samples.extend(block);
-        enc.send_frame(&f).ok()?;
-        take(&mut enc);
-    }
-    enc.send_eof().ok()?;
-    take(&mut enc);
-    Some((units, samples))
 }

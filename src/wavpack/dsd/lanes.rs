@@ -2,7 +2,7 @@
 //! their results where they belong.
 
 use super::assembly::lanes::{place, run};
-use super::vector::L;
+use super::vector::{padded, L};
 use super::{Filter, HighReader, DOWN, ONE, UP};
 
 /// How many bytes of each channel are decoded before they are put in their places.
@@ -46,14 +46,7 @@ pub(super) struct Work {
 /// As for `run`.
 pub(super) unsafe fn read<const N: usize>(blocks: &mut [HighReader; L], outs: &mut [&mut [u8]; L], len: usize) {
     assert!(outs.iter().all(|o| o.len() >= len * N) && (N == 1 || N == 2));
-    // The blocks' bytes, with zeros after each: they are read past their ends.
-    let mut src = Vec::with_capacity(blocks.iter().map(|b| b.r.src.len() + 8).sum());
-    let places = blocks.each_ref().map(|b| {
-        let start = src.len();
-        src.extend_from_slice(b.r.src);
-        src.extend_from_slice(&[0; 8]);
-        start
-    });
+    let (src, places) = padded(blocks);
     let mut w: Box<Work> = Box::new(std::mem::zeroed());
     (w.down, w.more, w.up) = ([DOWN; L], [UP - DOWN; L], UP);
     (w.one, w.half, w.last, w.sign, w.four) = ([ONE; L], [512; L], [255; L], [1; L], [4; L]);
@@ -66,7 +59,7 @@ pub(super) unsafe fn read<const N: usize>(blocks: &mut [HighReader; L], outs: &m
         w.left[l] = 4;
         (w.coder[0][l], w.coder[1][l], w.coder[2][l]) = (b.r.low as i32, b.r.range as i32, b.r.value as i32);
         for (f, w) in b.filters.iter().zip(&mut w.filters) {
-            for (i, v) in [f.f1, f.f2, f.f3, f.f4, f.f5, f.slope, f.factor, f.value].into_iter().enumerate() {
+            for (i, v) in f.numbers().into_iter().enumerate() {
                 w[place(i, l)] = v;
             }
         }
@@ -91,8 +84,7 @@ pub(super) unsafe fn read<const N: usize>(blocks: &mut [HighReader; L], outs: &m
         b.r.at = w.next[l].offset_from(src.as_ptr()) as usize - places[l] + 4 - w.left[l] as usize;
         (b.r.low, b.r.range, b.r.value, b.crc) = (w.coder[0][l] as u32, w.coder[1][l] as u32, w.coder[2][l] as u32, crcs[l]);
         for (f, w) in b.filters.iter_mut().zip(&w.filters) {
-            let [f1, f2, f3, f4, f5, slope, factor, value] = std::array::from_fn(|i| w[place(i, l)]);
-            *f = Filter { f1, f2, f3, f4, f5, slope, factor, value };
+            *f = Filter::of(std::array::from_fn(|i| w[place(i, l)]));
         }
     }
 }

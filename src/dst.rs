@@ -1361,13 +1361,7 @@ mod tests {
         let mut random = Random(0xf039_db29_33b2_81c7);
         for channels in 1..=MAX_CHANNELS {
             let mut one = DstDecoder::new(channels, 300);
-            let mut together = [DstFrames::new(channels, 300), DstFrames::new(channels, 300)];
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-            use_neon_batch(&mut together[1]);
-            #[cfg(target_arch = "x86_64")]
-            if let Some(many) = &mut together[1].workers[0].many {
-                many.wide = false;
-            }
+            let mut together = both_ways(channels, 300);
             let orders = [1, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 15, 2];
             for (offset, varying) in [(0, 8), (8, 0), (0, 1), (8, 8), (16, 0), (16, 8)] {
                 let mut frames = Vec::new();
@@ -1429,13 +1423,7 @@ mod tests {
     fn probability_change_with_short_filter() {
         let mut random = Random(0xe27b_9ea6_1704_b64d);
         let mut one = DstDecoder::new(1, 256);
-        let mut together = [DstFrames::new(1, 256), DstFrames::new(1, 256)];
-        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-        use_neon_batch(&mut together[1]);
-        #[cfg(target_arch = "x86_64")]
-        if let Some(many) = &mut together[1].workers[0].many {
-            many.wide = false;
-        }
+        let mut together = both_ways(1, 256);
         for order in [128, 16] {
             let mut w = Writer::default();
             w.put(0b101110, 6); // One filter segment, two probability segments.
@@ -1540,6 +1528,19 @@ mod tests {
         assert_eq!(sums, GOLDEN_SEGMENTED, "{sums:#018x?}");
     }
 
+    /// Several frames at a time as usual, and by the other way there is.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
+    fn both_ways(channels: usize, frame_len: usize) -> [DstFrames; 2] {
+        let mut together = [DstFrames::new(channels, frame_len), DstFrames::new(channels, frame_len)];
+        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        use_neon_batch(&mut together[1]);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(many) = &mut together[1].workers[0].many {
+            many.wide = false;
+        }
+        together
+    }
+
     /// Always exercise NEON batches in tests, even when playback uses single frames.
     #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
     fn use_neon_batch(batch: &mut DstFrames) {
@@ -1556,13 +1557,7 @@ mod tests {
         for channels in 1..=MAX_CHANNELS {
             let frame_len = 1200;
             let mut one = DstDecoder::new(channels, frame_len);
-            let mut together = [DstFrames::new(channels, frame_len), DstFrames::new(channels, frame_len)];
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-            use_neon_batch(&mut together[1]);
-            #[cfg(target_arch = "x86_64")]
-            if let Some(many) = &mut together[1].workers[0].many {
-                many.wide = false;
-            }
+            let mut together = both_ways(channels, frame_len);
             let mut refused = 0;
             for round in 0..80 {
                 let count = 1 + random.below(12);

@@ -13,71 +13,17 @@
 
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
+use crate::crc::crc16;
+use crate::demux::frames::mpeg::Header;
 use anyhow::{bail, Context, Result};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Header {
-    /// 3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5.
-    version: u8,
-    bitrate_index: u8,
-    rate_index: u8,
-    padding: bool,
-    mono: bool,
+/// A Layer III frame's header. One with the reserved emphasis isn't taken for sound.
+fn parse(b: &[u8]) -> Option<Header> {
+    Header::parse(b).filter(|h| h.layer == 3 && b[3] & 3 != 2)
 }
 
-const RATES: [[u32; 3]; 4] = [[11025, 12000, 8000], [0, 0, 0], [22050, 24000, 16000], [44100, 48000, 32000]];
-const KBPS_V1: [u32; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
-const KBPS_V2: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
-
-impl Header {
-    /// A Layer III frame header (free-format bitrate is not supported).
-    fn parse(b: &[u8]) -> Option<Header> {
-        if b.len() < 4 || b[0] != 0xff || b[1] & 0xe0 != 0xe0 {
-            return None;
-        }
-        let version = (b[1] >> 3) & 3;
-        let layer = (b[1] >> 1) & 3;
-        let bitrate_index = b[2] >> 4;
-        let rate_index = (b[2] >> 2) & 3;
-        if version == 1 || layer != 1 || bitrate_index == 0 || bitrate_index == 15 || rate_index == 3 || b[3] & 3 == 2 {
-            return None;
-        }
-        Some(Header { version, bitrate_index, rate_index, padding: b[2] & 2 != 0, mono: b[3] >> 6 == 3 })
-    }
-
-    fn rate(&self) -> u32 {
-        RATES[self.version as usize][self.rate_index as usize]
-    }
-
-    fn kbps(&self) -> u32 {
-        let table = if self.version == 3 { KBPS_V1 } else { KBPS_V2 };
-        table[self.bitrate_index as usize]
-    }
-
-    fn len(&self) -> usize {
-        let per = if self.version == 3 { 144_000 } else { 72_000 };
-        (per * self.kbps() / self.rate()) as usize + self.padding as usize
-    }
-
-    /// Where the Xing/Info word sits: after the header and the side information.
-    fn xing_offset(&self) -> usize {
-        4 + match (self.version == 3, self.mono) {
-            (true, true) => 17,
-            (true, false) => 32,
-            (false, true) => 9,
-            (false, false) => 17,
-        }
-    }
-
-    /// Frames of one stream share version and sample rate.
-    fn same_stream(&self, o: &Header) -> bool {
-        self.version == o.version && self.rate_index == o.rate_index
-    }
-}
-
-/// CRC-16 as the LAME tag uses it (polynomial 0x8005, reflected, starting at 0).
-fn crc16(data: &[u8]) -> u16 {
-    crc16_more(0, data)
+pub(crate) fn starts_with_frame(bytes: &[u8]) -> bool {
+    parse(bytes).is_some()
 }
 
 fn be32(b: &[u8]) -> u32 {
@@ -91,8 +37,15 @@ fn le32(b: &[u8]) -> u32 {
 /// Where the audio lies between the tags: (start, end).
 pub fn audio_region(d: &[u8]) -> (usize, usize) {
     let mut start = 0;
-    // ID3v2 tags (there may be more than one).
-    while d.len() >= start + 10 && &d[start..start + 3] == b"ID3" {
+    // ID3v2 tags (there may be more than one), and rarely an APEv2 tag.
+    loop {
+        if let Some(n) = crate::demux::names::ape_in_front(&d[start..]).filter(|n| *n <= (d.len() - start) as u64) {
+            start += n as usize;
+            continue;
+        }
+        if d.len() < start + 10 || &d[start..start + 3] != b"ID3" {
+            break;
+        }
         let s = &d[start + 6..start + 10];
         if s.iter().any(|b| b & 0x80 != 0) {
             break;
@@ -104,6 +57,10 @@ pub fn audio_region(d: &[u8]) -> (usize, usize) {
     let mut end = d.len();
     if end >= start + 128 && &d[end - 128..end - 125] == b"TAG" {
         end -= 128;
+        // Longer texts, which some programs put before it.
+        if end >= start + 227 && &d[end - 227..end - 223] == b"TAG+" {
+            end -= 227;
+        }
     }
     loop {
         if end >= start + 32 && &d[end - 32..end - 24] == b"APETAGEX" {
@@ -123,6 +80,14 @@ pub fn audio_region(d: &[u8]) -> (usize, usize) {
                 }
             }
         }
+        // Version 4's tag with a footer.
+        if end >= start + 10 && &d[end - 10..end - 7] == b"3DI" && d[end - 4..end].iter().all(|b| b & 0x80 == 0) {
+            let size = d[end - 4..end].iter().fold(0, |n, b| n << 7 | usize::from(*b)) + 20;
+            if size <= end - start && d[end - size..].starts_with(b"ID3") {
+                end -= size;
+                continue;
+            }
+        }
         break;
     }
     (start, end)
@@ -137,7 +102,7 @@ enum InfoKind {
 }
 
 fn info_kind(frame: &[u8], h: &Header) -> Option<InfoKind> {
-    let x = h.xing_offset();
+    let x = h.xing();
     if frame.len() >= x + 8 && (&frame[x..x + 4] == b"Xing" || &frame[x..x + 4] == b"Info") {
         return Some(InfoKind::Xing(x));
     }
@@ -183,7 +148,7 @@ fn old_info(frame: &[u8], x: usize) -> OldInfo {
     // Genuine when its checksum agrees, or (the checksum also covers the counts, which may be
     // what was damaged) when it starts with an encoder's name ("LAME3.100", "Lavf", "GOGO"...).
     let lame = (frame.len() >= p + 36
-        && (crc16(&frame[..p + 34]) == u16::from_be_bytes([frame[p + 34], frame[p + 35]])
+        && (crc16(0, &frame[..p + 34]) == u16::from_be_bytes([frame[p + 34], frame[p + 35]])
             || frame[p..p + 4].iter().all(|b| b.is_ascii_alphanumeric())))
     .then(|| frame[p..p + 36].to_vec());
     OldInfo { word: [frame[x], frame[x + 1], frame[x + 2], frame[x + 3]], quality, lame }
@@ -194,18 +159,17 @@ fn old_info(frame: &[u8], x: usize) -> OldInfo {
 /// `cut_off`: the stream's last frame was lost, and the encoder padding with it.
 fn build_info(d: &[u8], frames: &[(usize, usize)], base: &[u8], old: Option<&OldInfo>, vbr: bool, cut_off: bool) -> Vec<u8> {
     let mut hb = [base[0], base[1] | 1, base[2] & !2, base[3]]; // no CRC, no padding
-    let h0 = Header::parse(&hb).expect("a frame header");
-    let x = h0.xing_offset();
+    let mut h = parse(&hb).expect("a frame header");
+    let x = h.xing();
     let quality = old.and_then(|o| o.quality);
     let lame = old.and_then(|o| o.lame.clone());
     let need = x + 8 + 4 + 4 + 100 + quality.map_or(0, |_| 4) + lame.as_ref().map_or(0, |_| 36);
     // A higher bitrate (a longer frame) if what has to go in doesn't fit.
-    let mut h = h0;
-    while h.len() < need && h.bitrate_index < 14 {
-        h.bitrate_index += 1;
+    while h.len < need && hb[2] >> 4 < 14 {
+        hb[2] += 0x10;
+        h = parse(&hb).expect("a frame header");
     }
-    hb[2] = (hb[2] & 0x0f) | (h.bitrate_index << 4);
-    let len = h.len();
+    let len = h.len;
     let mut f = vec![0u8; len];
     f[..4].copy_from_slice(&hb);
     let word = old.map(|o| o.word).unwrap_or(if vbr { *b"Xing" } else { *b"Info" });
@@ -245,23 +209,13 @@ fn build_info(d: &[u8], frames: &[(usize, usize)], base: &[u8], old: Option<&Old
         let mut music = 0u16;
         // CRC of all the audio after the header frame, carried on frame by frame.
         for (o, l) in frames {
-            music = crc16_more(music, &d[*o..o + l]);
+            music = crc16(music, &d[*o..o + l]);
         }
         f[p + 32..p + 34].copy_from_slice(&music.to_be_bytes());
-        let tag = crc16(&f[..p + 34]);
+        let tag = crc16(0, &f[..p + 34]);
         f[p + 34..p + 36].copy_from_slice(&tag.to_be_bytes());
     }
     f
-}
-
-fn crc16_more(mut crc: u16, data: &[u8]) -> u16 {
-    for &b in data {
-        crc ^= b as u16;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xa001 } else { crc >> 1 };
-        }
-    }
-    crc
 }
 
 /// What a repair found and did.
@@ -315,16 +269,16 @@ pub fn rebuild(d: &[u8]) -> Result<(Vec<u8>, Report)> {
     let mut junk = 0usize;
     let mut pos = start;
     while pos + 4 <= end {
-        if let Some(h) = Header::parse(&d[pos..end]) {
-            let len = h.len();
+        if let Some(h) = parse(&d[pos..end]) {
+            let len = h.len;
             let fits = pos + len <= end;
-            let next = |at: usize| at == end || Header::parse(&d[at..end]).is_some_and(|n| n.same_stream(&h));
+            let next = |at: usize| at == end || parse(&d[at..end]).is_some_and(|n| n.same_stream(&h));
             let ok = fits
                 && match stream {
                     // The stream starts where three frames follow one another.
                     None => next(pos + len) && (pos + len == end || {
-                        let h2 = Header::parse(&d[pos + len..end]).unwrap();
-                        pos + len + h2.len() <= end && next(pos + len + h2.len())
+                        let h2 = parse(&d[pos + len..end]).unwrap();
+                        pos + len + h2.len <= end && next(pos + len + h2.len)
                     }),
                     Some(s) if !s.same_stream(&h) => false,
                     // Where the next frame confirms it; or straight after the previous frame
@@ -335,8 +289,8 @@ pub fn rebuild(d: &[u8]) -> Result<(Vec<u8>, Report)> {
                         next(pos + len)
                             || (frames.last().is_some_and(|(o, l)| o + l == pos)
                                 && !(pos + 1..pos + len).any(|q| {
-                                    Header::parse(&d[q..end]).is_some_and(|h2| {
-                                        h2.same_stream(&h) && q + h2.len() <= end && next(q + h2.len())
+                                    parse(&d[q..end]).is_some_and(|h2| {
+                                        h2.same_stream(&h) && q + h2.len <= end && next(q + h2.len)
                                     })
                                 }))
                     }
@@ -349,10 +303,10 @@ pub fn rebuild(d: &[u8]) -> Result<(Vec<u8>, Report)> {
             }
         }
         // Where three frames of another kind follow one another, it is audio and not junk.
-        if let (Some(s), Some(h)) = (stream, Header::parse(&d[pos..end])) {
+        if let (Some(s), Some(h)) = (stream, parse(&d[pos..end])) {
             let (mut at, mut run) = (pos, 0);
-            while run < 3 && Header::parse(&d[at..end]).is_some_and(|n| n.same_stream(&h) && at + n.len() <= end) {
-                at += Header::parse(&d[at..end]).unwrap().len();
+            while run < 3 && parse(&d[at..end]).is_some_and(|n| n.same_stream(&h) && at + n.len <= end) {
+                at += parse(&d[at..end]).unwrap().len;
                 run += 1;
             }
             if run == 3 && !s.same_stream(&h) {
@@ -364,7 +318,7 @@ pub fn rebuild(d: &[u8]) -> Result<(Vec<u8>, Report)> {
     }
     // A cut-off frame of the stream after the last whole one: the end of the audio was lost.
     let last_end = frames.last().map_or(start, |(o, l)| o + l);
-    let cut_off = stream.is_some_and(|s| Header::parse(&d[last_end..end]).is_some_and(|h| h.same_stream(&s)));
+    let cut_off = stream.is_some_and(|s| parse(&d[last_end..end]).is_some_and(|h| h.same_stream(&s)));
     junk += end.saturating_sub(pos);
     if frames.is_empty() {
         bail!("no MP3 (MPEG Layer III) audio found");
@@ -373,7 +327,7 @@ pub fn rebuild(d: &[u8]) -> Result<(Vec<u8>, Report)> {
         bail!("more than half the file isn't MP3 audio; left alone");
     }
     // A header frame at the start of the audio is replaced, not kept as audio.
-    let first = Header::parse(&d[frames[0].0..]).unwrap();
+    let first = parse(&d[frames[0].0..]).unwrap();
     let kind = info_kind(&d[frames[0].0..frames[0].0 + frames[0].1], &first);
     let (old_frame, audio) = match kind {
         Some(k) => (Some((frames[0], k)), &frames[1..]),
@@ -382,7 +336,7 @@ pub fn rebuild(d: &[u8]) -> Result<(Vec<u8>, Report)> {
     if audio.is_empty() {
         bail!("the file holds no audio frames");
     }
-    let vbr = audio.iter().any(|(o, _)| Header::parse(&d[*o..]).unwrap().bitrate_index != Header::parse(&d[audio[0].0..]).unwrap().bitrate_index);
+    let vbr = audio.iter().any(|(o, _)| parse(&d[*o..]).unwrap().kbps != parse(&d[audio[0].0..]).unwrap().kbps);
     let (info, header) = match old_frame {
         // A header that already counts the frames and bytes right is kept as it is.
         Some(((o, l), InfoKind::Xing(x))) if counts_right(&d[o..o + l], x, audio, l, d.len() - start) => {
@@ -413,7 +367,7 @@ pub fn rebuild(d: &[u8]) -> Result<(Vec<u8>, Report)> {
 /// Where the first frame begins. Padding or junk before it is passed over, and tags within that, but only
 /// to where three frames follow one another, and not when it is more than half the file.
 fn first_frame(d: &[u8], start: usize, end: usize) -> Option<usize> {
-    let whole = |at: usize| Header::parse(d.get(at..end)?).filter(|h| at + h.len() <= end);
+    let whole = |at: usize| parse(d.get(at..end)?).filter(|h| at + h.len <= end);
     if whole(start).is_some() {
         return Some(start);
     }
@@ -433,7 +387,7 @@ fn first_frame(d: &[u8], start: usize, end: usize) -> Option<usize> {
         if let Some(h) = whole(at) {
             let (mut next, mut run) = (at, 0);
             while run < 3 && whole(next).is_some_and(|n| n.same_stream(&h)) {
-                next += whole(next)?.len();
+                next += whole(next)?.len;
                 run += 1;
             }
             if run == 3 {
@@ -445,14 +399,21 @@ fn first_frame(d: &[u8], start: usize, end: usize) -> Option<usize> {
     None
 }
 
-/// Strip the tags without rebuilding the Xing/LAME frame and losing gapless information.
+/// Strip the tags without rebuilding the Xing/LAME frame and losing gapless information. What iTunes says of that in a tag stays.
 pub fn remove_tags(path: &str) -> Result<()> {
+    let _held = crate::tags::hold(&std::fs::canonicalize(path).with_context(|| format!("open {path}"))?);
     let d = crate::vfs::read(path)?;
     let (start, end) = audio_region(&d);
     let start = first_frame(&d, start, end).context("no complete MP3 frame after the tags")?;
     let audio = &d[start..end];
-    if start != 0 || end != d.len() {
-        crate::tags::replace(path, |_, to| std::fs::write(to, audio).context("write MP3 audio"))?;
+    let kept = crate::tags::silence(&d);
+    if d[..start] != kept[..] || end != d.len() {
+        crate::tags::replace(path, |_, to| {
+            use std::io::Write;
+            let mut out = std::fs::File::create(to)?;
+            out.write_all(&kept)?;
+            out.write_all(audio).context("write MP3 audio")
+        })?;
     }
     Ok(())
 }
@@ -460,6 +421,7 @@ pub fn remove_tags(path: &str) -> Result<()> {
 /// Repair an MP3 file in place (through a temporary file, keeping its permissions). The file
 /// is only rewritten when something needed repairing.
 pub fn repair(path: &str) -> Result<Report> {
+    let _held = crate::tags::hold(&std::fs::canonicalize(path).with_context(|| format!("open {path}"))?);
     let d = std::fs::read(path).with_context(|| format!("read {path}"))?;
     let (out, report) = rebuild(&d)?;
     if report.changed {
@@ -475,8 +437,8 @@ mod tests {
     /// A Layer III frame: MPEG-1, 44.1 kHz, stereo, no CRC.
     fn frame(kbps_index: u8, fill: u8) -> Vec<u8> {
         let hb = [0xff, 0xfb, kbps_index << 4, 0x00];
-        let h = Header::parse(&hb).unwrap();
-        let mut f = vec![fill; h.len()];
+        let h = parse(&hb).unwrap();
+        let mut f = vec![fill; h.len];
         f[..4].copy_from_slice(&hb);
         f
     }
@@ -505,11 +467,10 @@ mod tests {
 
     #[test]
     fn header_maths() {
-        let h = Header::parse(&[0xff, 0xfb, 0x90, 0x00]).unwrap();
-        assert_eq!((h.kbps(), h.rate(), h.len(), h.xing_offset()), (128, 44100, 417, 36));
-        assert_eq!(Header::parse(&[0xff, 0xfb, 0x92, 0x00]).unwrap().len(), 418);
-        assert!(Header::parse(&[0xff, 0xfd, 0x90, 0x00]).is_none()); // Layer II
-        assert_eq!(crc16(b"123456789"), 0xbb3d);
+        let h = parse(&[0xff, 0xfb, 0x90, 0x00]).unwrap();
+        assert_eq!((h.kbps, h.rate, h.len, h.xing()), (128, 44100, 417, 36));
+        assert_eq!(parse(&[0xff, 0xfb, 0x92, 0x00]).unwrap().len, 418);
+        assert!(parse(&[0xff, 0xfd, 0x90, 0x00]).is_none()); // Layer II
     }
 
     #[test]
@@ -576,8 +537,8 @@ mod tests {
         }
         let (out, r) = rebuild(&d).unwrap();
         assert_eq!(r.header, HeaderChange::Added);
-        let h = Header::parse(&out).unwrap();
-        let x = h.xing_offset();
+        let h = parse(&out).unwrap();
+        let x = h.xing();
         assert_eq!(&out[x..x + 4], b"Xing");
         assert_eq!(be32(&out[x + 8..]), 20);
         assert_eq!(be32(&out[x + 12..]) as usize, out.len());
@@ -606,7 +567,7 @@ mod tests {
         let p = x + 120;
         info[p..p + 9].copy_from_slice(b"LAME3.100");
         info[p + 21..p + 24].copy_from_slice(&[0xab, 0xcd, 0xef]);
-        let c = crc16(&info[..p + 34]);
+        let c = crc16(0, &info[..p + 34]);
         info[p + 34..p + 36].copy_from_slice(&c.to_be_bytes());
         let d = [info.clone(), audio.clone()].concat();
         let (out, r) = rebuild(&d).unwrap();
@@ -614,8 +575,8 @@ mod tests {
         assert_eq!(be32(&out[x + 8..]), 8);
         assert_eq!(&out[p..p + 9], b"LAME3.100");
         assert_eq!(&out[p + 21..p + 24], &[0xab, 0xcd, 0xef]);
-        assert_eq!(u16::from_be_bytes([out[p + 32], out[p + 33]]), crc16(&audio));
-        assert_eq!(u16::from_be_bytes([out[p + 34], out[p + 35]]), crc16(&out[..p + 34]));
+        assert_eq!(u16::from_be_bytes([out[p + 32], out[p + 33]]), crc16(0, &audio));
+        assert_eq!(u16::from_be_bytes([out[p + 34], out[p + 35]]), crc16(0, &out[..p + 34]));
         assert_eq!(&out[info.len()..], &audio[..]);
     }
 
@@ -635,6 +596,38 @@ mod tests {
         d.extend(b"TAG");
         d.extend(vec![0u8; 125]);
         assert_eq!(audio_region(&d), (0, ape_start));
+    }
+
+    /// Tags of rare kinds are kept with junk between the frames repaired, and go when all tags do.
+    #[test]
+    fn rare_tags_are_no_junk() {
+        let audio: Vec<u8> = (0..6).flat_map(|_| frame(9, 0x55)).collect();
+        let ape = |front: bool, back: bool| {
+            let block = |kind: u32| [&b"APETAGEX"[..], &2000u32.to_le_bytes(), &(32 + 15u32).to_le_bytes(), &1u32.to_le_bytes(), &(1 << 31 | kind << 29).to_le_bytes(), &[0; 8]].concat();
+            [if front { block(1) } else { Vec::new() }, b"\x02\0\0\0\0\0\0\0Title\0AB"[..].into(), if back { block(0) } else { Vec::new() }].concat()
+        };
+        assert_eq!(ape(true, false).len(), 32 + 16);
+        let appended = [&b"ID3\x04\0\x10\0\0\0\x05hello3DI\x04\0\x10\0\0\0\x05"[..]].concat();
+        let old = [&b"TAG"[..], &[b' '; 125]].concat();
+        let long = [&b"TAG+"[..], &[b' '; 223]].concat();
+        let in_front = {
+            let mut a = ape(true, true);
+            // The size counts the footer and all items.
+            let size = (a.len() - 32) as u32;
+            a[12..16].copy_from_slice(&size.to_le_bytes());
+            a
+        };
+        let id3 = b"ID3\x03\x00\x00\x00\x00\x00\x05hello".to_vec();
+        for (before, behind) in [(in_front.clone(), Vec::new()), ([&id3[..], &in_front].concat(), old.clone()), (id3, [appended, long, old].concat())] {
+            let whole = [&before[..], &audio, &behind].concat();
+            assert_eq!(audio_region(&whole), (before.len(), before.len() + audio.len()));
+            let broken = [&before[..], &audio, &[7; 90], &audio, &behind].concat();
+            let (out, _) = rebuild(&broken).unwrap();
+            assert!(out.starts_with(&before) && out.ends_with(&behind));
+            let file = crate::testing::Temp::new("rare.mp3", &whole);
+            remove_tags(file.path()).unwrap();
+            assert!(std::fs::read(file.path()).unwrap() == audio);
+        }
     }
 
     #[test]

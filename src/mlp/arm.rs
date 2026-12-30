@@ -14,7 +14,7 @@
 
 use super::fast::{group, power, Fast, Part, COLUMN};
 use super::*;
-pub use super::neon::{output, wide_matrix, wide_output};
+pub use super::neon::{output, usable, wide_matrix_of, wide_output};
 use super::neon::{columns_of_pair, copy};
 use std::arch::aarch64::*;
 use std::mem::offset_of;
@@ -23,12 +23,6 @@ use std::mem::offset_of;
 const BEHIND: usize = 1;
 /// Channels of a substream that the loops take at most.
 pub const CHANNELS: usize = 8;
-
-/// Whether to use what is here. `BARFOO_MLP=plain` forces the portable code, for testing.
-pub fn usable() -> bool {
-    static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *USE.get_or_init(|| std::env::var_os("BARFOO_MLP").is_none_or(|v| v != "plain"))
-}
 
 /// Whether to do as is best on large cores.
 pub fn wide() -> bool {
@@ -734,14 +728,9 @@ impl Plan {
         for (k, (ch, quantiser)) in channels.iter().zip(s.quantiser).enumerate() {
             let low = ch.lsbs - quantiser;
             most[k] = low as usize + if ch.huffman > 0 { 9 } else { 0 };
-            let middle = match (ch.huffman, low) {
-                (0, 0) => 0,
-                (0, _) => 1 << (low - 1),
-                (kind, _) => ((4i64 << low) >> kind) as i32,
-            };
             // A residual without bits comes out of the loop as anything: that is shifted out.
             self.quantiser[k] = if most[k] == 0 { 64 } else { *quantiser as i32 };
-            self.add[k] = ch.offset.wrapping_sub(middle) << quantiser;
+            self.add[k] = ch.add(low) << quantiser;
             self.mask[k] = -1 << quantiser;
             let orders = &mut self.pairs[k / 2];
             *orders = [orders[0].max(ch.orders[0] as u8), orders[1].max(ch.orders[1] as u8)];
@@ -1009,8 +998,12 @@ macro_rules! term {
     };
 }
 
-/// `matrix` with `N` terms, not none, and with a bypassed bit or without.
-unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
+/// A matrix with `N` terms, not none, and with a bypassed bit or without, on `rows` rows: `from` are the terms' columns, `to` its
+/// own, and `bits` the bypassed bits. Up to seven rows more are written, and eight more than those read.
+///
+/// # Safety
+/// Room for that in all columns.
+pub unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
     std::arch::asm!(
         concat!("
             ldp q16, q17, [x9]
@@ -1091,28 +1084,6 @@ unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const 
         out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
         options(nostack),
     );
-}
-
-/// Work out a matrix on `rows` rows: `from` are the terms' columns, `to` its own, and `bits` the
-/// bypassed bits. Up to seven rows more are written, and eight more than those read.
-///
-/// # Safety
-/// Room for that in all columns.
-pub unsafe fn matrix(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
-    macro_rules! ways {
-        ($($n:literal)*) => {
-            match (m.terms, m.bit != NO_BIT) {
-                $(($n, false) => matrix_of::<$n, false>(m, from, to, rows, mask, bits),
-                ($n, true) => matrix_of::<$n, true>(m, from, to, rows, mask, bits),)*
-                (_, bit) => {
-                    for row in 0..rows {
-                        *to.add(row) = if bit { *bits.add(row) >> m.bit & 1 } else { 0 };
-                    }
-                }
-            }
-        };
-    }
-    ways!(1 2 3 4 5 6 7 8 9 10)
 }
 
 /// `bits::sums`: the data is folded onto its last 16 bytes, which the tables finish.

@@ -133,15 +133,14 @@ fn pair<const N: usize, const WIDE: bool>(channels: &mut [Channel<'_>; 2]) -> us
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::made::Rng;
     use super::*;
 
     #[test]
     fn pairs_match_the_plain_loop() {
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut value = |bits: u32| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
+            let seed = rng.next();
             match seed % 16 {
                 0 => i32::MAX >> (32 - bits),
                 1 => i32::MIN >> (32 - bits),

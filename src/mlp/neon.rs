@@ -64,6 +64,12 @@ unsafe fn forget_saturation() {
     std::arch::asm!("vmrs {0}, fpscr", "bic {0}, {0}, #0x8000000", "vmsr fpscr, {0}", out(reg) _, options(nostack, preserves_flags));
 }
 
+/// Whether to use what is here. `BARFOO_MLP=plain` forces the portable code, for testing.
+pub fn usable() -> bool {
+    static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USE.get_or_init(|| std::env::var_os("BARFOO_MLP").is_none_or(|v| v != "plain"))
+}
+
 /// Shift the samples of `N` columns to where they belong, by the number beside each, and put them
 /// side by side. Gives each channel's samples folded together, and says whether all are in range.
 ///
@@ -185,8 +191,12 @@ unsafe fn again<const N: usize>(from: &[(*const i32, i32); MAX_CHANNELS], rows: 
     good
 }
 
-/// `wide_matrix` with `N` terms, whose numbers change over the access unit if it is `MOVING`.
-unsafe fn wide_matrix_of<const N: usize, const MOVING: bool>(m: &WideMatrix, rows: usize) {
+/// One of Atmos's matrices with `N` terms on `rows` rows, whose numbers change over the access unit if it is `MOVING`. Up to
+/// seven rows more are written.
+///
+/// # Safety
+/// Room for whole vectors in all columns.
+pub unsafe fn wide_matrix_of<const N: usize, const MOVING: bool>(m: &WideMatrix, rows: usize) {
     // The sums of eight rows, two in a vector.
     macro_rules! sums {
         ($by:expr, $at:expr) => {{
@@ -221,19 +231,6 @@ unsafe fn wide_matrix_of<const N: usize, const MOVING: bool>(m: &WideMatrix, row
             vst1q_s32(m.to.add(at + 4 * i), vaddq_s32(vandq_s32(sum, mask), vandq_s32(bits, ones)));
         }
     }
-}
-
-/// Work out one of Atmos's matrices on `rows` rows. Up to seven more are written.
-///
-/// # Safety
-/// Room for whole vectors in all columns.
-pub unsafe fn wide_matrix(m: &WideMatrix, rows: usize) {
-    type Way = unsafe fn(&WideMatrix, usize);
-    macro_rules! ways {
-        ($($n:literal)*) => { [$([wide_matrix_of::<$n, false>, wide_matrix_of::<$n, true>]),*] };
-    }
-    static WAYS: [[Way; 2]; WIDE_TERMS + 1] = ways!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17);
-    WAYS[m.terms][m.moving as usize](m, rows)
 }
 
 /// Shift a column's samples to where they belong and give them to `to`, clipped to 24 bits. Gives all

@@ -1,6 +1,7 @@
 //! Decode problems in the window: a warning button in the status bar while there are new
 //! ones, and the Settings tab with the log (decode-errors.log, beside the playlist database).
 
+use super::parts::{alert, confirm, label, padded, plural, text_view};
 use gtk::prelude::*;
 use gtk4 as gtk;
 
@@ -28,12 +29,9 @@ impl Indicator {
         let Some(last) = new.last() else { return };
         let n = self.count.get() + new.len();
         self.count.set(n);
-        let name = std::path::Path::new(last.source.split(" · ").next().unwrap_or(&last.source))
-            .file_name()
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = crate::track::file_name(last.source.split(" · ").next().unwrap_or(&last.source));
         let track = last.source.split_once(" · ").map(|(_, t)| format!(" {t}")).unwrap_or_default();
-        self.label.set_text(&format!("{n} decode problem{}: {name}{track}: {}", if n == 1 { "" } else { "s" }, last.what));
+        self.label.set_text(&format!("{n} decode problem{}: {name}{track}: {}", plural(n), last.what));
         self.button.set_tooltip_text(Some(&format!("{}\n{}\n\nClick to see the log.", last.source, last.what)));
         self.button.set_visible(true);
     }
@@ -56,15 +54,13 @@ pub struct Tab {
 
 impl Tab {
     pub fn new(win: &gtk::Window) -> Self {
-        let root = super::settings::page(8);
-        let where_ = gtk::Label::new(Some(&format!("Logged in {}", crate::errlog::log_path().display())));
-        where_.set_xalign(0.0);
+        let root = padded(8);
+        let where_ = label(&format!("Logged in {}", crate::errlog::log_path().display()));
         where_.set_selectable(true);
         where_.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         where_.add_css_class("dim-label");
         root.append(&where_);
-        let view = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).wrap_mode(gtk::WrapMode::WordChar).build();
-        let scroll = gtk::ScrolledWindow::builder().child(&view).vexpand(true).hexpand(true).build();
+        let (scroll, view) = text_view(gtk::WrapMode::WordChar, -1);
         scroll.add_css_class("frame");
         root.append(&scroll);
         let clear = gtk::Button::with_label("Clear log…");
@@ -136,7 +132,7 @@ impl Tab {
                 if gtk::gio::spawn_blocking(move || crate::vfs::is_dir(&f)).await.unwrap_or(false) {
                     super::actions::show_folder(std::path::Path::new(&folder));
                 } else {
-                    gtk::AlertDialog::builder().message("The folder can't be opened").detail(format!("{folder} isn't there now.")).modal(true).build().show(Some(&w));
+                    alert(&w, "The folder can't be opened", Some(&format!("{folder} isn't there now.")));
                 }
             });
         });
@@ -150,22 +146,12 @@ impl Tab {
     }
 
     fn clear(&self, win: &gtk::Window) {
-        let d = gtk::AlertDialog::builder()
-            .message("Clear the decode problem log?")
-            .detail("Everything logged so far is deleted.")
-            .buttons(["Cancel", "Clear log"])
-            .cancel_button(0)
-            .default_button(1)
-            .modal(true)
-            .build();
         let (me, w) = (self.clone(), win.clone());
-        d.choose(Some(win), gtk::gio::Cancellable::NONE, move |r| {
-            if r == Ok(1) {
-                if let Err(e) = crate::errlog::clear_log() {
-                    gtk::AlertDialog::builder().message("The log could not be cleared").detail(e.to_string()).modal(true).build().show(Some(&w));
-                }
-                me.fill();
+        confirm(win, "Clear the decode problem log?", "Everything logged so far is deleted.", "Clear log", move || {
+            if let Err(e) = crate::errlog::clear_log() {
+                alert(&w, "The log could not be cleared", Some(&e.to_string()));
             }
+            me.fill();
         });
     }
 }

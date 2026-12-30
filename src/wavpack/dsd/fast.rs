@@ -7,7 +7,7 @@
 //! tenth of that. The other is a division, and two whole numbers of 32 bits can't have a quotient so
 //! near a whole number that it is rounded to it.
 
-use super::vector::{Lanes, Tables, L};
+use super::vector::{gather, Lanes, Tables, L};
 use super::FastReader;
 
 /// From how many blocks on it is faster than two by turns.
@@ -85,20 +85,11 @@ pub(super) unsafe fn read<V: Divide, const N: usize>(blocks: &mut [FastReader; L
         m.src.extend_from_slice(&[0; PAST]);
     }
     m.text.extend_from_slice(&[0; 4]);
-    macro_rules! gather {
-        ($b:ident => $e:expr) => {{
-            let mut v = [0; L];
-            for (v, $b) in v.iter_mut().zip(blocks.iter()) {
-                *v = $e as i32;
-            }
-            V::load(&v)
-        }};
-    }
-    let mut low = gather!(b => b.r.low);
-    let mut range = gather!(b => b.r.range);
-    let mut value = gather!(b => b.r.value);
-    let mut crc = gather!(b => b.crc);
-    let mut last = [gather!(b => b.last[0]), gather!(b => b.last[1])];
+    let mut low = gather!(blocks, b => b.r.low);
+    let mut range = gather!(blocks, b => b.r.range);
+    let mut value = gather!(blocks, b => b.r.value);
+    let mut crc = gather!(blocks, b => b.crc);
+    let mut last = [gather!(blocks, b => b.last[0]), gather!(blocks, b => b.last[1])];
     let (mut at, ends, masks, starts) = (V::load(&at), V::load(&ends), V::load(&masks), V::load(&starts));
     let ones = V::all(-1);
     let (sums, shares, text, src) = (m.sums.as_ptr(), m.shares.as_ptr(), m.text.as_ptr(), m.src.as_ptr());

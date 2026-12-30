@@ -5,7 +5,7 @@
 //! say) sort as separate albums instead of interleaving track by track.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
-use crate::track::Track;
+use crate::track::{leading_number, Track};
 #[cfg(any(test, windows))]
 use std::cmp::Ordering;
 
@@ -34,16 +34,7 @@ pub fn natural(a: &str, b: &str) -> Ordering {
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let mut na = String::new();
-                while let Some(c) = a.peek().copied().filter(char::is_ascii_digit) {
-                    na.push(c);
-                    a.next();
-                }
-                let mut nb = String::new();
-                while let Some(c) = b.peek().copied().filter(char::is_ascii_digit) {
-                    nb.push(c);
-                    b.next();
-                }
+                let [na, nb] = [&mut a, &mut b].map(|t| std::iter::from_fn(|| t.next_if(char::is_ascii_digit)).collect::<String>());
                 let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
                 let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
                 if o != Ordering::Equal {
@@ -62,10 +53,9 @@ pub fn natural(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// The leading number of a track number ("3/12" → 3); tracks without one go last.
+/// The track number; tracks without one go last.
 fn track_number(t: &Track) -> u32 {
-    let digits: String = t.track_no.trim().chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().unwrap_or(u32::MAX)
+    leading_number(&t.track_no).unwrap_or(u32::MAX)
 }
 
 /// The album artist, or the artist when the tags have none.
@@ -75,16 +65,19 @@ pub fn album_artist(t: &Track) -> &str {
 
 /// The disc number; tracks without one count as disc 1 (single-disc albums).
 fn disc_number(t: &Track) -> u32 {
-    let digits: String = t.disc.trim().chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().unwrap_or(1)
+    leading_number(&t.disc).unwrap_or(1)
 }
 
 /// Which part of a disc image a track is in, so two parts alike in name and format don't mix:
 /// a DVD-Audio title, a Blu-ray playlist's audio stream, an SACD area.
 pub fn disc_part(t: &Track) -> u32 {
-    let disc = t.path.to_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(&t.path);
+    // Of nearly all files the last letters tell that they aren't one.
+    let last = t.path.len().checked_sub(4).map(|at| &t.path.as_bytes()[at..]);
+    if !last.is_some_and(|l| l.eq_ignore_ascii_case(b".iso") || l.eq_ignore_ascii_case(b"bdmv")) {
+        return 0;
+    }
     match t.codec.as_str() {
-        _ if !disc => 0,
+        _ if !crate::metabase::is_iso(&t.path) => 0,
         // Up to 255 tracks in each area.
         "dsd" | "dst" => t.subtrack / 1000,
         _ => t.subtrack / 100,
@@ -141,7 +134,13 @@ fn push_text(s: &str, out: &mut Vec<u8>) {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if b[i].is_ascii_digit() {
+        let plain = b[i..].iter().take_while(|c| c.is_ascii() && !c.is_ascii_digit()).count();
+        if plain > 0 {
+            let from = out.len();
+            out.extend_from_slice(&b[i..i + plain]);
+            out[from..].make_ascii_lowercase();
+            i += plain;
+        } else if b[i].is_ascii_digit() {
             let from = i;
             while i < b.len() && b[i].is_ascii_digit() {
                 i += 1;
@@ -150,9 +149,6 @@ fn push_text(s: &str, out: &mut Vec<u8>) {
             out.push(b'0');
             out.extend_from_slice(&(digits.len() as u32).to_be_bytes());
             out.extend_from_slice(digits.as_bytes());
-        } else if b[i].is_ascii() {
-            out.push(b[i].to_ascii_lowercase());
-            i += 1;
         } else {
             let c = s[i..].chars().next().unwrap();
             let mut lower = c.to_lowercase();
@@ -172,10 +168,8 @@ fn push_number(n: u32, out: &mut Vec<u8>) {
     out.extend_from_slice(&n.to_be_bytes());
 }
 
-/// The order `compare` gives, worked out once per track instead of at every comparison.
-fn bytes(key: Key, t: &Track) -> Vec<u8> {
-    let mut k = Vec::with_capacity(256);
-    let out = &mut k;
+/// The order `compare` gives, worked out once per track instead of at every comparison, onto `out`.
+fn bytes(key: Key, t: &Track, out: &mut Vec<u8>) {
     match key {
         Key::Artist => push_text(&t.artist, out),
         Key::ArtistYearAlbumDiscTrack => [album_artist(t), &t.year, &t.path].iter().for_each(|s| push_text(s, out)),
@@ -187,7 +181,7 @@ fn bytes(key: Key, t: &Track) -> Vec<u8> {
             push_number(t.subtrack, out);
         }
         Key::Year => [&t.year, &t.artist].iter().for_each(|s| push_text(s, out)),
-        Key::Column(id) => match crate::columns::number(id, t) {
+        Key::Column(id) => match crate::columns::number(id, t).filter(|n| !n.is_nan()) {
             Some(n) => {
                 out.push(0);
                 // -0 is 0; then bits that sort as the numbers do, below zero too.
@@ -211,19 +205,36 @@ fn bytes(key: Key, t: &Track) -> Vec<u8> {
     push_number(track_number(t), out);
     push_number(t.subtrack, out);
     push_text(&t.path, out);
-    k
 }
 
 /// Sort tracks in `compare`'s order (which defines it), or the other way round. Tracks that tie
 /// stay as they are.
 pub fn sort<T: AsRef<Track>>(key: Key, descending: bool, tracks: &mut Vec<T>) {
-    let mut keyed: Vec<(Vec<u8>, T)> = tracks.drain(..).map(|t| (bytes(key, t.as_ref()), t)).collect();
-    if descending {
-        keyed.sort_by(|a, b| b.0.cmp(&a.0));
-    } else {
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    // All in one piece, and where each ends.
+    let mut all = Vec::with_capacity(tracks.len() * 256);
+    let mut ends = vec![0];
+    for t in tracks.iter() {
+        bytes(key, t.as_ref(), &mut all);
+        ends.push(all.len());
     }
-    tracks.extend(keyed.into_iter().map(|(_, t)| t));
+    let whole = |i: usize| &all[ends[i]..ends[i + 1]];
+    // What they all begin with, such as the folder of the music, tells nothing. The 16 bytes after it nearly always tell enough.
+    let same = (1..tracks.len()).fold(ends.get(1).copied().unwrap_or(0), |n, i| whole(0)[..n].iter().zip(whole(i)).take_while(|(a, b)| a == b).count());
+    let mut order: Vec<(u128, usize)> = (0..tracks.len())
+        .map(|i| {
+            let mut first = [0; 16];
+            first.iter_mut().zip(&whole(i)[same..]).for_each(|(to, b)| *to = *b);
+            (u128::from_be_bytes(first), i)
+        })
+        .collect();
+    let compare = |a: &(u128, usize), b: &(u128, usize)| a.0.cmp(&b.0).then_with(|| whole(a.1).cmp(whole(b.1)));
+    if descending {
+        order.sort_by(|a, b| compare(b, a));
+    } else {
+        order.sort_by(compare);
+    }
+    let mut from: Vec<Option<T>> = tracks.drain(..).map(Some).collect();
+    tracks.extend(order.into_iter().filter_map(|(_, i)| from[i].take()));
 }
 
 /// A shuffled order for Randomize.
@@ -326,7 +337,11 @@ mod tests {
         let mut v: Vec<Track> = (0..64)
             .map(|i| Track { path: format!("{:02}.flac", (i * 37) % 64), track_peak: peaks[(i * 5) % peaks.len()].into(), ..Default::default() })
             .collect();
+        // The sort itself gives the same.
+        let mut sorted: Vec<std::sync::Arc<Track>> = v.iter().cloned().map(Into::into).collect();
+        sort(key, false, &mut sorted);
         v.sort_by(|a, b| compare(key, a, b));
+        assert!(sorted.iter().zip(&v).all(|(a, b)| a.path == b.path));
         let number = |t: &Track| t.track_peak.parse::<f64>().ok().filter(|x| !x.is_nan());
         let numbered = v.iter().take_while(|t| number(t).is_some()).count();
         assert_eq!(numbered, v.iter().filter(|t| number(t).is_some()).count(), "numbers first, then the rest");

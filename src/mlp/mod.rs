@@ -25,7 +25,7 @@
 //! which goes through a predictor of up to eight past outputs and four past errors. Then each
 //! matrix replaces a channel by a sum of all of them and of two channels of noise.
 
-mod bits;
+pub mod bits;
 pub mod oamd;
 pub mod objects;
 pub mod made;
@@ -41,6 +41,8 @@ mod neon;
 mod fast;
 #[cfg(target_arch = "x86_64")]
 mod x86;
+
+use std::mem::MaybeUninit;
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use bits::sums;
@@ -144,6 +146,13 @@ pub fn has_atmos(unit: &[u8]) -> Option<bool> {
 }
 
 const SYNC_BYTES: usize = 28;
+/// After as many major syncs with the same distance the next one is expected there, too.
+const REGULAR: u32 = 4;
+
+/// Does this access unit have a major sync, where alone decoding can begin?
+pub fn has_sync(unit: &[u8]) -> bool {
+    unit.get(4..7) == Some(&SYNC[..3])
+}
 
 fn rate_of(code: u8) -> Option<u32> {
     match code {
@@ -339,11 +348,20 @@ struct Channel {
     lsbs: u32,
     /// `errors` came from a header, for `fast`.
     given: bool,
+    /// What has changed since `x86` took note of it: the bits in `news`.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    news: u8,
+}
+
+/// The bits of `Channel::news`.
+mod news {
+    pub const ANY: u8 = 1;
+    pub const FILTER: u8 = 1 << 1;
 }
 
 impl Default for Channel {
     fn default() -> Self {
-        Channel { a: [0; 8], b: [0; 4], orders: [0; 2], shifts: [0; 2], outputs: [0; 8], errors: [0; 4], offset: 0, huffman: 0, lsbs: 24, given: false }
+        Channel { a: [0; 8], b: [0; 4], orders: [0; 2], shifts: [0; 2], outputs: [0; 8], errors: [0; 4], offset: 0, huffman: 0, lsbs: 24, given: false, news: news::ANY | news::FILTER }
     }
 }
 
@@ -457,6 +475,14 @@ pub struct Decoder {
     slots: [usize; MAX_CHANNELS],
     /// The samples since the restart header before didn't match the check in the last one read.
     mismatch: bool,
+    /// The output time that the next unit has if none is missing before it, and how many samples were.
+    due: Option<u16>,
+    missing: usize,
+    /// The last unit's, from its restart header.
+    time: Option<u16>,
+    /// How many units came since the last major sync, how far apart those are, and how often in a row they were.
+    since: Option<usize>,
+    apart: (usize, u32),
     /// Atmos's substream, when it is wanted.
     objects: Option<Box<objects::Objects>>,
     /// The way for this processor, when there is one.
@@ -484,6 +510,11 @@ impl Decoder {
             dither: Box::new([0; 256]),
             slots: [0; MAX_CHANNELS],
             mismatch: false,
+            due: None,
+            missing: 0,
+            time: None,
+            since: None,
+            apart: (0, 0),
             objects: None,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
             fast: fast::Fast::new(),
@@ -520,6 +551,39 @@ impl Decoder {
             o.reset();
         }
         self.mismatch = false;
+        self.joined();
+    }
+
+    /// The next unit comes from another stream, whose times are its own.
+    pub fn joined(&mut self) {
+        (self.due, self.missing) = (None, 0);
+        (self.since, self.apart) = (None, (0, 0));
+    }
+
+    /// How many samples per channel are missing before the last unit, by its output time.
+    pub fn missing(&mut self) -> usize {
+        std::mem::take(&mut self.missing)
+    }
+
+    /// Takes note of a unit's output time, where it has one, and of whether it has a major sync.
+    fn keep_time(&mut self, time: Option<u16>, sync: bool) {
+        let Some(unit) = self.format.map(|f| f.unit()) else { return };
+        let since = self.since.map(|n| n + 1);
+        if let (Some(due), Some(time)) = (self.due, time) {
+            // Up to as many units as may lie between two major syncs: more is another time. So it is where syncs that come
+            // regularly wouldn't: another stream was joined on.
+            let late = usize::from(time.wrapping_sub(due));
+            let (apart, times) = self.apart;
+            let fits = times < REGULAR || since.is_none_or(|n| (n + late / unit) % apart == 0);
+            if late % unit == 0 && late <= 128 * unit && fits {
+                self.missing = late;
+            }
+        }
+        self.due = time.or(self.due).map(|t| t.wrapping_add(unit as u16));
+        self.since = if sync { Some(0) } else { since };
+        if let Some(n) = since.filter(|_| sync && self.missing == 0) {
+            self.apart = (n, if n == self.apart.0 { self.apart.1.saturating_add(1) } else { 1 });
+        }
     }
 
     /// Did the last unit show, by the encoder's own check, that audio already given was wrong?
@@ -534,11 +598,17 @@ impl Decoder {
     /// was.
     pub fn decode(&mut self, unit: &[u8], out: &mut Vec<i32>) -> Result<usize> {
         let before = out.len();
+        self.time = None;
         let got = self.unit(unit, out);
+        let time = self.time.filter(|_| got.is_ok());
         if got.is_err() {
             out.truncate(before);
+            // Units that can't be decoded have their time, too.
+            let kept = (self.due, self.since, self.apart);
             self.reset();
+            (self.due, self.since, self.apart) = kept;
         }
+        self.keep_time(time, has_sync(unit));
         got
     }
 
@@ -547,7 +617,7 @@ impl Decoder {
         let head = unit.get(..4).ok_or(SHORT)?;
         let len = 2 * ((head[0] as usize & 15) << 8 | head[1] as usize);
         let unit = unit.get(..len).ok_or(SHORT)?;
-        let sync = if unit.get(4..7) == Some(&SYNC[..3]) { Sync::read(&unit[4..])? } else { None };
+        let sync = if has_sync(unit) { Sync::read(&unit[4..])? } else { None };
         let at = 4 + sync.as_ref().map_or(0, |s| s.len);
         let (truehd, substreams, mask) = match (&sync, &self.format) {
             (Some(s), _) => (s.truehd, s.substreams, s.mask(self.objects.is_some())),
@@ -617,14 +687,15 @@ impl Decoder {
         }
         let channels = format.channels();
         let mut ending = End::default();
-        let start = out.len();
-        out.resize(start + format.unit() * channels + SPARE, 0);
+        let size = format.unit() * channels + SPARE;
+        out.reserve(size);
         for n in (0..=top).filter(|n| mask >> n & 1 != 0) {
-            let output = (n == top).then(|| &mut out[start..]);
+            let output = (n == top).then(|| &mut out.spare_capacity_mut()[..size]);
             ending = self.segment(n, segment(n)?, parts[n].1, &format, output)?;
         }
         let kept = if ending.again { 0 } else { format.unit() - ending.spare.min(format.unit()) };
-        out.truncate(start + kept * channels);
+        // SAFETY: the last substream had no error, so it has written every row of the unit.
+        unsafe { out.set_len(out.len() + kept * channels) };
         Ok(kept)
     }
 
@@ -660,8 +731,8 @@ impl Decoder {
     }
 
     /// Decode a substream's part of an access unit. The last substream has the matrices, and
-    /// gives the `output`.
-    fn segment(&mut self, n: usize, data: &[u8], checked: bool, format: &Format, mut output: Option<&mut [i32]>) -> Result<End> {
+    /// gives the `output`: without an error all of the unit's rows are written to it.
+    fn segment(&mut self, n: usize, data: &[u8], checked: bool, format: &Format, mut output: Option<&mut [MaybeUninit<i32>]>) -> Result<End> {
         let data = if checked { self.checked(data)? } else { data };
         let s = &mut self.substreams[n];
         let mut bits = Bits::new(data);
@@ -684,6 +755,9 @@ impl Decoder {
                         wrong &= s.time == due.wrapping_add(done as u16);
                         end.again |= ready && done == 0 && s.time == due.wrapping_sub(format.unit() as u16);
                         s.time = s.time.wrapping_sub(done as u16);
+                        if done == 0 {
+                            self.time = Some(s.time);
+                        }
                     }
                     self.mismatch |= output.is_some() && wrong;
                 }
@@ -738,7 +812,11 @@ impl Decoder {
             if let Some(out) = output.as_deref_mut() {
                 s.rematrix(rows, bypassed, done, format.unit(), &mut self.dither);
                 let channels = format.channels();
-                s.deliver(rows, &mut out[done * channels..to * channels], &self.slots)?;
+                // A channel that no substream has is silent.
+                let out = &mut out[done * channels..to * channels];
+                out.fill(MaybeUninit::new(0));
+                // SAFETY: just written.
+                s.deliver(rows, unsafe { out.assume_init_mut() }, &self.slots)?;
             }
             done = to;
             if bits.flag() {
@@ -878,13 +956,12 @@ impl Substream {
                     m.bit = self.bypass;
                     self.bypass += 1;
                 }
+                // Without a branch on what is there, which no processor foresees.
                 for from in 0..self.last + if self.second { 1 } else { 3 } {
-                    let c = if bits.flag() { bits.signed(fraction + 2) << (14 - fraction) } else { 0 };
-                    if c != 0 {
-                        (m.from[m.terms], m.coeffs[m.terms]) = (from as u8, c);
-                        m.terms += 1;
-                        self.noisy |= from > self.last;
-                    }
+                    let c = bits.maybe_signed(fraction + 2) << (14 - fraction);
+                    (m.from[m.terms], m.coeffs[m.terms]) = (from as u8, c);
+                    m.terms += (c != 0) as usize;
+                    self.noisy |= from > self.last && c != 0;
                 }
                 if self.second {
                     let scale = bits.get(4);
@@ -920,43 +997,12 @@ impl Substream {
 
     /// Read a block's residuals into the rows, and the bits that go past the matrices.
     fn residuals(&self, bits: &mut Bits, rows: &mut [[i32; ROW]], bypassed: &mut [u16]) -> Result<()> {
-        #[derive(Clone, Copy)]
-        struct Reading {
-            table: &'static bits::Table,
-            low: u32,
-            add: i32,
-            quantiser: u32,
-            /// The window may not have enough bits left for this one.
-            refill: bool,
-        }
-        let mut readings = [Reading { table: bits::table(0), low: 0, add: 0, quantiser: 0, refill: false }; MAX_CHANNELS];
-        // The most bits read since the refill that begins every row.
-        let mut most = self.bypass;
-        for c in self.min..=self.max {
-            let (ch, quantiser) = (&self.channels[c], self.quantiser[c]);
-            let low = ch.lsbs.checked_sub(quantiser).ok_or(Error::Damaged("a residual's size"))?;
-            // Numbers are stored from the middle of their range.
-            let middle = match (ch.huffman, low) {
-                (0, 0) => 0,
-                (0, _) => 1 << (low - 1),
-                (kind, _) => (4i32 << low) >> kind,
-            };
-            let bits = low + if ch.huffman > 0 { 9 } else { 0 };
-            let refill = most + bits > 56;
-            most = bits + if refill { 0 } else { most };
-            readings[c] = Reading { table: bits::table(ch.huffman), low, add: ch.offset - middle, quantiser, refill };
-        }
-        let readings = &readings[self.min..=self.max];
+        let readings = readings(&self.channels[self.min..=self.max], &self.quantiser[self.min..], self.bypass)?;
         let mut run = bits.run();
         for (row, saved) in rows.iter_mut().zip(bypassed) {
             run.refill();
             *saved = run.take(self.bypass) as u16;
-            for (to, r) in row[self.min..=self.max].iter_mut().zip(readings) {
-                if r.refill {
-                    run.refill();
-                }
-                *to = (run.residual(r.table, r.low) + r.add) << r.quantiser;
-            }
+            read_row(&mut run, &readings, &mut row[self.min..=self.max]);
         }
         bits.go_on_from(&run);
         Ok(())
@@ -1149,9 +1195,8 @@ impl Channel {
                 if self.shifts[n] < 8 || !(1..=16).contains(&width) || width + shift > 16 {
                     return Err(BAD);
                 }
-                for c in &mut coeffs[..order] {
-                    *c = bits.signed(width) << shift;
-                }
+                bits.signed_many(width, &mut coeffs[..order]);
+                coeffs.iter_mut().for_each(|c| *c <<= shift);
                 if bits.flag() {
                     // Only the second filter can be given a past.
                     if n == 0 {
@@ -1166,6 +1211,7 @@ impl Channel {
                 }
             }
             self.orders[n] = order;
+            self.news |= news::FILTER;
             match n {
                 0 => self.a = coeffs,
                 _ => self.b.copy_from_slice(&coeffs[..4]),
@@ -1180,10 +1226,21 @@ impl Channel {
         }
         self.huffman = bits.get(2) as usize;
         self.lsbs = bits.get(5);
+        self.news |= news::ANY;
         if self.lsbs > most {
             return Err(Error::Damaged("a residual's size"));
         }
         Ok(())
+    }
+
+    /// What is added to a residual with `low` bits after its code: numbers are stored from the middle of their range.
+    fn add(&self, low: u32) -> i32 {
+        let middle = match (self.huffman, low) {
+            (0, 0) => 0,
+            (0, _) => 1 << (low - 1),
+            (kind, _) => ((4i64 << low) >> kind) as i32,
+        };
+        self.offset.wrapping_sub(middle)
     }
 
     /// Take note of a block that has no prediction: its samples are the residuals, and so are its
@@ -1193,6 +1250,42 @@ impl Channel {
             *output = row[c];
         }
         self.errors.copy_from_slice(&self.outputs[..4]);
+    }
+}
+
+/// How a channel's residuals are read.
+#[derive(Clone, Copy)]
+struct Reading {
+    table: &'static bits::Table,
+    low: u32,
+    add: i32,
+    quantiser: u32,
+    /// The window may not have enough bits left for this one.
+    refill: bool,
+}
+
+/// How the residuals of a row are read, which begins with `bypass` other bits.
+fn readings(channels: &[Channel], quantiser: &[u32], bypass: u32) -> Result<[Reading; ROW]> {
+    let mut readings = [Reading { table: bits::table(0), low: 0, add: 0, quantiser: 0, refill: false }; ROW];
+    // The most bits read since the refill that begins every row.
+    let mut most = bypass;
+    for ((r, ch), &quantiser) in readings.iter_mut().zip(channels).zip(quantiser) {
+        let low = ch.lsbs.checked_sub(quantiser).ok_or(Error::Damaged("a residual's size"))?;
+        let bits = low + if ch.huffman > 0 { 9 } else { 0 };
+        let refill = most + bits > 56;
+        most = bits + if refill { 0 } else { most };
+        *r = Reading { table: bits::table(ch.huffman), low, add: ch.add(low), quantiser, refill };
+    }
+    Ok(readings)
+}
+
+#[inline(always)]
+fn read_row(run: &mut bits::Run, readings: &[Reading], row: &mut [i32]) {
+    for (to, r) in row.iter_mut().zip(readings) {
+        if r.refill {
+            run.refill();
+        }
+        *to = run.residual(r.table, r.low).wrapping_add(r.add) << r.quantiser;
     }
 }
 

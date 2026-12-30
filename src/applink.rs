@@ -6,7 +6,8 @@
 //! Every message has an answer, so that no sound waits in the socket: a pause works at once.
 //!   - to the app: a letter, the length of what follows (u32, little-endian), and that;
 //!   - `C` (what is connected) and `O` (open) are answered by a length and JSON, all others by a status
-//!     (i32, negative for an error) and how many frames are still to be heard (i64).
+//!     (i32, negative for an error) and how many frames are still to be heard (i64);
+//!   - `X` (close) is answered when the device is free for another output.
 
 use crate::decode::PcmFormat;
 use anyhow::{anyhow, bail, Context, Result};
@@ -110,28 +111,51 @@ impl Samples {
             _ => 4,
         }
     }
-    #[inline(always)]
-    pub fn put(self, buf: &mut Vec<u8>, s: i32) {
-        match self {
-            Samples::S16 => buf.extend_from_slice(&((s >> 16) as i16).to_le_bytes()),
-            Samples::S24 => buf.extend_from_slice(&s.to_le_bytes()[1..]),
-            Samples::S32 => buf.extend_from_slice(&s.to_le_bytes()),
-            // 24 bits whole, and never up to 1.
-            Samples::Float => buf.extend_from_slice(&((s >> 8) as f32 / 8388608.0).to_le_bytes()),
-        }
-    }
 }
 
 /// Lays the frames of `samples` out for the device.
 pub fn pack(buf: &mut Vec<u8>, samples: &[i32], channels: usize, route: &Route, to: Samples) {
-    buf.clear();
-    for frame in samples.chunks_exact(channels) {
-        match route {
-            Route::Places(from) => from.iter().for_each(|c| to.put(buf, c.map_or(0, |c| frame[c]))),
-            Route::Mix(rows) => {
-                for row in rows {
+    match to {
+        Samples::S16 => lay_out(buf, samples, channels, route, |s| ((s >> 16) as i16).to_le_bytes()),
+        Samples::S24 => lay_out(buf, samples, channels, route, |s| {
+            let [_, a, b, c] = s.to_le_bytes();
+            [a, b, c]
+        }),
+        Samples::S32 => lay_out(buf, samples, channels, route, i32::to_le_bytes),
+        // 24 bits whole, and never up to 1.
+        Samples::Float => lay_out(buf, samples, channels, route, |s| ((s >> 8) as f32 / 8388608.0).to_le_bytes()),
+    }
+}
+
+/// `pack` with each sample in the form that `form` gives it: a loop of its own for every form and kind of route,
+/// which the compiler makes vectors of where the channels stay as they are.
+#[inline(always)]
+pub fn lay_out<const N: usize>(buf: &mut Vec<u8>, samples: &[i32], channels: usize, route: &Route, form: impl Fn(i32) -> [u8; N]) {
+    let out = match route {
+        Route::Places(from) => from.len(),
+        Route::Mix(rows) => rows.len(),
+    };
+    // All of it is written below.
+    buf.resize(samples.len() / channels * out * N, 0);
+    let frames = buf.chunks_exact_mut(out * N).zip(samples.chunks_exact(channels));
+    match route {
+        Route::Places(from) if from.len() == channels && from.iter().enumerate().all(|(i, c)| *c == Some(i)) => {
+            for (o, &s) in buf.chunks_exact_mut(N).zip(samples) {
+                o.copy_from_slice(&form(s));
+            }
+        }
+        Route::Places(from) => {
+            for (o, frame) in frames {
+                for (o, c) in o.chunks_exact_mut(N).zip(from) {
+                    o.copy_from_slice(&form(c.map_or(0, |c| frame[c])));
+                }
+            }
+        }
+        Route::Mix(rows) => {
+            for (o, frame) in frames {
+                for (o, row) in o.chunks_exact_mut(N).zip(rows) {
                     let v: f64 = row.iter().zip(frame).map(|(w, &s)| w * s as f64).sum();
-                    to.put(buf, v.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32);
+                    o.copy_from_slice(&form(v.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32));
                 }
             }
         }
@@ -226,9 +250,6 @@ impl Link {
             "layouts": layouts.iter().map(|l| l.mask).collect::<Vec<_>>(),
         }))?;
         let layout = v["layout"].as_u64().and_then(|i| layouts.get(i as usize)).context("the app's answer makes no sense")?.clone();
-        if !exact && layout.mask.count_ones() < 3 {
-            return Ok(None);
-        }
         let samples = match v["samples"].as_str() {
             Some("s16") => Samples::S16,
             Some("s24") => Samples::S24,
@@ -236,7 +257,7 @@ impl Link {
             Some("float") => Samples::Float,
             _ => bail!("the app's answer makes no sense"),
         };
-        Ok(Some(Link {
+        let link = Link {
             socket,
             channels: fmt.channels as usize,
             rate: fmt.rate,
@@ -245,7 +266,8 @@ impl Link {
             direct: v["direct"] == true,
             name: v["name"].as_str().unwrap_or_default().to_string(),
             buf: Vec::new(),
-        }))
+        };
+        Ok(Some(link).filter(|l| exact || l.layout.mask.count_ones() > 2))
     }
 
     /// Channels at the device, and whether others were folded into them.
@@ -293,6 +315,14 @@ impl Link {
     /// Returns when all has been heard.
     pub fn drain(&mut self) {
         let _ = self.tell(b'D', &[]);
+    }
+}
+
+impl Drop for Link {
+    /// Waits until the app has let go of the device, as another output may be opened right after: Android plays a
+    /// bitstream only when nothing else has the device.
+    fn drop(&mut self) {
+        let _ = self.tell(b'X', &[]);
     }
 }
 
@@ -368,16 +398,60 @@ mod tests {
         assert_eq!(pack(&[1000 << 16, 3000 << 16], 2, Route::Mix(vec![vec![0.5, 0.5]]), Samples::S16), 2000i16.to_le_bytes());
     }
 
+    /// Every way to lay samples out, against one sample at a time, in a buffer that was used before.
+    #[test]
+    fn laid_out_as_one_by_one() {
+        let mut x = 1u32;
+        let s: Vec<i32> = [i32::MIN, i32::MAX, -1, 0, 255, -256].into_iter().chain((0..2000).map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            x as i32
+        })).collect();
+        let mut buf = Vec::new();
+        for channels in [1, 2, 3, 6, 8] {
+            let as_is: Vec<Option<usize>> = (0..channels).map(Some).collect();
+            let mut turned = as_is.clone();
+            turned.reverse();
+            turned.insert(1, None);
+            let mix = (0..2).map(|r| (0..channels).map(|c| if c % 2 == r { 0.6 } else { -0.3 }).collect()).collect();
+            for route in [Route::Places(as_is), Route::Places(turned), Route::Places(vec![Some(0); 2]), Route::Mix(mix)] {
+                for to in [Samples::S16, Samples::S24, Samples::S32, Samples::Float] {
+                    let mut right = Vec::new();
+                    let mut put = |s: i32| match to {
+                        Samples::S16 => right.extend_from_slice(&s.to_le_bytes()[2..]),
+                        Samples::S24 => right.extend_from_slice(&s.to_le_bytes()[1..]),
+                        Samples::S32 => right.extend_from_slice(&s.to_le_bytes()),
+                        Samples::Float => right.extend_from_slice(&((s >> 8) as f32 / 8388608.0).to_le_bytes()),
+                    };
+                    for frame in s.chunks_exact(channels) {
+                        match &route {
+                            Route::Places(from) => from.iter().for_each(|c| put(c.map_or(0, |c| frame[c]))),
+                            Route::Mix(rows) => rows.iter().for_each(|r| put(r.iter().zip(frame).map(|(w, &s)| w * s as f64).sum::<f64>().round() as i32)),
+                        }
+                    }
+                    super::pack(&mut buf, &s, channels, &route, to);
+                    assert!(buf == right, "{channels} channels, {route:?}, {to:?}");
+                }
+            }
+        }
+    }
+
     /// A pretend app: what is asked of it, and that its answers are followed.
     #[test]
     fn speaks_with_the_app() {
+        #[cfg(target_os = "android")]
+        use std::os::android::net::SocketAddrExt;
+        #[cfg(target_os = "linux")]
         use std::os::linux::net::SocketAddrExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
         let name = format!("barfoo-test-{}", std::process::id());
         let at = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
         let listener = std::os::unix::net::UnixListener::bind_addr(&at).unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let free = closed.clone();
         let app = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut head = [0; 5];
                 while s.read_exact(&mut head).is_ok() {
@@ -391,13 +465,19 @@ mod tests {
                         b'C' => json(&s, r#"{"name":"Amp","channels":8,"codecs":["truehd"]}"#),
                         b'O' => {
                             let v: Value = serde_json::from_slice(&data).unwrap();
-                            // Takes 5.1 only, and no 96 kHz.
-                            match v["layouts"].as_array().unwrap().iter().position(|m| m == M51) {
+                            // Takes 5.1 only, but at 44.1 kHz stereo, and no 96 kHz.
+                            let takes = if v["rate"] == 44100 { STEREO } else { M51 };
+                            match v["layouts"].as_array().unwrap().iter().position(|m| m == takes) {
                                 Some(i) if v["rate"] != 96000 => json(&s, &json!({"layout": i, "samples": "s24", "direct": true, "name": "Amp"}).to_string()),
                                 _ => json(&s, r#"{"error":"no such rate"}"#),
                             }
                         }
                         op => {
+                            if op == b'X' {
+                                // As Android's release of the device, which takes a while.
+                                std::thread::sleep(Duration::from_millis(100));
+                                free.store(true, Ordering::SeqCst);
+                            }
                             seen.push((op, data));
                             s.write_all(&0i32.to_le_bytes()).unwrap();
                             s.write_all(&4800i64.to_le_bytes()).unwrap();
@@ -412,15 +492,21 @@ mod tests {
         let fmt = |rate| PcmFormat { rate, channels: 4, bits: 24, chmap: vec![0, 1, 9, 10], spdif: None };
         assert_eq!(sink().unwrap().codecs, ["truehd"]);
         assert_eq!(Link::open(&fmt(96000), true, 500).err().unwrap().to_string(), "no such rate");
+        // Stereo needs no app: what it opened is closed.
+        assert!(Link::open(&fmt(44100), false, 500).unwrap().is_none());
+        assert!(closed.swap(false, Ordering::SeqCst));
         let mut l = Link::open(&fmt(48000), true, 500).unwrap().unwrap();
         std::env::remove_var("BARFOO_SINK");
         assert_eq!((l.plays(), l.direct, l.samples, &l.name[..]), ((6, false), true, Samples::S24, "Amp"));
         l.write(&[256, 512, 768, 1024]).unwrap();
         l.pause(true);
         assert_eq!(l.delay_secs(), 0.1);
+        // The device is free when it returns.
         drop(l);
+        assert!(closed.load(Ordering::SeqCst));
         let seen = app.join().unwrap();
-        assert_eq!(seen[0], (b'W', vec![1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 4, 0, 0]));
-        assert_eq!(seen[1..], [(b'P', vec![1]), (b'Q', vec![])]);
+        assert_eq!(seen[0], (b'X', vec![]));
+        assert_eq!(seen[1], (b'W', vec![1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 4, 0, 0]));
+        assert_eq!(seen[2..], [(b'P', vec![1]), (b'Q', vec![]), (b'X', vec![])]);
     }
 }

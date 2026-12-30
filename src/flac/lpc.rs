@@ -23,7 +23,11 @@
 
 use std::f64::consts::LN_2;
 
+use super::fixed::Sample;
+
 pub const MAX_LPC_ORDER: usize = 32;
+/// The largest order any of the encoder's levels asks for.
+pub const MOST_ORDER: usize = 12;
 /// `FLAC__SUBFRAME_LPC_QLP_SHIFT_LEN`
 const QLP_SHIFT_LEN: u32 = 5;
 
@@ -94,32 +98,19 @@ fn frexp_exponent(x: f64) -> i32 {
 ///
 /// The product is a `FLAC__real`, that is an `f32`, as in C. It is stored as the `f64` of the
 /// same value, which is what the autocorrelation turns every sample into before it uses it.
-pub fn window_data(input: &[i32], window: &[f32], out: &mut [f64], data_len: usize) {
-    window_data_inline(input, window, out, data_len)
-}
-
-/// The body of [`window_data`], for the copies compiled for newer processors.
+/// For 33-bit samples it is `FLAC__lpc_window_data`.
 #[inline(always)]
-pub fn window_data_inline(input: &[i32], window: &[f32], out: &mut [f64], data_len: usize) {
+pub fn window_data<S: Sample>(input: &[S], window: &[f32], out: &mut [f64], data_len: usize) {
     let (input, window, out) = (&input[..data_len], &window[..data_len], &mut out[..data_len]);
-    for ((o, &i), &w) in out.iter_mut().zip(input).zip(window) {
-        *o = f64::from(i as f32 * w);
-    }
-}
-
-/// `FLAC__lpc_window_data_wide`: [`window_data`] for 33-bit samples.
-pub fn window_data_wide(input: &[i64], window: &[f32], out: &mut [f64], data_len: usize) {
-    let (input, window, out) = (&input[..data_len], &window[..data_len], &mut out[..data_len]);
-    for ((o, &i), &w) in out.iter_mut().zip(input).zip(window) {
-        *o = f64::from(i as f32 * w);
+    for ((o, i), &w) in out.iter_mut().zip(input).zip(window) {
+        *o = f64::from(i.real() * w);
     }
 }
 
 /// `FLAC__lpc_window_data_partial` and `FLAC__lpc_window_data_partial_wide`: windows
 /// `2 * part_size` samples starting at `data_shift` with the first and the last `part_size`
 /// values of the window, into the start of `out`, and puts one zero after them.
-/// `window_data` is the routine for the sample type: [`window_data`], a faster version of
-/// it, or [`window_data_wide`].
+/// `window_data` is [`window_data`] or a faster version of it.
 pub fn window_data_partial<T>(
     input: &[T],
     window: &[f32],
@@ -264,11 +255,11 @@ macro_rules! autocorrelation_kernels {
             }
         )*
         /// The scalar autocorrelation kernel for an encoder whose largest lag is `max_lag`
-        /// (at most 33).
+        /// (at most 14).
         pub fn autocorrelation_kernel(max_lag: u32) -> AutocorrelationFn {
             $( if max_lag <= $n { return $name; } )*
             debug_assert!(false, "lag out of range");
-            autocorrelation_lag_33
+            autocorrelation_lag_14
         }
     };
 }
@@ -296,6 +287,7 @@ pub struct Four<'a> {
     /// Each at least as long as the two pieces of the window together.
     pub signals: [&'a [i32]; 4],
     /// Only the first two are wanted. A kernel may do all four anyway.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     pub two: bool,
     /// The window: the first piece, and the second right after it (for a part of a block,
     /// see [`window_data_partial`]; empty for a whole one).
@@ -371,16 +363,9 @@ impl Windowed {
 }
 
 autocorrelation_kernels! {
-    autocorrelation_lag_4 = 4;
     autocorrelation_lag_8 = 8;
     autocorrelation_lag_10 = 10;
-    autocorrelation_lag_12 = 12;
     autocorrelation_lag_14 = 14;
-    autocorrelation_lag_16 = 16;
-    autocorrelation_lag_20 = 20;
-    autocorrelation_lag_24 = 24;
-    autocorrelation_lag_28 = 28;
-    autocorrelation_lag_33 = 33;
 }
 
 /// `FLAC__lpc_compute_lp_coefficients`: the Levinson-Durbin recursion. From `autoc[0..=max_order]`
@@ -760,26 +745,6 @@ macro_rules! by_order {
             10 => $f::<10>($($arg),*),
             11 => $f::<11>($($arg),*),
             12 => $f::<12>($($arg),*),
-            13 => $f::<13>($($arg),*),
-            14 => $f::<14>($($arg),*),
-            15 => $f::<15>($($arg),*),
-            16 => $f::<16>($($arg),*),
-            17 => $f::<17>($($arg),*),
-            18 => $f::<18>($($arg),*),
-            19 => $f::<19>($($arg),*),
-            20 => $f::<20>($($arg),*),
-            21 => $f::<21>($($arg),*),
-            22 => $f::<22>($($arg),*),
-            23 => $f::<23>($($arg),*),
-            24 => $f::<24>($($arg),*),
-            25 => $f::<25>($($arg),*),
-            26 => $f::<26>($($arg),*),
-            27 => $f::<27>($($arg),*),
-            28 => $f::<28>($($arg),*),
-            29 => $f::<29>($($arg),*),
-            30 => $f::<30>($($arg),*),
-            31 => $f::<31>($($arg),*),
-            32 => $f::<32>($($arg),*),
             _ => {
                 debug_assert!(false, "LPC order out of range");
                 $otherwise
@@ -791,23 +756,8 @@ macro_rules! by_order {
 /// `FLAC__lpc_compute_residual_from_qlp_coefficients`: the residual of the predictor
 /// `qlp_coeff[..order]` over `signal[at..at + data_len]`, with the prediction summed in
 /// wrapping 32-bit arithmetic. For when the sum is known to fit.
-pub fn compute_residual_from_qlp_coefficients(
-    signal: &[i32],
-    at: usize,
-    data_len: u32,
-    qlp_coeff: &[i32; MAX_LPC_ORDER],
-    order: u32,
-    lp_quantization: i32,
-    residual: &mut [i32],
-    _forms: &mut SignalForms,
-) {
-    compute_residual_from_qlp_coefficients_inline(signal, at, data_len, qlp_coeff, order, lp_quantization, residual)
-}
-
-/// The body of [`compute_residual_from_qlp_coefficients`], for the copies compiled for newer
-/// processors.
 #[inline(always)]
-pub fn compute_residual_from_qlp_coefficients_inline(
+pub fn compute_residual_from_qlp_coefficients(
     signal: &[i32],
     at: usize,
     data_len: u32,
@@ -826,23 +776,8 @@ pub fn compute_residual_from_qlp_coefficients_inline(
 
 /// `FLAC__lpc_compute_residual_from_qlp_coefficients_wide`: as
 /// [`compute_residual_from_qlp_coefficients`] with the prediction summed in 64 bits.
-pub fn compute_residual_from_qlp_coefficients_wide(
-    signal: &[i32],
-    at: usize,
-    data_len: u32,
-    qlp_coeff: &[i32; MAX_LPC_ORDER],
-    order: u32,
-    lp_quantization: i32,
-    residual: &mut [i32],
-    _forms: &mut SignalForms,
-) {
-    compute_residual_from_qlp_coefficients_wide_inline(signal, at, data_len, qlp_coeff, order, lp_quantization, residual)
-}
-
-/// The body of [`compute_residual_from_qlp_coefficients_wide`], for the copies compiled for
-/// newer processors.
 #[inline(always)]
-pub fn compute_residual_from_qlp_coefficients_wide_inline(
+pub fn compute_residual_from_qlp_coefficients_wide(
     signal: &[i32],
     at: usize,
     data_len: u32,
@@ -916,31 +851,8 @@ fn residual_order_limit<const ORDER: usize>(
 
 /// `FLAC__lpc_compute_residual_from_qlp_coefficients_limit_residual`: for when a residual may
 /// not fit in 32 bits. Returns false if one does not (or is `INT32_MIN`).
-pub fn compute_residual_from_qlp_coefficients_limit_residual(
-    signal: &[i32],
-    at: usize,
-    data_len: u32,
-    qlp_coeff: &[i32; MAX_LPC_ORDER],
-    order: u32,
-    lp_quantization: i32,
-    residual: &mut [i32],
-    _forms: &mut SignalForms,
-) -> bool {
-    compute_residual_from_qlp_coefficients_limit_residual_inline(
-        signal,
-        at,
-        data_len,
-        qlp_coeff,
-        order,
-        lp_quantization,
-        residual,
-    )
-}
-
-/// The body of [`compute_residual_from_qlp_coefficients_limit_residual`], for the copies
-/// compiled for newer processors.
 #[inline(always)]
-pub fn compute_residual_from_qlp_coefficients_limit_residual_inline(
+pub fn compute_residual_from_qlp_coefficients_limit_residual(
     signal: &[i32],
     at: usize,
     data_len: u32,
@@ -1078,19 +990,8 @@ pub fn compute_best_order(
 
 #[cfg(test)]
 mod tests {
+    use super::super::made::{noise, Rng};
     use super::*;
-
-    fn rng(seed: &mut u64) -> u64 {
-        *seed ^= *seed << 13;
-        *seed ^= *seed >> 7;
-        *seed ^= *seed << 17;
-        *seed
-    }
-
-    fn noise(n: usize, bits: u32, seed: u64) -> Vec<i32> {
-        let mut s = seed | 1;
-        (0..n).map(|_| (rng(&mut s) as i32) >> (32 - bits)).collect()
-    }
 
     #[test]
     fn bitmath_examples() {
@@ -1136,10 +1037,10 @@ mod tests {
     }
 
     /// Windowed test data: noise under a raised cosine, as `f32` and as the same values in `f64`.
-    fn windowed(len: usize, seed: &mut u64) -> (Vec<f32>, Vec<f64>) {
+    fn windowed(len: usize, rng: &mut Rng) -> (Vec<f32>, Vec<f64>) {
         let data: Vec<f32> = (0..len)
             .map(|i| {
-                let s = (rng(seed) as i32 >> 14) as f32;
+                let s = (rng.next() as i32 >> 14) as f32;
                 s * (0.5 - 0.5 * (i as f32 * 0.01).cos())
             })
             .collect();
@@ -1149,13 +1050,13 @@ mod tests {
 
     #[test]
     fn autocorrelation_kernels_match_the_c_shapes() {
-        let mut seed = 77u64;
+        let mut rng = Rng(77);
         for &len in &[1usize, 2, 5, 16, 31, 32, 33, 40, 100, 1000, 4097] {
-            let (data, wide) = windowed(len, &mut seed);
-            for lag in 1..=33u32.min(len as u32) {
+            let (data, wide) = windowed(len, &mut rng);
+            for lag in 1..=14u32.min(len as u32) {
                 let mut want = [f64::NAN; 33];
                 compute_autocorrelation(&data, lag, &mut want);
-                for max_lag in [lag, 8, 12, 16, 33] {
+                for max_lag in [lag, 8, 10, 14] {
                     if max_lag < lag {
                         continue;
                     }
@@ -1225,7 +1126,7 @@ mod tests {
         assert_eq!(out[0], 16_777_216.0);
         let input64: Vec<i64> = input.iter().map(|&v| i64::from(v)).collect();
         let mut out64 = [0.0f64; 4];
-        window_data_wide(&input64, &window, &mut out64, 4);
+        window_data(&input64, &window, &mut out64, 4);
         assert_eq!(out, out64);
     }
 
@@ -1246,7 +1147,7 @@ mod tests {
 
         let input64: Vec<i64> = input.iter().map(|&v| i64::from(v)).collect();
         let mut out64 = vec![-1.0f64; 20];
-        window_data_partial(&input64, &window, &mut out64, 20, 5, 10, window_data_wide);
+        window_data_partial(&input64, &window, &mut out64, 20, 5, 10, window_data);
         assert_eq!(out64, out);
 
         // nothing is written when the part does not fit
@@ -1320,12 +1221,12 @@ mod tests {
 
     #[test]
     fn residual_functions_agree_and_restore() {
-        let mut seed = 5u64;
-        for order in 1..=32usize {
+        let mut rng = Rng(5);
+        for order in 1..=MOST_ORDER {
             let signal = noise(400, 16, 1000 + order as u64);
             let mut qlp = [0i32; MAX_LPC_ORDER];
             for q in qlp[..order].iter_mut() {
-                *q = (rng(&mut seed) as i32) >> 21; // 11-bit coefficients
+                *q = (rng.next() as i32) >> 21; // 11-bit coefficients
             }
             let shift = 9;
             let n = (signal.len() - order) as u32;
@@ -1333,9 +1234,9 @@ mod tests {
             let mut b = vec![0i32; n as usize];
             let mut c = vec![0i32; n as usize];
             let mut d = vec![0i32; n as usize];
-            compute_residual_from_qlp_coefficients_inline(&signal, order, n, &qlp, order as u32, shift, &mut a);
-            compute_residual_from_qlp_coefficients_wide_inline(&signal, order, n, &qlp, order as u32, shift, &mut b);
-            assert!(compute_residual_from_qlp_coefficients_limit_residual_inline(&signal, order, n, &qlp, order as u32, shift, &mut c));
+            compute_residual_from_qlp_coefficients(&signal, order, n, &qlp, order as u32, shift, &mut a);
+            compute_residual_from_qlp_coefficients_wide(&signal, order, n, &qlp, order as u32, shift, &mut b);
+            assert!(compute_residual_from_qlp_coefficients_limit_residual(&signal, order, n, &qlp, order as u32, shift, &mut c));
             let signal64: Vec<i64> = signal.iter().map(|&v| i64::from(v)).collect();
             assert!(compute_residual_from_qlp_coefficients_limit_residual_33bit(
                 &signal64, order, n, &qlp, order as u32, shift, &mut d
@@ -1360,15 +1261,15 @@ mod tests {
 
     #[test]
     fn wide_residuals_are_exact_at_the_extremes() {
-        let mut seed = 99u64;
-        for order in [1usize, 2, 3, 7, 8, 12, 13, 31, 32] {
+        let mut rng = Rng(99);
+        for order in [1usize, 2, 3, 7, 8, 11, 12] {
             for shift in [0u32, 1, 7, 14, 15] {
                 for kind in 0..4 {
                     // full-scale 32-bit samples of several kinds, and coefficients at the
                     // limits of 15 bits (kind 3: beyond what doubles are used for)
                     let signal: Vec<i32> = (0..700)
                         .map(|i| match kind {
-                            0 => rng(&mut seed) as i32,
+                            0 => rng.next() as i32,
                             1 => {
                                 if i % 2 == 0 {
                                     i32::MAX
@@ -1376,14 +1277,14 @@ mod tests {
                                     i32::MIN
                                 }
                             }
-                            2 => [i32::MIN, i32::MIN, i32::MAX, -1, 0, 1][(rng(&mut seed) % 6) as usize],
-                            _ => (rng(&mut seed) as i32) >> 3,
+                            2 => [i32::MIN, i32::MIN, i32::MAX, -1, 0, 1][rng.below(6)],
+                            _ => (rng.next() as i32) >> 3,
                         })
                         .collect();
                     let mut qlp = [0i32; MAX_LPC_ORDER];
                     for (j, q) in qlp[..order].iter_mut().enumerate() {
                         *q = match kind {
-                            0 => (rng(&mut seed) as i32) >> 17,
+                            0 => (rng.next() as i32) >> 17,
                             1 => {
                                 if j % 2 == 0 {
                                     -16384
@@ -1391,19 +1292,19 @@ mod tests {
                                     16383
                                 }
                             }
-                            2 => [16383, -16384, 1, -1, 0][(rng(&mut seed) % 5) as usize],
-                            _ => (rng(&mut seed) as i32) >> 8,
+                            2 => [16383, -16384, 1, -1, 0][rng.below(5)],
+                            _ => (rng.next() as i32) >> 8,
                         };
                     }
                     let want = plain_wide_residual(&signal, order, &qlp, shift);
                     let n = want.len() as u32;
                     let mut got = vec![0i32; want.len()];
-                    compute_residual_from_qlp_coefficients_wide_inline(&signal, order, n, &qlp, order as u32, shift as i32, &mut got);
+                    compute_residual_from_qlp_coefficients_wide(&signal, order, n, &qlp, order as u32, shift as i32, &mut got);
                     let wrapped: Vec<i32> = want.iter().map(|&v| v as i32).collect();
                     assert_eq!(got, wrapped, "order {order} shift {shift} kind {kind}");
 
                     let fits = want.iter().all(|&v| v > i64::from(i32::MIN) && v <= i64::from(i32::MAX));
-                    let ok = compute_residual_from_qlp_coefficients_limit_residual_inline(
+                    let ok = compute_residual_from_qlp_coefficients_limit_residual(
                         &signal, order, n, &qlp, order as u32, shift as i32, &mut got,
                     );
                     assert_eq!(ok, fits, "order {order} shift {shift} kind {kind}");
@@ -1417,12 +1318,12 @@ mod tests {
         let mut qlp = [0i32; MAX_LPC_ORDER];
         qlp[0] = 1;
         let mut got = [0i32; 1];
-        assert!(!compute_residual_from_qlp_coefficients_limit_residual_inline(&[0, i32::MIN], 1, 1, &qlp, 1, 0, &mut got));
-        assert!(compute_residual_from_qlp_coefficients_limit_residual_inline(&[0, i32::MIN + 1], 1, 1, &qlp, 1, 0, &mut got));
+        assert!(!compute_residual_from_qlp_coefficients_limit_residual(&[0, i32::MIN], 1, 1, &qlp, 1, 0, &mut got));
+        assert!(compute_residual_from_qlp_coefficients_limit_residual(&[0, i32::MIN + 1], 1, 1, &qlp, 1, 0, &mut got));
         assert_eq!(got[0], i32::MIN + 1);
-        assert!(compute_residual_from_qlp_coefficients_limit_residual_inline(&[-1, i32::MAX - 1], 1, 1, &qlp, 1, 0, &mut got));
+        assert!(compute_residual_from_qlp_coefficients_limit_residual(&[-1, i32::MAX - 1], 1, 1, &qlp, 1, 0, &mut got));
         assert_eq!(got[0], i32::MAX);
-        assert!(!compute_residual_from_qlp_coefficients_limit_residual_inline(&[-2, i32::MAX - 1], 1, 1, &qlp, 1, 0, &mut got));
+        assert!(!compute_residual_from_qlp_coefficients_limit_residual(&[-2, i32::MAX - 1], 1, 1, &qlp, 1, 0, &mut got));
     }
 
     #[test]
@@ -1433,9 +1334,9 @@ mod tests {
         let mut residual = vec![0i32; 63];
         // predicts the opposite extreme each time, so the residual is about twice full scale
         qlp[0] = 1024;
-        assert!(!compute_residual_from_qlp_coefficients_limit_residual_inline(&signal, 1, 63, &qlp, 1, 10, &mut residual));
+        assert!(!compute_residual_from_qlp_coefficients_limit_residual(&signal, 1, 63, &qlp, 1, 10, &mut residual));
         qlp[0] = -1024;
-        assert!(compute_residual_from_qlp_coefficients_limit_residual_inline(&signal, 1, 63, &qlp, 1, 10, &mut residual));
+        assert!(compute_residual_from_qlp_coefficients_limit_residual(&signal, 1, 63, &qlp, 1, 10, &mut residual));
     }
 
     #[test]

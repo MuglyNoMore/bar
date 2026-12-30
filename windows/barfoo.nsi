@@ -9,7 +9,7 @@ ManifestDPIAware true
 RequestExecutionLevel admin
 
 !define NAME "barfoo"
-!define VERSION "0.1.1"
+!define VERSION "0.1.2"
 !ifndef STAGE
   !define STAGE "stage"
 !endif
@@ -20,9 +20,8 @@ RequestExecutionLevel admin
 Name "${NAME}"
 OutFile "barfoo-setup.exe"
 InstallDir "$PROGRAMFILES64\barfoo"
-InstallDirRegKey HKLM "Software\barfoo" "InstallDir"
 
-VIProductVersion "0.1.1.0"
+VIProductVersion "0.1.2.0"
 VIAddVersionKey "ProductName" "barfoo"
 VIAddVersionKey "FileDescription" "barfoo installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
@@ -51,6 +50,14 @@ Function .onInit
     Abort
   ${EndIf}
   SetRegView 64
+  ; An earlier version's folder, unless /D= names one. InstallDirRegKey would look for it in the registry
+  ; of 32-bit programs, whatever SetRegView says.
+  ${If} $INSTDIR == "$PROGRAMFILES64\barfoo"
+    ReadRegStr $0 HKLM "Software\barfoo" "InstallDir"
+    ${If} $0 != ""
+      StrCpy $INSTDIR $0
+    ${EndIf}
+  ${EndIf}
 FunctionEnd
 
 Function StartBarfoo
@@ -120,6 +127,22 @@ Section "barfoo (required)" SecMain
   !insertmacro TYPE ".cue"
   !insertmacro TYPE ".mka"
   !insertmacro TYPE ".wma"
+  !insertmacro TYPE ".mp2"
+  !insertmacro TYPE ".ac3"
+  !insertmacro TYPE ".eac3"
+  !insertmacro TYPE ".ec3"
+  !insertmacro TYPE ".dts"
+  !insertmacro TYPE ".dtshd"
+  !insertmacro TYPE ".thd"
+  !insertmacro TYPE ".truehd"
+  !insertmacro TYPE ".mlp"
+  !insertmacro TYPE ".wave"
+  !insertmacro TYPE ".w64"
+  !insertmacro TYPE ".aifc"
+  !insertmacro TYPE ".oga"
+  !insertmacro TYPE ".tta"
+  !insertmacro TYPE ".tak"
+  !insertmacro TYPE ".mpc"
   !insertmacro TYPE ".m3u"
   !insertmacro TYPE ".m3u8"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'

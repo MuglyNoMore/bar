@@ -46,7 +46,7 @@ pub fn source(path: &str, subtrack: u32) -> String {
     if !crate::vfs::exists(path) {
         return format!("{path} · subtrack {subtrack} (file not found)");
     }
-    let which = if path.to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(path) {
+    let which = if crate::metabase::is_iso(path) {
         if let Some((title, stream, chapter)) = crate::dvdv::locate(subtrack).filter(|_| crate::dvdv::is_dvd_video(path)) {
             return format!("{path} (title {title}, audio stream {stream}, chapter {chapter})");
         }

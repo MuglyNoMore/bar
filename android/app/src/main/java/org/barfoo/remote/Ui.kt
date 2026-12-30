@@ -260,11 +260,8 @@ fun PlayerList(discovery: Discovery, remote: Remote, changeMode: () -> Unit) {
     val prefs = LocalContext.current.getSharedPreferences("barfoo", Context.MODE_PRIVATE)
     var address by remember { mutableStateOf(prefs.getString("address", "") ?: "") }
     fun connect() {
-        val text = address.trim()
-        val port = text.substringAfterLast(':', "").toIntOrNull()
-        val host = if (port != null) text.substringBeforeLast(':') else text
-        prefs.edit().putString("address", text).apply()
-        remote.connect(Player(host, host, port ?: DEFAULT_PORT))
+        prefs.edit().putString("address", address.trim()).apply()
+        remote.connect(playerAt(address))
     }
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -371,6 +368,8 @@ fun PlayerScreen(
 ) {
     val status = remote.status
     val selected = remote.selected
+    // The rows may still be another playlist's than the one just chosen.
+    val listed = remote.listed
     var menu by remember { mutableStateOf(false) }
     // 1 = new playlist, 2 = rename playlist
     var naming by remember { mutableStateOf(0) }
@@ -498,40 +497,26 @@ fun PlayerScreen(
             }
             itemsIndexed(remote.tracks, key = { _, t -> t.id }) { i, t ->
                 val playing = t.id == playingId
-                Row(
+                TrackRow(
+                    t, listOf(t.artist, t.album, t.year),
                     Modifier
                         .fillMaxWidth()
                         .combinedClickable(
-                            onClick = { selected?.let { pl -> remote.act { it.play(pl, i) } } },
+                            onClick = { listed?.let { pl -> remote.act { it.play(pl, i) } } },
                             onLongClick = {
                                 confirm = "Remove \"${t.title}\" from the playlist?" to {
-                                    selected?.let { pl -> remote.act { it.remove(pl, listOf(t.id)) } }
+                                    listed?.let { pl -> remote.act { it.remove(pl, listOf(t.id)) } }
                                 }
                             },
-                        )
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        ),
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            (if (playing) "▶ " else "") + t.title,
-                            fontWeight = if (playing) FontWeight.Bold else FontWeight.Normal,
-                            color = if (playing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            listOf(t.artist, t.album, t.year).filter { it.isNotEmpty() }.joinToString(" · "),
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text(time(t.duration), style = MaterialTheme.typography.bodyMedium)
-                        Text(format(t), style = MaterialTheme.typography.labelSmall)
-                    }
+                    Text(
+                        (if (playing) "▶ " else "") + t.title,
+                        fontWeight = if (playing) FontWeight.Bold else FontWeight.Normal,
+                        color = if (playing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -549,16 +534,7 @@ fun PlayerScreen(
         NowPlaying(remote)
     }
 
-    if (naming != 0) {
-        val rename = naming == 2
-        val current = remote.playlists.firstOrNull { it.id == selected }?.name ?: ""
-        NameDialog(if (rename) "Rename playlist" else "New playlist", if (rename) current else "") { name ->
-            naming = 0
-            if (name != null) {
-                if (rename) selected?.let { pl -> remote.act { it.rename(pl, name) } } else remote.act { it.create(name) }
-            }
-        }
-    }
+    if (naming != 0) PlaylistName(remote, rename = naming == 2) { naming = 0 }
     if (asking) {
         val current = status?.stream?.quality?.takeIf { mine }
         AlertDialog(
@@ -616,6 +592,27 @@ fun PlayerScreen(
     }
 }
 
+/** A track in a list: its title, what else is known [about] it below, and its length and format on the right. */
+@Composable
+private fun TrackRow(t: Track, about: List<String>, modifier: Modifier, title: @Composable () -> Unit) {
+    Row(modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            title()
+            Text(
+                about.filter { it.isNotEmpty() }.joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(horizontalAlignment = Alignment.End) {
+            Text(time(t.duration), style = MaterialTheme.typography.bodyMedium)
+            Text(format(t), style = MaterialTheme.typography.labelSmall)
+        }
+    }
+}
+
 /** One choice in the quality question. */
 @Composable
 fun QualityChoice(name: String, detail: String, current: Boolean, onClick: () -> Unit) {
@@ -667,7 +664,7 @@ fun NowPlaying(remote: Remote) {
                 drag = null
             },
             valueRange = 0f..duration,
-            enabled = !stopped,
+            enabled = !stopped && (status?.duration ?: 0.0) > 0,
         )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(time(position.toDouble()), style = MaterialTheme.typography.labelMedium)
@@ -697,9 +694,11 @@ fun NowPlaying(remote: Remote) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
             Glyph(Shape.PREV) { remote.act { it.prev() } }
             Glyph(Shape.STOP) { remote.act { it.stop() } }
-            Glyph(if (status?.state == "playing") Shape.PAUSE else Shape.PLAY) {
+            // Asks for what it shows, which may be a second old.
+            val playing = status?.state == "playing"
+            Glyph(if (playing) Shape.PAUSE else Shape.PLAY) {
                 val playlist = remote.selected
-                if (!stopped) remote.act { it.pause() } else if (playlist != null) remote.act { it.play(playlist, 0) }
+                if (!stopped) remote.act { it.pause(playing) } else if (playlist != null) remote.act { it.play(playlist, 0) }
             }
             Glyph(Shape.NEXT) { remote.act { it.next() } }
         }
@@ -771,6 +770,19 @@ fun NameDialog(title: String, initial: String, done: (String?) -> Unit) {
     )
 }
 
+/** Asks for the name of a new playlist, or of the chosen one, and gives it that. */
+@Composable
+fun PlaylistName(remote: Remote, rename: Boolean, close: () -> Unit) {
+    val selected = remote.selected
+    val current = remote.playlists.firstOrNull { it.id == selected }?.name ?: ""
+    NameDialog(if (rename) "Rename playlist" else "New playlist", if (rename) current else "") { name ->
+        close()
+        if (name != null) {
+            if (rename) selected?.let { pl -> remote.act { it.rename(pl, name) } } else remote.act { it.create(name) }
+        }
+    }
+}
+
 /** Walk the player's library folders and add a folder or single files to the playlist. */
 @Composable
 fun Browser(remote: Remote, close: () -> Unit) {
@@ -830,7 +842,8 @@ fun Browser(remote: Remote, close: () -> Unit) {
         val f = folder
         LazyColumn(Modifier.weight(1f)) {
             if (f != null) {
-                items(f.dirs, key = { it.path }) { d ->
+                // Without keys: a player may name a folder twice.
+                items(f.dirs) { d ->
                     Text(
                         "▸  ${d.name}",
                         Modifier.fillMaxWidth().clickable { path = d.path }.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -839,7 +852,7 @@ fun Browser(remote: Remote, close: () -> Unit) {
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                items(f.files, key = { it.path }) { file ->
+                items(f.files) { file ->
                     Text(
                         file.name,
                         Modifier
@@ -859,25 +872,13 @@ fun Browser(remote: Remote, close: () -> Unit) {
     }
 }
 
-/**
- * Search the player's playlists, with the same rules as its search window: every word must
- * appear somewhere in the track, `artist:name` limits a word to one field, `-word` excludes it.
- * Tapping a result plays it; the playlist then follows it.
- */
+/** What the words in [Remote.query] find in the chosen playlist, or in [all], and what went wrong. */
 @Composable
-fun Search(remote: Remote, close: () -> Unit) {
-    val prefs = LocalContext.current.getSharedPreferences("barfoo", Context.MODE_PRIVATE)
-    var all by remember { mutableStateOf(prefs.getBoolean("search.all", false)) }
+internal fun found(remote: Remote, all: Boolean): Pair<Results?, String?> {
     var results by remember { mutableStateOf<Results?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val playlist = remote.selected
     val query = remote.query
-    val names = remote.playlists.associate { it.id to it.name }
-    val focus = remember { FocusRequester() }
-    val keyboard = LocalSoftwareKeyboardController.current
-    BackHandler(onBack = close)
-
-    LaunchedEffect(Unit) { focus.requestFocus() }
     LaunchedEffect(query, all, playlist) {
         if (query.isBlank()) {
             results = null
@@ -895,6 +896,26 @@ fun Search(remote: Remote, close: () -> Unit) {
             error = e.message ?: "Search failed"
         }
     }
+    return results to error
+}
+
+/**
+ * Search the player's playlists, with the same rules as its search window: every word must
+ * appear somewhere in the track, `artist:name` limits a word to one field, `-word` excludes it.
+ * Tapping a result plays it; the playlist then follows it.
+ */
+@Composable
+fun Search(remote: Remote, close: () -> Unit) {
+    val prefs = LocalContext.current.getSharedPreferences("barfoo", Context.MODE_PRIVATE)
+    var all by remember { mutableStateOf(prefs.getBoolean("search.all", false)) }
+    val (results, error) = found(remote, all)
+    val query = remote.query
+    val names = remote.playlists.associate { it.id to it.name }
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    BackHandler(onBack = close)
+
+    LaunchedEffect(Unit) { focus.requestFocus() }
 
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -947,33 +968,17 @@ fun Search(remote: Remote, close: () -> Unit) {
         LazyColumn(Modifier.weight(1f)) {
             items(results?.hits ?: listOf(), key = { "${it.playlist}:${it.index}" }) { h ->
                 val t = h.track
-                Row(
+                val where = if (all) names[h.playlist] ?: "" else ""
+                TrackRow(
+                    t, listOf(t.artist, t.album, t.year, where),
                     Modifier
                         .fillMaxWidth()
                         .clickable {
                             keyboard?.hide()
                             remote.act { it.play(h.playlist, h.index) }
                             close()
-                        }
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(t.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        val where = if (all) names[h.playlist] ?: "" else ""
-                        Text(
-                            listOf(t.artist, t.album, t.year, where).filter { it.isNotEmpty() }.joinToString(" · "),
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text(time(t.duration), style = MaterialTheme.typography.bodyMedium)
-                        Text(format(t), style = MaterialTheme.typography.labelSmall)
-                    }
-                }
+                        },
+                ) { Text(t.title, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
         }
     }

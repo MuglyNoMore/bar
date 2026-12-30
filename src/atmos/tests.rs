@@ -1,7 +1,5 @@
 use super::*;
 
-const NAMES: [&str; 8] = ["headphones", "2.0", "5.1", "7.1", "5.1.2", "5.1.4", "7.1.2", "7.1.4"];
-
 fn object(place: [f32; 3]) -> Object {
     Object { gain: 1.0, place, ..Default::default() }
 }
@@ -17,7 +15,7 @@ fn power(g: &Gains) -> f32 {
 
 #[test]
 fn speakers_get_what_is_at_their_place() {
-    for name in NAMES {
+    for (name, _) in LAYOUTS {
         let mut r = Renderer::new(name, 48000).unwrap();
         for (n, s) in r.speakers.clone().into_iter().enumerate().filter(|(_, s)| s.0 != LFE) {
             for snap in [false, true] {
@@ -34,7 +32,7 @@ fn speakers_get_what_is_at_their_place() {
 /// Wherever an object is and however large, it is as loud, and it moves without jumps.
 #[test]
 fn power_stays_the_same() {
-    for name in NAMES {
+    for (name, _) in LAYOUTS {
         let mut r = Renderer::new(name, 48000).unwrap();
         (r.flat, r.above) = (false, true);
         for size in [0.0, 0.01, 0.1, 0.3, 0.6, 1.0] {

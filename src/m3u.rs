@@ -67,7 +67,7 @@ fn windows_1252(b: u8) -> char {
     }
 }
 
-/// The path in a `file:` address: `file:///C:/Music/a%20b.mp3`, `file:///home/me/a.mp3`,
+/// The path in a `file:` address: `file:///C:/Music/a%20b.mp3`, `file:///music/me/a.mp3`,
 /// `file://server/share/a.mp3`.
 fn file_url(rest: &str) -> String {
     let rest = unescape(rest);
@@ -116,32 +116,60 @@ fn locate(dir: &str, name: &str) -> Option<PathBuf> {
 
 /// Read a playlist file.
 pub fn read(path: &str) -> anyhow::Result<List> {
-    let raw = crate::vfs::read(path)?;
+    let raw = crate::vfs::read_small(path)?;
     let dir = match path.rfind(|c| c == '/' || (cfg!(windows) && c == '\\')) {
         Some(i) => &path[..=i],
         None => "",
     };
     let mut list = List::default();
-    for line in text(&raw).lines() {
+    let mut names = Vec::new();
+    for line in text(&raw).split(['\r', '\n']) {
         let line = line.trim().trim_matches('"');
-        // #EXTM3U, #EXTINF and other remarks.
-        if line.is_empty() || line.starts_with('#') {
+        // #EXTM3U, #EXTINF and other remarks. The name of a file may begin so, too.
+        let remark = line.starts_with("#EXT") || line.contains("://") || !crate::scan::is_audio(line.as_ref());
+        if line.is_empty() || line.starts_with('#') && remark {
             continue;
         }
         let name = match line.split_once(':') {
             Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => file_url(rest),
-            Some((_, rest)) if rest.starts_with("//") && !crate::vfs::is_remote(line) => {
+            // One letter is a drive.
+            Some((scheme, rest)) if scheme.len() > 1 && rest.starts_with("//") && !crate::vfs::is_remote(line) => {
                 list.streams += 1;
                 continue;
             }
             _ => line.to_string(),
         };
-        match locate(dir, &name) {
+        names.push(name);
+    }
+    for (name, found) in names.iter().zip(locate_all(dir, &names)) {
+        match found {
             Some(p) => list.found.push(p),
-            None => list.missing.push(name),
+            None if name.starts_with('#') => {}
+            None => list.missing.push(name.clone()),
         }
     }
     Ok(list)
+}
+
+/// `locate` for each name. Of many, several are looked for at once: on a share each takes a round trip or two.
+fn locate_all(dir: &str, names: &[String]) -> Vec<Option<PathBuf>> {
+    let threads = names.len().div_ceil(32).min(16);
+    if threads < 2 {
+        return names.iter().map(|n| locate(dir, n)).collect();
+    }
+    let mut found = vec![None; names.len()];
+    let parts = std::sync::Mutex::new(names.chunks(32).zip(found.chunks_mut(32)));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let Some((names, found)) = parts.lock().unwrap().next() else { return };
+                for (name, found) in names.iter().zip(found) {
+                    *found = locate(dir, name);
+                }
+            });
+        }
+    });
+    found
 }
 
 #[cfg(test)]
@@ -149,9 +177,8 @@ mod tests {
     use super::*;
 
     /// A folder of its own for a test, with these (empty) files in it.
-    fn folder(name: &str, files: &[&str]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("barfoo-m3u-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn folder(name: &str, files: &[&str]) -> crate::testing::Folder {
+        let dir = crate::testing::Folder::new(name);
         for f in files {
             let p = dir.join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -180,7 +207,31 @@ mod tests {
         assert_eq!(names(&l), ["a.flac", "b.mp3", "c.mp3", "b.mp3"]);
         assert_eq!((l.missing.as_slice(), l.streams), (["gone.mp3".to_string()].as_slice(), 1));
         assert!(l.problem().unwrap().starts_with("1 of 5 files not found, the first: gone.mp3; 1 internet"));
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Many, some of them missing, are found in the order they are named in. A drive before two slashes is no internet address.
+    #[test]
+    fn many_lines() {
+        let files: Vec<String> = (0..300).map(|i| format!("{i}.mp3")).collect();
+        let dir = folder("many", &files.iter().map(String::as_str).collect::<Vec<_>>());
+        let list = dir.join("list.m3u");
+        let lines: Vec<String> = (0..1000).map(|i| format!("{}.mp3", i * 7 % 400)).collect();
+        std::fs::write(&list, format!("{}\nQ://gone/x.mp3\n", lines.join("\n"))).unwrap();
+        let l = read(&list.to_string_lossy()).unwrap();
+        let (there, gone): (Vec<String>, Vec<String>) = lines.into_iter().partition(|n| files.contains(n));
+        assert_eq!(names(&l), there);
+        assert_eq!((&l.missing[..gone.len()], l.missing.len(), l.streams), (&gone[..], gone.len() + 1, 0));
+    }
+
+    /// A name that begins like a remark is one only where its file is there. Lines may end as on old Macs.
+    #[test]
+    fn numbers_and_remarks() {
+        let dir = folder("remarks", &["#1's/01. One.mp3", "2.mp3", "#3.flac"]);
+        let list = dir.join("list.m3u");
+        std::fs::write(&list, "#EXTM3U\r#EXTINF:1,One.mp3\r#1's/01. One.mp3\r#2.mp3\r2.mp3\r#3.flac\r#3").unwrap();
+        let l = read(&list.to_string_lossy()).unwrap();
+        assert_eq!(names(&l), ["01. One.mp3", "2.mp3", "#3.flac"]);
+        assert!(l.problem().is_none());
     }
 
     #[test]
@@ -189,7 +240,6 @@ mod tests {
         let list = dir.join("list.m3u");
         std::fs::write(&list, "sub\\a.flac\n.\\sub\\a.flac\n").unwrap();
         assert_eq!(names(&read(&list.to_string_lossy()).unwrap()), ["a.flac", "a.flac"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -203,7 +253,7 @@ mod tests {
     #[test]
     fn file_addresses() {
         assert_eq!(file_url("///C:/My%20Music/100%25.mp3"), "C:/My Music/100%.mp3");
-        assert_eq!(file_url("///home/me/a.mp3"), "/home/me/a.mp3");
+        assert_eq!(file_url("///music/me/a.mp3"), "/music/me/a.mp3");
         assert_eq!(file_url("//localhost/home/a.mp3"), "/home/a.mp3");
         assert_eq!(file_url("//nas/music/a.mp3"), "//nas/music/a.mp3");
     }

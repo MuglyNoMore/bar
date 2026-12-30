@@ -2,6 +2,7 @@
 //! looked at just before and just after (tags, embedded pictures, the folder's picture, size,
 //! and the layout details the Utilities change), and the differences are described.
 
+use super::parts::plural;
 use crate::tags;
 use crate::titlefmt::Fields;
 use crate::track::{fmt_time, Track};
@@ -30,7 +31,7 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn take(t: &Track) -> Snapshot {
         let meta = std::fs::metadata(&t.path).ok();
-        let folder_picture = crate::art::default_image(&crate::art::images(&crate::art::folder_of(&t.path)));
+        let folder_picture = crate::art::images(&crate::art::folder_of(&t.path)).ok().and_then(|n| crate::art::default_image(&n));
         let mut s = Snapshot { exists: meta.is_some(), folder_picture, ..Default::default() };
         if crate::metabase::handles(t) {
             s.tags = tags::read_t(t).ok();
@@ -121,7 +122,7 @@ fn mp4_index_first(path: &str) -> Option<bool> {
     let len = f.metadata().ok()?.len();
     let mut pos = 0u64;
     for _ in 0..1000 {
-        if pos + 8 > len {
+        if pos.checked_add(8).is_none_or(|end| end > len) {
             return None;
         }
         f.seek(SeekFrom::Start(pos)).ok()?;
@@ -144,7 +145,7 @@ fn mp4_index_first(path: &str) -> Option<bool> {
         if size < 8 {
             return None;
         }
-        pos += size;
+        pos = pos.saturating_add(size);
     }
     None
 }
@@ -166,7 +167,7 @@ fn thousands(n: u64) -> String {
 }
 
 fn bytes(n: u64) -> String {
-    format!("{} byte{}", thousands(n), if n == 1 { "" } else { "s" })
+    format!("{} byte{}", thousands(n), plural(n as usize))
 }
 
 fn human(n: u64) -> String {
@@ -206,7 +207,8 @@ fn tag_lines(before: &Fields, after: &Fields) -> Vec<String> {
     out
 }
 
-/// Every change between two looks at a file, one line each.
+/// Every change between two looks at a file, one line each. Not the folder's picture: the files worked on at
+/// once all see that one change, and only the work knows whose it was.
 pub fn describe(before: &Snapshot, after: &Snapshot) -> Vec<String> {
     if before.exists && !after.exists {
         return vec!["the file is gone".to_string()];
@@ -218,16 +220,10 @@ pub fn describe(before: &Snapshot, after: &Snapshot) -> Vec<String> {
     if let (Some(a), Some(b)) = (before.pictures, after.pictures) {
         if a != b {
             out.push(match (a, b) {
-                (_, 0) => format!("embedded picture{} removed", if a == 1 { "" } else { "s" }),
+                (_, 0) => format!("embedded picture{} removed", plural(a)),
                 _ => format!("embedded pictures: {a} → {b}"),
             });
         }
-    }
-    match (&before.folder_picture, &after.folder_picture) {
-        (None, Some(n)) => out.push(format!("saved {n} as the folder's picture")),
-        (Some(a), Some(b)) if a != b => out.push(format!("folder picture: {a} → {b}")),
-        (Some(a), None) => out.push(format!("folder picture {a} is gone")),
-        _ => {}
     }
     if let (Some(a), Some(b)) = (&before.layout, &after.layout) {
         if a != b {
@@ -297,6 +293,16 @@ pub fn place(t: &Track) -> (String, String) {
 mod tests {
     use super::*;
 
+    /// A row that was read again no longer differs from its file.
+    #[test]
+    fn nothing_left_to_reload() {
+        let old = Track { path: "a".into(), title: "Old".into(), duration: 100.0, codec: "flac".into(), rate: 44_100, bits: 16, channels: 2, ..Default::default() };
+        let new = Track { title: "New".into(), duration: 200.0, codec: "wavpack".into(), rate: 96_000, bits: 24, channels: 6, genre: "Jazz".into(), ..old.clone() };
+        assert_eq!(entry_changes(&old, &new).len(), 7);
+        let row = crate::db::renewed(&old, &std::collections::HashMap::from([("a".to_string(), vec![new.clone()])])).unwrap();
+        assert!(entry_changes(&row, &new).is_empty());
+    }
+
     fn f(pairs: &[(&str, &str)]) -> Fields {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
@@ -327,11 +333,11 @@ mod tests {
                 "DATE: \"1976-10-11\" → \"1976\"",
                 "GENRE added: \"Pop\"",
                 "embedded picture removed",
-                "saved folder.png as the folder's picture",
                 "ID3v2.3 + ID3v1 → ID3v2.4",
                 "size: 5.20 MB → 5.19 MB (−1,045 bytes)",
             ]
         );
+        assert!(before.folder_picture_changed(&after));
         assert!(describe(&before, &before).is_empty());
     }
 
@@ -391,7 +397,7 @@ mod live {
             drop_single_disc: true,
             pictures: tags::Pictures::MoveToFolder,
         };
-        run("Sanitize tags", &t("a.flac"), &|p| tags::sanitize(p, &s));
+        run("Sanitize tags", &t("a.flac"), &|p| tags::sanitize(p, &s).map(|_| ()));
         run("Remove tags", &t("b.mp3"), &|p| tags::remove_all(p));
         run("Rebuild MP3 stream", &t("d.mp3"), &|p| crate::mp3fix::repair(p).map(|_| ()));
     }

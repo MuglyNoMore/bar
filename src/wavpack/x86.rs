@@ -1,6 +1,8 @@
 //! The predictors' vectors on x86-64, chosen at run time. Written for barfoo.
+pub(super) mod samples;
+mod writer;
 use super::predict::Pass;
-use super::wave::{self, Row, State, Vector};
+use super::wave::{self, Pairs, Row, State, Vector};
 use super::words::{Entropy, Medians, Put, MOST};
 use crate::flac::{
     md5_groups::{f, four, g, h, i, quarter},
@@ -51,11 +53,12 @@ macro_rules! predict {
         concat!(
             rise!($kind, $g, $h),
             "test r8d, 1 << ", $g, "\n jz 20f\n",
-            "mov {t}, [rdi + {far} + 32*", $g, "]\n mov {u}, [rdi + {far} + 32*", $g, " + 16]\n",
-            "vmovsd xmm13, qword ptr [rdx + 8*{t}]\n vmovsd xmm14, qword ptr [rdx + 8*{u}]\n",
-            "mov {t}, [rdi + {far} + 32*", $g, " + 8]\n mov {u}, [rdi + {far} + 32*", $g, " + 24]\n",
-            "vmovhps xmm13, xmm13, qword ptr [rdx + 8*{t}]\n vmovhps xmm14, xmm14, qword ptr [rdx + 8*{u}]\n",
-            "vinserti128 ymm13, ymm13, xmm14, 1\n vpand ymm13, ymm13, [rdi + {distant} + 32*", $g, "]\n vpor ymm11, ymm11, ymm13\n",
+            // Each pair from a row's whole vector, as it was stored.
+            "mov {t}, [rdi + {far} + 32*", $g, "]\n mov {u}, [rdi + {far} + 32*", $g, " + 8]\n",
+            "vmovdqa ymm13, [rdx + 8*{t}]\n vpblendd ymm13, ymm13, [rdx + 8*{u} - 8], 0x0c\n",
+            "mov {t}, [rdi + {far} + 32*", $g, " + 16]\n mov {u}, [rdi + {far} + 32*", $g, " + 24]\n",
+            "vpblendd ymm13, ymm13, [rdx + 8*{t} - 16], 0x30\n vpblendd ymm13, ymm13, [rdx + 8*{u} - 24], 0xc0\n",
+            "vpand ymm13, ymm13, [rdi + {distant} + 32*", $g, "]\n vpor ymm11, ymm11, ymm13\n",
             "20:\n",
             "test r8d, 16 << ", $g, "\n jz 21f\n",
             "vpshufd ymm13, ", $h, ", 0xb1\n vpand ymm13, ymm13, [rdi + {cross} + 32*", $g, "]\n vpor ymm11, ymm11, ymm13\n",
@@ -140,9 +143,9 @@ macro_rules! halves {
 macro_rules! steps {
     ($kind:ident, $s:ident, $frame:ident, $count:ident, $g:literal, $code:expr, [$($before:tt)*], [$($after:tt)*], [$($option:tt)*], $($operand:tt)*) => {{
         const HALVES: bool = halves!($kind);
-        let mut groups = 0u32;
+        let (mut groups, t) = (0u32, &$s.terms);
         for i in 0..8 * $g {
-            groups |= ($s.distant[i] as u32 & 1) << (i / 8) | (($s.cross[i] | $s.same[i]) as u32 & 1) << (4 + i / 8) | ($s.half[i] as u32) << (8 + i / 8);
+            groups |= (t.distant[i] as u32 & 1) << (i / 8) | ((t.cross[i] | t.same[i]) as u32 & 1) << (4 + i / 8) | (t.half[i] as u32) << (8 + i / 8);
         }
         let get = |r: &Row, g: usize| _mm256_load_si256(r.as_ptr().add(8 * g).cast());
         let mut out: [__m256i; 4] = std::array::from_fn(|g| get(&$s.out, g));
@@ -156,10 +159,10 @@ macro_rules! steps {
             "vmovhps qword ptr [rsi + 8 - {back}], xmm13",
             "add rsi, 8", "add rdx, 128",
             $($after)*
-            near = const offset_of!(State, near), slope = const offset_of!(State, slope), half = const offset_of!(State, half),
-            far = const offset_of!(State, far), distant = const offset_of!(State, distant), cross = const offset_of!(State, cross),
-            same = const offset_of!(State, same), delta = const offset_of!(State, delta), limit = const offset_of!(State, limit),
-            floor = const offset_of!(State, floor), twice = const offset_of!(State, twice), both = sym BOTH, back = const 32 * $g,
+            near = const offset_of!(State, terms.near), slope = const offset_of!(State, terms.slope), half = const offset_of!(State, terms.half),
+            far = const offset_of!(State, far), distant = const offset_of!(State, terms.distant), cross = const offset_of!(State, terms.cross),
+            same = const offset_of!(State, terms.same), delta = const offset_of!(State, terms.delta), limit = const offset_of!(State, terms.limit),
+            floor = const offset_of!(State, terms.floor), twice = const offset_of!(State, terms.twice), both = sym BOTH, back = const 32 * $g,
             in("rdi") &mut *$s, inout("rsi") $frame => _, inout("rdx") row => _, inout("ecx") $count as u32 => _, in("r8d") groups,
             t = out(reg) _, u = out(reg) _,
             $($operand)*
@@ -275,15 +278,6 @@ macro_rules! dense {
 #[derive(Clone, Copy)]
 pub(super) struct Avx2(__m256i);
 impl super::hybrid::Lanes for Avx2 {
-    const PAIRS: usize = 4;
-    #[inline(always)]
-    unsafe fn load(p: *const i32) -> Self {
-        Self(_mm256_loadu_si256(p.cast()))
-    }
-    #[inline(always)]
-    unsafe fn store(self, p: *mut i32) {
-        _mm256_storeu_si256(p.cast(), self.0)
-    }
     #[inline(always)]
     unsafe fn pairs(a: i32, b: i32) -> Self {
         Self(_mm256_set1_epi64x((a as u32 as u64 | (b as u32 as u64) << 32) as i64))
@@ -292,22 +286,6 @@ impl super::hybrid::Lanes for Avx2 {
     unsafe fn first(self) -> (i32, i32) {
         let x = _mm_cvtsi128_si64(_mm256_castsi256_si128(self.0));
         (x as i32, (x >> 32) as i32)
-    }
-    #[inline(always)]
-    unsafe fn add(self, o: Self) -> Self {
-        Self(_mm256_add_epi32(self.0, o.0))
-    }
-    #[inline(always)]
-    unsafe fn sub(self, o: Self) -> Self {
-        Self(_mm256_sub_epi32(self.0, o.0))
-    }
-    #[inline(always)]
-    unsafe fn and(self, o: Self) -> Self {
-        Self(_mm256_and_si256(self.0, o.0))
-    }
-    #[inline(always)]
-    unsafe fn or(self, o: Self) -> Self {
-        Self(_mm256_or_si256(self.0, o.0))
     }
     #[inline(always)]
     unsafe fn halve(self, mask: Self) -> Self {
@@ -323,14 +301,6 @@ impl super::hybrid::Lanes for Avx2 {
         let own = _mm256_set1_epi64x(0x0706_0504_0302_0100);
         let own = _mm256_or_si256(own, _mm256_set_epi64x(0x0808_0808_0808_0808, 0, 0x0808_0808_0808_0808, 0));
         Self(_mm256_xor_si256(own, _mm256_and_si256(self.0, _mm256_set1_epi8(4))))
-    }
-    #[inline(always)]
-    unsafe fn apply(self, weight: Self) -> Self {
-        <Self as Vector>::apply(self, weight)
-    }
-    #[inline(always)]
-    unsafe fn signed(self, a: Self, b: Self) -> Self {
-        <Self as Vector>::signed(self, a, b)
     }
     #[inline(always)]
     unsafe fn clamp(self, most: Self) -> Self {
@@ -351,7 +321,7 @@ impl super::hybrid::Lanes for Avx2 {
         Self(_mm256_castsi128_si256(_mm_add_epi32(x, _mm_srli_si128::<8>(x))))
     }
 }
-impl Vector for Avx2 {
+impl Pairs for Avx2 {
     const PAIRS: usize = 4;
     #[inline(always)]
     unsafe fn load(p: *const i32) -> Self {
@@ -385,16 +355,18 @@ impl Vector for Avx2 {
         Self(_mm256_add_epi32(low, high))
     }
     #[inline(always)]
+    unsafe fn signed(self, a: Self, b: Self) -> Self {
+        Self(_mm256_sign_epi32(_mm256_sign_epi32(self.0, a.0), b.0))
+    }
+}
+impl Vector for Avx2 {
+    #[inline(always)]
     unsafe fn double(self, n: Self) -> Self {
         Self(_mm256_sllv_epi32(self.0, n.0))
     }
     #[inline(always)]
     unsafe fn halve(self, n: Self) -> Self {
         Self(_mm256_srav_epi32(self.0, n.0))
-    }
-    #[inline(always)]
-    unsafe fn signed(self, a: Self, b: Self) -> Self {
-        Self(_mm256_sign_epi32(_mm256_sign_epi32(self.0, a.0), b.0))
     }
     #[inline(always)]
     unsafe fn clamp(self, low: Self, high: Self) -> Self {
@@ -534,8 +506,10 @@ static BOTH: Shuffle = Shuffle([
 thread_local! {
     /// Has the tests on this thread take the code for Intel's processors, or not, whatever the CPU is.
     pub(super) static INTEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Has them take the portable code.
+    pub(super) static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-/// Whether to take the code for Intel's processors: `halves`, and `lean_word`.
+/// Whether to take the code for Intel's processors: `halves`, `lean_word` and `writer`.
 #[inline]
 fn intel() -> bool {
     #[cfg(test)]
@@ -548,6 +522,10 @@ fn intel() -> bool {
 /// Whether to use what is here. `BARFOO_WAVPACK=plain` forces the portable code
 /// for PCM, for testing.
 pub(super) fn avx2() -> bool {
+    #[cfg(test)]
+    if PLAIN.get() {
+        return false;
+    }
     static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *USE.get_or_init(|| {
         std::env::var_os("BARFOO_WAVPACK").is_none_or(|v| v != "plain")
@@ -813,16 +791,8 @@ pub(super) unsafe fn words<const N: usize>(w: &mut super::words::Words, frames: 
 /// # Safety
 /// Only with `avx2()`.
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-pub(super) unsafe fn read_words<const N: usize>(w: &mut super::words::Words, mut frames: &mut [[i32; 2]]) -> anyhow::Result<()> {
-    while !frames.is_empty() {
-        let (done, samples) = words::<N>(w, frames);
-        // Whatever stopped it, and a few frames more so as not to come back for each.
-        let rest = &mut frames[done..];
-        let few = rest.len().min(8);
-        w.read_any::<N>(&mut rest[..few], samples)?;
-        frames = &mut frames[done + few..];
-    }
-    Ok(())
+pub(super) unsafe fn read_words<const N: usize>(w: &mut super::words::Words, frames: &mut [[i32; 2]]) -> anyhow::Result<()> {
+    w.read_by::<N>(frames, |w, frames| words::<N>(w, frames))
 }
 
 /// What the assembly in `hybrid_frames` works from.
@@ -848,21 +818,10 @@ struct HybridState {
     frames_end: *mut [i32; 2],
     /// How many bytes the array for what is missing is after that for the frames.
     missing: isize,
-    /// `words::exp_part`, and the last eight bits of `words::log` by a number's first nine.
+    /// `words::HYBRID_TABLES`.
     exp: [u16; 256],
     log: [u8; 512],
 }
-const HYBRID_TABLES: ([u16; 256], [u8; 512]) = {
-    let mut t = ([0; 256], [0; 512]);
-    let mut i = 0;
-    while i < 256 {
-        t.0[i] = super::words::exp_part(i as u32) as u16;
-        // The nine bits of a number that isn't 0 begin with a 1.
-        t.1[256 + i] = super::words::LOG2[i];
-        i += 1;
-    }
-    t
-};
 
 /// Tops up `$bits`: 64 bits of the file from the next one on, with the highest one set. How far that
 /// has moved down by the next time says how many were used, of which there may be 56. `$at` is where
@@ -1020,8 +979,8 @@ pub(super) unsafe fn hybrid_frames<const N: usize, const REST: bool>(r: &mut sup
         end: [bit(&r.w, r.w.bytes.len() - FAR), bit(&r.more, r.more.bytes.len().saturating_sub(FAR))],
         frames_end: start.add(frames.len()),
         missing: missing.as_ptr() as isize - start as isize,
-        exp: HYBRID_TABLES.0,
-        log: HYBRID_TABLES.1,
+        exp: super::words::HYBRID_TABLES.0,
+        log: super::words::HYBRID_TABLES.1,
     };
     for c in 0..2 {
         let [a, b, d] = r.w.medians[c].map(|m| (m >> 4) + 1);
@@ -1589,8 +1548,8 @@ impl CodeState {
             row: std::ptr::null_mut(),
             curve: std::ptr::null(),
             count: 0,
-            exp: HYBRID_TABLES.0,
-            log: HYBRID_TABLES.1,
+            exp: super::words::HYBRID_TABLES.0,
+            log: super::words::HYBRID_TABLES.1,
             codes: super::words::CODES,
         }
     }
@@ -1704,7 +1663,7 @@ pub(super) unsafe fn unshape(s: &mut super::hybrid::Shape, frames: &[[i32; 2]], 
 /// Only with `avx2()`.
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 pub(super) unsafe fn write_one(e: &mut Entropy, frames: &[[i32; 2]]) -> Vec<u8> {
-    e.write::<1, [[u32; 3]; 2]>(frames)
+    if intel() { writer::write::<1>(e, frames) } else { e.write::<1, [[u32; 3]; 2]>(frames) }
 }
 /// `Entropy::write` for two, whose classes and medians are worked out together.
 ///
@@ -1714,6 +1673,8 @@ pub(super) unsafe fn write_one(e: &mut Entropy, frames: &[[i32; 2]]) -> Vec<u8> 
 pub(super) unsafe fn write_two(e: &mut Entropy, frames: &[[i32; 2]]) -> Vec<u8> {
     if avx512() {
         e.write::<2, Both<true>>(frames)
+    } else if intel() {
+        writer::write::<2>(e, frames)
     } else {
         e.write::<2, Both<false>>(frames)
     }
@@ -2009,14 +1970,16 @@ fn avx512() -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// Both versions, whichever `write_two` takes.
+    /// All versions, whichever `write_one` and `write_two` take.
     #[test]
     fn words_as_the_loop_writes_them() {
         if super::avx2() {
             // SAFETY: AVX2 is there, and AVX-512 where it is asked for.
-            super::super::words::tests::same_words(|e, frames| unsafe { avx2(e, frames) });
+            super::super::words::tests::same_words::<2>(|e, frames| unsafe { avx2(e, frames) });
+            super::super::words::tests::same_words::<2>(|e, frames| unsafe { super::writer::write::<2>(e, frames) });
+            super::super::words::tests::same_words::<1>(|e, frames| unsafe { super::writer::write::<1>(e, frames) });
             if super::avx512() {
-                super::super::words::tests::same_words(|e, frames| unsafe { super::write_two(e, frames) });
+                super::super::words::tests::same_words::<2>(|e, frames| unsafe { super::write_two(e, frames) });
             }
         }
     }

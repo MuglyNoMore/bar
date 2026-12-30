@@ -50,10 +50,6 @@ impl std::fmt::Debug for SampleFormat {
     }
 }
 
-/// A channel layout to offer the device: its WASAPI mask, and for each device channel the
-/// source channel feeding it (None: silence).
-type Layout = (u32, Vec<Option<usize>>);
-
 pub struct DeviceOut {
     client: IAudioClient,
     render: IAudioRenderClient,
@@ -63,57 +59,22 @@ pub struct DeviceOut {
     /// Device buffer length in frames.
     frames: u32,
     running: bool,
+    /// In shared mode: the device that Windows plays through as this was opened, and when that was last asked.
+    chosen: Option<(String, Instant)>,
     buf: Vec<u8>,
-}
-
-/// The layouts that carry `chmap` without changing a sample, best first. WASAPI wants channels
-/// in ascending mask order; FFmpeg's channel ids are the bit numbers of the same mask.
-/// After the source's own layout come the standard ones, as HDMI devices often take only
-/// those: side and back surrounds stand in for each other, channels the source lacks are
-/// silent, and mono goes to both fronts.
-fn layouts(chmap: &[i32], channels: usize) -> Vec<Layout> {
-    let mut own = 0u32;
-    for c in chmap {
-        if !(0..18).contains(c) || own & (1 << c) != 0 {
-            own = 0;
-            break;
-        }
-        own |= 1 << c;
-    }
-    if own == 0 || chmap.len() != channels {
-        return vec![(0, (0..channels).map(Some).collect())];
-    }
-    let find = |c: i32| chmap.iter().position(|s| *s == c);
-    let mut all: Vec<Layout> = Vec::new();
-    for mask in [own, 0x3, 0x3f, 0x60f, 0x63f] {
-        let ids = (0..18).filter(|c| mask & (1 << c) != 0);
-        let map: Vec<Option<usize>> = ids
-            .map(|c| {
-                let twin = match c {
-                    4 | 5 => c + 5,
-                    9 | 10 => c - 5,
-                    _ => return find(c).or(if own == 0x4 && mask == 0x3 { Some(0) } else { None }),
-                };
-                // The twin only stands in when it has no place of its own.
-                find(c).or_else(|| if mask & (1 << twin) == 0 { find(twin) } else { None })
-            })
-            .collect();
-        let complete = (0..channels).all(|s| map.contains(&Some(s)));
-        if complete && !all.iter().any(|l| l.0 == mask) {
-            all.push((mask, map));
-        }
-    }
-    all
 }
 
 /// Interleaved left-justified samples as the device takes them: the top bytes of each, which
 /// is every valid bit.
 fn pack(samples: &[i32], channels: usize, map: &[Option<usize>], container: u16, buf: &mut Vec<u8>) {
-    let skip = 4 - container as usize / 8;
+    let width = container as usize / 8;
     buf.clear();
+    if map.len() == channels && map.iter().enumerate().all(|(i, src)| *src == Some(i)) {
+        return crate::httpd::top_bytes(samples, width, buf);
+    }
     for frame in samples.chunks_exact(channels) {
         for src in map {
-            buf.extend_from_slice(&src.map_or(0, |s| frame[s]).to_le_bytes()[skip..]);
+            buf.extend_from_slice(&src.map_or(0, |s| frame[s]).to_le_bytes()[4 - width..]);
         }
     }
 }
@@ -213,7 +174,7 @@ impl DeviceOut {
         } else if shared {
             let client = activate(&dev).map_err(|e| explain(e, device))?;
             let bits = if fmt.bits == 16 { 16 } else { 32 };
-            let (mask, map) = layouts(&fmt.chmap, channels).swap_remove(0);
+            let (mask, map) = crate::speakers::device_layouts(&fmt.chmap, channels).swap_remove(0);
             let w = wave(fmt.rate, fmt.channels, mask, bits, bits, KSDATAFORMAT_SUBTYPE_PCM);
             let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_ms as i64 * 10_000, 0, &w.Format, None) }
@@ -230,7 +191,7 @@ impl DeviceOut {
             };
             let probe = activate(&dev).map_err(|e| explain(e, device))?;
             let mut refused = None;
-            let found = layouts(&fmt.chmap, channels).into_iter().find_map(|(mask, map)| {
+            let found = crate::speakers::device_layouts(&fmt.chmap, channels).into_iter().find_map(|(mask, map)| {
                 candidates.iter().find_map(|(container, valid)| {
                     let w = wave(fmt.rate, map.len() as u16, mask, *container, *valid, KSDATAFORMAT_SUBTYPE_PCM);
                     match supports(&probe, &w) {
@@ -255,7 +216,7 @@ impl DeviceOut {
         };
         let (frames, render) = unsafe { (client.GetBufferSize()?, client.GetService::<IAudioRenderClient>()?) };
         let sample_format = SampleFormat { container, valid, shared };
-        Ok(DeviceOut { client, render, fmt: fmt.clone(), sample_format, map, frames, running: false, buf: Vec::new() })
+        Ok(DeviceOut { client, render, fmt: fmt.clone(), sample_format, map, frames, running: false, chosen: shared.then(|| (id(&dev), Instant::now())), buf: Vec::new() })
     }
 
     fn set_running(&mut self, on: bool) -> windows::core::Result<()> {
@@ -266,7 +227,18 @@ impl DeviceOut {
         Ok(())
     }
 
+    /// Whether Windows plays through another device by now. Asked about once a second.
+    fn left_behind(&mut self) -> bool {
+        let Some((device, asked)) = self.chosen.as_mut().filter(|c| c.1.elapsed() > Duration::from_secs(1)) else { return false };
+        *asked = Instant::now();
+        find(crate::config::PIPEWIRE_DEVICE).is_ok_and(|now| id(&now) != *device)
+    }
+
     pub fn write(&mut self, samples: &[i32]) -> Result<()> {
+        if self.left_behind() {
+            // It is opened again, and then is that one.
+            return Err(crate::engine::Moved.into());
+        }
         let container = self.sample_format.container;
         pack(samples, self.fmt.channels as usize, &self.map, container, &mut self.buf);
         let frame_bytes = self.map.len() * container as usize / 8;
@@ -301,8 +273,11 @@ impl DeviceOut {
         unsafe { self.client.GetCurrentPadding() }.map(|p| p as f64 / self.fmt.rate as f64).unwrap_or(0.0)
     }
 
+    /// With nothing queued (after a seek) it goes on once there is something: started empty it would run dry at once.
     pub fn pause(&mut self, on: bool) {
-        let _ = self.set_running(!on);
+        if on || self.delay_secs() > 0.0 {
+            let _ = self.set_running(!on);
+        }
     }
 
     /// Discard queued audio (seek, stop, manual track change).
@@ -345,6 +320,17 @@ fn enumerator() -> Result<IMMDeviceEnumerator> {
 fn name(dev: &IMMDevice) -> Option<String> {
     let v = unsafe { dev.OpenPropertyStore(STGM_READ).ok()?.GetValue(&PKEY_Device_FriendlyName).ok()? };
     Some(v.to_string()).filter(|n| !n.is_empty())
+}
+
+/// What Windows knows a device by. Empty where it can't be told.
+fn id(dev: &IMMDevice) -> String {
+    // SAFETY: the string is Windows', to be freed once it was copied.
+    unsafe {
+        let Ok(id) = dev.GetId() else { return String::new() };
+        let name = id.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(id.as_ptr().cast()));
+        name
+    }
 }
 
 fn active(list: &IMMDeviceEnumerator) -> Result<Vec<IMMDevice>> {
@@ -432,26 +418,34 @@ pub fn auto_device() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{layouts, pack};
+    use super::*;
 
+    /// Silence through the System output: it takes its time, stands still when paused, and is empty when told.
     #[test]
-    fn layouts_keep_every_channel() {
-        let some = |v: &[usize]| v.iter().map(|i| Some(*i)).collect::<Vec<_>>();
-        let masks = |m: &[i32]| layouts(m, m.len()).iter().map(|l| l.0).collect::<Vec<_>>();
-        assert_eq!(layouts(&[0, 1], 2)[0], (0x3, some(&[0, 1])));
-        assert_eq!(masks(&[0, 1]), [0x3, 0x3f, 0x60f, 0x63f]);
-        // Centre first, as AAC orders 5.0; then 5.1 with a silent LFE.
-        let l = layouts(&[2, 0, 1, 4, 5], 5);
-        assert_eq!(l[0], (0x37, some(&[1, 2, 0, 3, 4])));
-        assert_eq!(l[1], (0x3f, vec![Some(1), Some(2), Some(0), None, Some(3), Some(4)]));
-        // Side surrounds on a device that calls them back.
-        assert_eq!(layouts(&[0, 1, 2, 3, 9, 10], 6)[1], (0x3f, some(&[0, 1, 2, 3, 4, 5])));
-        // 7.1 fits nothing smaller, and mono goes to both fronts.
-        assert_eq!(masks(&[0, 1, 2, 3, 4, 5, 9, 10]), [0x63f]);
-        assert_eq!(layouts(&[2], 1)[1], (0x3, vec![Some(0), Some(0)]));
-        // Layouts the mask can't describe stay as they are.
-        assert_eq!(layouts(&[0, 40], 2), [(0, some(&[0, 1]))]);
-        assert_eq!(layouts(&[], 2), [(0, some(&[0, 1]))]);
+    #[ignore = "needs a device that is on"]
+    fn a_device_plays_pauses_and_empties() {
+        let fmt = PcmFormat { rate: 48_000, channels: 2, bits: 16, chmap: vec![0, 1], spdif: None };
+        let mut out = DeviceOut::open(crate::config::PIPEWIRE_DEVICE, &fmt, 200).unwrap();
+        let silence = |ms: usize| vec![0; ms * 48 * 2];
+        let begun = Instant::now();
+        out.write(&silence(600)).unwrap();
+        let took = begun.elapsed().as_secs_f64();
+        assert!(took > 0.25 && out.running && out.delay_secs() > 0.0, "{took} s");
+        out.pause(true);
+        let held = out.delay_secs();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!out.running && out.delay_secs() == held);
+        out.pause(false);
+        assert!(out.running);
+        // After a seek there is nothing to go on with until something comes.
+        out.pause(true);
+        out.flush();
+        out.pause(false);
+        assert!(!out.running && out.delay_secs() == 0.0);
+        out.write(&silence(50)).unwrap();
+        assert!(!out.running);
+        out.drain();
+        assert!(!out.running && out.delay_secs() == 0.0);
     }
 
     #[test]
@@ -464,5 +458,7 @@ mod tests {
         assert_eq!(b, [0x03, 0x02, 0x01, 0, 0, 0, 0x56, 0x34, 0x12]);
         pack(&[0x1234_5678], 1, &[Some(0)], 32, &mut b);
         assert_eq!(b, [0x78, 0x56, 0x34, 0x12]);
+        pack(&[0x1234_0000, 0x0102_0000], 2, &[Some(0), Some(1)], 16, &mut b);
+        assert_eq!(b, [0x34, 0x12, 0x02, 0x01]);
     }
 }

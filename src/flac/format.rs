@@ -19,14 +19,8 @@ pub const MIN_BITS_PER_SAMPLE: u32 = 4;
 pub const MAX_BITS_PER_SAMPLE: u32 = 32;
 /// The largest sample rate the stream info can hold (20 bits).
 pub const MAX_SAMPLE_RATE: u32 = 1_048_575;
-pub const MAX_LPC_ORDER: u32 = 32;
 pub const MIN_QLP_COEFF_PRECISION: u32 = 5;
 pub const MAX_QLP_COEFF_PRECISION: u32 = 15;
-
-/// Limits of the "subset" of FLAC that every decoder is expected to stream.
-pub const SUBSET_MAX_BLOCK_SIZE_48000HZ: u32 = 4608;
-pub const SUBSET_MAX_LPC_ORDER_48000HZ: u32 = 12;
-pub const SUBSET_MAX_RICE_PARTITION_ORDER: u32 = 8;
 
 /// Metadata block type codes (the low 7 bits of a block header's first byte).
 pub const BLOCK_STREAMINFO: u8 = 0;
@@ -136,8 +130,6 @@ pub struct SeekPoint {
 /// The tags of a stream: a Vorbis comment block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VorbisComment {
-    /// The encoder's vendor string.
-    pub vendor: String,
     /// The comments, each `NAME=value`, in stream order. Text that is not valid UTF-8 is
     /// converted lossily when read.
     pub comments: Vec<String>,
@@ -174,32 +166,11 @@ pub struct Picture {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetadataBlock {
     StreamInfo(StreamInfo),
-    /// Padding of this many bytes.
-    Padding(u32),
-    Application { id: [u8; 4], data: Vec<u8> },
     SeekTable(Vec<SeekPoint>),
     VorbisComment(VorbisComment),
-    /// A cue sheet, kept as the block's raw body.
-    CueSheet(Vec<u8>),
     Picture(Picture),
-    /// A block of a type this crate does not interpret, kept as its raw body.
-    Other { block_type: u8, data: Vec<u8> },
-}
-
-impl MetadataBlock {
-    /// The block type code this block is written with.
-    pub fn block_type(&self) -> u8 {
-        match self {
-            MetadataBlock::StreamInfo(_) => BLOCK_STREAMINFO,
-            MetadataBlock::Padding(_) => BLOCK_PADDING,
-            MetadataBlock::Application { .. } => BLOCK_APPLICATION,
-            MetadataBlock::SeekTable(_) => BLOCK_SEEKTABLE,
-            MetadataBlock::VorbisComment(_) => BLOCK_VORBIS_COMMENT,
-            MetadataBlock::CueSheet(_) => BLOCK_CUESHEET,
-            MetadataBlock::Picture(_) => BLOCK_PICTURE,
-            MetadataBlock::Other { block_type, .. } => *block_type,
-        }
-    }
+    /// Padding, a cue sheet or a block of another type, which nothing here reads.
+    Other,
 }
 
 #[cfg(test)]
@@ -226,7 +197,7 @@ mod tests {
 
     #[test]
     fn vorbis_comment_lookup_ignores_case() {
-        let vc = VorbisComment { vendor: String::new(), comments: vec!["Title=A=B".into(), "ARTIST=x".into()] };
+        let vc = VorbisComment { comments: vec!["Title=A=B".into(), "ARTIST=x".into()] };
         assert_eq!(vc.get("TITLE"), Some("A=B"));
         assert_eq!(vc.get("artist"), Some("x"));
         assert_eq!(vc.get("album"), None);

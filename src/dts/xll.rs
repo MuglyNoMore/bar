@@ -264,10 +264,11 @@ impl Xll {
             return Ok(Got::Nothing);
         }
         self.known = false;
-        if b.get(4) > 0 {
-            return unsupported("this version of the lossless part");
-        }
+        let version = b.get(4);
         let head = 8 * (b.get(8) as usize + 1);
+        if version > 0 {
+            return if sound(data, 32, head) { unsupported("this version of the lossless part") } else { damaged("lossless header") };
+        }
         let bits = b.get(5) + 1;
         let size = b.get(bits) as usize;
         self.count = b.get(4) as usize + 1;
@@ -371,9 +372,7 @@ impl Xll {
             (self.low, self.fixed_low_bits) = (false, 0);
         }
         self.mask = 0;
-        for band in 0..self.bands {
-            restore_all(&mut self.sets[..self.count], band, samples);
-        }
+        restore_all(&mut self.sets[..self.count], self.bands, samples);
         for i in 0..self.count {
             let next = self.next_mixed(i);
             let (sets, later) = self.sets.split_at_mut(i + 1);
@@ -682,13 +681,17 @@ impl Set {
         let [low, high] = &mut self.bands;
         for (ch, to) in to.iter_mut().enumerate() {
             let (low, high) = (&mut low.samples[ch][..], &mut high.samples[ch][PAST..]);
+            to.resize(2 * samples, 0);
+            #[cfg(target_arch = "x86_64")]
+            if super::join::join(&self.past[ch], &low[PAST..], high, to) {
+                continue;
+            }
             low[..PAST].copy_from_slice(&self.past[ch]);
             let (by, by_later) = BAND_JOIN.split_at(4);
             join_steps::<22>(&mut low[PAST..], high, by);
             for i in 0..8 {
                 join_steps::<23>(&mut low[PAST - i..PAST - i + samples], high, &[by_later[i], by_later[8 + i], by_later[i]]);
             }
-            to.resize(2 * samples, 0);
             for ((to, high), low) in to.chunks_exact_mut(2).zip(high).zip(&low[1..]) {
                 (to[0], to[1]) = (*high, *low);
             }
@@ -730,10 +733,12 @@ compiled! {
 #[inline(always)]
 fn plain_join_steps<const FMA: bool, const BITS: i32>(low: &mut [i32], high: &mut [i32], by: &[i32]) {
     let n = low.len().min(high.len());
+    #[allow(unused_mut)]
     let mut done = 0;
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if FMA && super::fast::vectors() {
         done = n - n % 8;
-        // SAFETY: AVX2 is there, or NEON.
+        // SAFETY: NEON is there.
         unsafe { join_vectors::<BITS>(&mut low[..done], &mut high[..done], by) };
     }
     let (low, high) = (&mut low[done..n], &mut high[done..n]);
@@ -746,30 +751,6 @@ fn plain_join_steps<const FMA: bool, const BITS: i32>(low: &mut [i32], high: &mu
 }
 
 /// The same for a multiple of eight samples, all steps at once for each eight.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn join_vectors<const BITS: i32>(low: &mut [i32], high: &mut [i32], by: &[i32]) {
-    use std::arch::x86_64::*;
-    let half = _mm256_set1_epi64x(1 << (BITS - 1));
-    // The odd ones' results are wanted in the upper halves.
-    let (down, up) = (_mm_cvtsi32_si128(BITS), _mm_cvtsi32_si128(32 - BITS));
-    for (low, high) in low.chunks_exact_mut(8).zip(high.chunks_exact_mut(8)) {
-        let (mut to, mut from) = (_mm256_loadu_si256(low.as_ptr().cast()), _mm256_loadu_si256(high.as_ptr().cast()));
-        for by in by {
-            let by = _mm256_set1_epi32(*by);
-            let even = _mm256_srl_epi64(_mm256_add_epi64(_mm256_mul_epi32(from, by), half), down);
-            let odd = _mm256_sll_epi64(_mm256_add_epi64(_mm256_mul_epi32(_mm256_srli_epi64::<32>(from), by), half), up);
-            let next = _mm256_sub_epi32(to, _mm256_blend_epi32::<0xaa>(even, odd));
-            (to, from) = (from, next);
-        }
-        if by.len() % 2 == 1 {
-            (to, from) = (from, to);
-        }
-        _mm256_storeu_si256(low.as_mut_ptr().cast(), to);
-        _mm256_storeu_si256(high.as_mut_ptr().cast(), from);
-    }
-}
-
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[inline(always)]
 unsafe fn join_vectors<const BITS: i32>(low: &mut [i32], high: &mut [i32], by: &[i32]) {
@@ -792,11 +773,6 @@ unsafe fn join_vectors<const BITS: i32>(low: &mut [i32], high: &mut [i32], by: &
             vst1q_s32(high[4 * q..].as_mut_ptr(), from[q]);
         }
     }
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
-unsafe fn join_vectors<const BITS: i32>(_: &mut [i32], _: &mut [i32], _: &[i32]) {
-    unreachable!()
 }
 
 /// A segment of a band of a set: the bytes `from` to `to` of the frame, for the samples at `start`.
@@ -1134,9 +1110,7 @@ impl Band {
             for (pair, by) in self.samples[..channels].chunks_exact_mut(2).zip(self.pair) {
                 let [a, b] = pair else { continue };
                 if by != 0 {
-                    for (b, a) in b[PAST..].iter_mut().zip(&a[PAST..]) {
-                        *b = b.wrapping_add(a.wrapping_mul(by).wrapping_add(4) >> 3);
-                    }
+                    undo_pair(&mut b[PAST..], &a[PAST..], by);
                 }
             }
             let mut coded = std::mem::take(&mut self.samples);
@@ -1145,6 +1119,18 @@ impl Band {
                 self.samples[to as usize] = std::mem::take(row);
             }
         }
+    }
+}
+
+compiled! {
+    /// Add `by` eighths of the other row of a pair.
+    undo_pair = plain_undo_pair(to: &mut [i32], from: &[i32], by: i32)
+}
+
+#[inline(always)]
+fn plain_undo_pair<const FMA: bool>(to: &mut [i32], from: &[i32], by: i32) {
+    for (to, v) in to.iter_mut().zip(from) {
+        *to = to.wrapping_add(v.wrapping_mul(by).wrapping_add(4) >> 3);
     }
 }
 
@@ -1163,24 +1149,23 @@ fn sum_of(reflection: &[i32]) -> [i32; ORDER] {
     by
 }
 
-/// Undo the predictors of a band of all sets.
-fn restore_all(sets: &mut [Set], band: usize, samples: usize) {
-    let mut rows = Vec::with_capacity(CHANNELS);
-    for set in sets {
-        let band = &mut set.bands[band];
-        for (ch, row) in band.samples[..set.channels].iter_mut().enumerate() {
+/// Undo the predictors of the first `bands` bands of all sets.
+fn restore_all(sets: &mut [Set], bands: usize, samples: usize) {
+    let mut rows = Vec::with_capacity(2 * CHANNELS);
+    for (channels, band) in sets.iter_mut().flat_map(|s| { let channels = s.channels; s.bands[..bands].iter_mut().map(move |b| (channels, b)) }) {
+        for (ch, row) in band.samples[..channels].iter_mut().enumerate() {
             let row = &mut row[PAST..PAST + samples];
             let order = band.adaptive[ch] as usize;
             if order > 0 {
                 rows.push((row, sum_of(&band.reflection[ch][..order]), order));
                 continue;
             }
-            for _ in 0..band.fixed[ch] {
-                let mut sum = 0i32;
-                for v in &mut *row {
-                    sum = sum.wrapping_add(*v);
-                    *v = sum;
-                }
+            // Sums, and sums of those, all in one go.
+            match band.fixed[ch] {
+                0 => {}
+                1 => sum_up::<1>(row),
+                2 => sum_up::<2>(row),
+                _ => sum_up::<3>(row),
             }
         }
     }
@@ -1188,6 +1173,17 @@ fn restore_all(sets: &mut [Set], band: usize, samples: usize) {
     rows.sort_by_key(|r| r.2);
     for rows in rows.chunks_mut(8) {
         restore(rows);
+    }
+}
+
+/// Make each number the sum of all up to it, `N` times.
+fn sum_up<const N: usize>(row: &mut [i32]) {
+    let mut sums = [0i32; N];
+    for v in row {
+        for sum in &mut sums {
+            *sum = sum.wrapping_add(*v);
+            *v = *sum;
+        }
     }
 }
 
@@ -1209,6 +1205,11 @@ fn plain_restore<const FMA: bool>(rows: &mut Rows) {
             }
             orders!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
         }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: only called where AVX2 and FMA are there.
+    if super::fast::level() == 1 && unsafe { mixed::restore(rows) } {
         return;
     }
     match rows.len() {
@@ -1236,6 +1237,14 @@ fn restore_one<const N: usize>(row: &mut [i32], by: &[i32; ORDER]) {
     }
 }
 
+/// Only the samples `at`.
+fn restore_some(row: &mut [i32], by: &[i32; ORDER], order: usize, at: std::ops::Range<usize>) {
+    for i in at {
+        let sum = (0..order).fold(1 << 15, |sum: i64, k| sum.wrapping_add(row[i - 1 - k] as i64 * by[k] as i64));
+        row[i] = row[i].wrapping_sub(clip23((sum >> 16) as i32 as i64));
+    }
+}
+
 /// How many samples of rows restored together are in order at a time.
 const BLOCK: usize = 128;
 /// Eight rows' samples, those of one time together: some before, then the block's.
@@ -1250,10 +1259,7 @@ fn restore_together<const PAIRS: usize>(rows: &mut Rows) {
     let mut by = [[0i32; 8]; ORDER];
     let mut x: Block = [[0; 8]; ORDER + BLOCK];
     for (lane, (row, from, order)) in rows.iter_mut().enumerate() {
-        for i in *order..most.min(samples) {
-            let sum = (0..*order).fold(1 << 15, |sum, k| sum + row[i - 1 - k] as i64 * from[k] as i64);
-            row[i] = row[i].wrapping_sub(clip23((sum >> 16) as i32 as i64));
-        }
+        restore_some(row, from, *order, *order..most.min(samples));
         for k in 0..*order {
             by[k][lane] = from[k];
         }
@@ -1396,6 +1402,230 @@ mod unrolled {
 
     pub unsafe fn restore(x: &Block, to: &mut Block, by: &[[i32; 8]; ORDER], orders: [usize; 2], n: usize) -> bool {
         orders!(orders, one(x, to, by, n))
+    }
+}
+
+/// The predictors of up to eight rows on processors with AVX2, for which 64-bit products are rare: two `f64` can be
+/// multiplied and added a cycle for each of them. So all are made in `f64`, but for the newest sample's, whose sum the
+/// next sample waits for: that is quicker in whole numbers.
+#[cfg(target_arch = "x86_64")]
+mod mixed {
+    use super::{restore_some, Rows, BLOCK, ORDER};
+    use std::arch::x86_64::*;
+
+    /// Added to whole numbers below 2^51, this leaves them in the lowest bits.
+    const WHOLE: f64 = (3u64 << 51) as f64;
+    /// Numbers of the rows must be below 2^`BITS`, and a predictor's factors together no more than 2^`FACTORS`, for all sums
+    /// to stay below 2^51.
+    const BITS: u32 = 26;
+    const FACTORS: u32 = 24;
+
+    /// The rows by turns: those of the first four in the lower halves of 64 bits, the others' in the upper ones.
+    #[repr(align(64))]
+    struct Turned([[i32; 8]; BLOCK]);
+    /// The same as `f64`, those of each four together, after some before them.
+    #[repr(align(64))]
+    struct Past([[[f64; 4]; 2]; ORDER + BLOCK]);
+
+    #[repr(align(64))]
+    struct Work {
+        x: Turned,
+        past: Past,
+        /// The newest ones, in the lower halves.
+        last: [__m256i; 2],
+        first: [__m256i; 2],
+        by: [[[f64; 4]; ORDER]; 2],
+    }
+
+    /// The numbers in the lower halves of 64 bits.
+    #[inline(always)]
+    unsafe fn lower_halves(v: __m256i) -> __m256d {
+        // 2^52 + 2^31 + a number, by its bits.
+        let bits = _mm256_blend_epi32::<0xaa>(_mm256_xor_si256(v, _mm256_set1_epi32(i32::MIN)), _mm256_set1_epi32(0x4330_0000));
+        _mm256_sub_pd(_mm256_castsi256_pd(bits), _mm256_set1_pd(((1u64 << 52) + (1 << 31)) as f64))
+    }
+
+    /// Restore `n` samples of the first four rows with predictors of up to `A` and of the others with up to `B`, none of them
+    /// with 0. False when something had to be clipped.
+    #[inline(always)]
+    unsafe fn pass<const A: usize, const B: usize>(w: &mut Work, n: usize) -> bool {
+        let mut by = [[_mm256_setzero_pd(); ORDER]; 2];
+        for q in 0..2 {
+            for k in 0..ORDER {
+                by[q][k] = _mm256_load_pd(w.by[q][k].as_ptr());
+            }
+        }
+        // Where the factors are more than the registers, they come from here: the compiler would keep them where their loads
+        // cross cache lines. It must not know what this points to.
+        let many = A + B > 11;
+        let factors: *const [[__m256d; ORDER]; 2] = std::hint::black_box(w.by.as_ptr().cast());
+        let (mut last, first) = (w.last, w.first);
+        // What rounds is in the sums from the beginning.
+        let (begin, whole) = (_mm256_set1_pd(WHOLE + 32_768.0), _mm256_set1_pd(WHOLE));
+        let middle = _mm256_set1_epi32(1 << 23);
+        let mut all = _mm256_setzero_si256();
+        // The two last ones.
+        let [mut before, mut newest] = [ORDER - 2, ORDER - 1].map(|i| [_mm256_load_pd(w.past.0[i][0].as_ptr()), _mm256_load_pd(w.past.0[i][1].as_ptr())]);
+        for i in 0..n.min(BLOCK) {
+            let mut now = _mm256_load_si256(w.x.0[i].as_ptr().cast());
+            let past = w.past.0.as_mut_ptr().add(ORDER + i);
+            macro_rules! four {
+                ($q:literal, $order:ident, $now:expr) => {
+                    // Several sums, as in one each product would wait for the one before. The oldest come first, as the newest
+                    // have only just been made.
+                    let parts = 1 + $order / 5;
+                    let mut sums = [begin, whole, whole, whole];
+                    let mut k = $order - 1;
+                    while k > 0 {
+                        let part = &mut sums[(k - 1) * parts / ($order - 1)];
+                        let by = if many { (*factors)[$q][k] } else { by[$q][k] };
+                        // The one before the last isn't loaded, as it may only just have been stored.
+                        let from = if k == 1 { before[$q] } else { _mm256_load_pd((*past.sub(k + 1))[$q].as_ptr()) };
+                        *part = _mm256_fmadd_pd(from, by, *part);
+                        k -= 1;
+                    }
+                    // Only the lowest 51 bits count, so that these can be added as whole numbers. The last to be ready
+                    // comes last.
+                    let mut sum = _mm256_castpd_si256(sums[parts - 1]);
+                    let mut part = parts - 1;
+                    while part > 0 {
+                        part -= 1;
+                        sum = _mm256_add_epi64(sum, _mm256_castpd_si256(sums[part]));
+                    }
+                    let sum = _mm256_add_epi64(sum, _mm256_mul_epi32(last[$q], first[$q]));
+                    let sum = _mm256_srli_epi64::<16>(sum);
+                    all = _mm256_or_si256(all, _mm256_add_epi32(sum, middle));
+                    last[$q] = _mm256_sub_epi32($now, sum);
+                    before[$q] = newest[$q];
+                    newest[$q] = lower_halves(last[$q]);
+                    _mm256_store_pd((*past)[$q].as_mut_ptr(), newest[$q]);
+                };
+            }
+            let second = _mm256_srli_epi64::<32>(now);
+            if A > 0 {
+                four!(0, A, now);
+                now = _mm256_blend_epi32::<0xaa>(last[0], now);
+            }
+            if B > 0 {
+                four!(1, B, second);
+                now = _mm256_blend_epi32::<0xaa>(now, _mm256_slli_epi64::<32>(last[1]));
+            }
+            _mm256_store_si256(w.x.0[i].as_mut_ptr().cast(), now);
+        }
+        w.last = last;
+        // The upper halves don't count.
+        _mm256_testz_si256(all, _mm256_set1_epi64x(0xff00_0000)) != 0
+    }
+
+    /// `pass` for these orders, or the next larger ones there are.
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn passes(w: &mut Work, orders: [usize; 2], n: usize) -> bool {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn one<const A: usize, const B: usize>(w: &mut Work, n: usize) -> bool {
+            pass::<A, B>(w, n)
+        }
+        orders!(orders, one(w, n))
+    }
+
+    /// Where the row at a place lies among those of a time.
+    const LANES: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
+
+    /// False when these rows can't be done so.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn restore(rows: &mut Rows) -> bool {
+        // All go on from the same place, that of the longest predictor.
+        let most = rows.last().map_or(0, |r| r.2);
+        let samples = rows.iter().map(|r| r.0.len()).min().unwrap_or(0);
+        let large = |by: &[i32; ORDER]| by.iter().map(|v| v.unsigned_abs() as u64).sum::<u64>() > 1 << FACTORS;
+        let orders = [rows[rows.len().min(4) - 1].2, if rows.len() > 4 { most } else { 0 }];
+        // Short ones are as well done by the sums that move on where 64-bit products aren't rare.
+        if orders[0] + orders[1] <= 13 && !crate::flac::slow_vpmulld() {
+            return false;
+        }
+        if samples < most + 4 || rows.len() > 8 || rows.iter().any(|r| large(&r.1)) {
+            return false;
+        }
+        let end = most + (samples - most) / 4 * 4;
+        // Most of it is only written on the way, and clearing it would take as long as some of the samples.
+        let mut w = std::mem::MaybeUninit::<Work>::uninit();
+        let w = &mut *w.as_mut_ptr();
+        w.by = [[[0.0; 4]; ORDER]; 2];
+        // Where the numbers of each place are.
+        let mut none = [0i32; BLOCK];
+        let mut at = [none.as_mut_ptr(); 8];
+        let mut firsts = [0i32; 8];
+        for (k, (row, by, order)) in rows.iter_mut().enumerate() {
+            restore_some(row, by, *order, *order..most);
+            at[LANES[k]] = row.as_mut_ptr().add(most);
+            firsts[LANES[k]] = by[0];
+            for (to, by) in w.by[k / 4].iter_mut().zip(by) {
+                to[k % 4] = *by as f64;
+            }
+        }
+        let firsts = _mm256_loadu_si256(firsts.as_ptr().cast());
+        w.first = [firsts, _mm256_srli_epi64::<32>(firsts)];
+        let limit = _mm256_set1_epi32(1 << (BITS - 1));
+        let too_large = _mm256_set1_epi32(!((1 << BITS) - 1));
+        let mut fresh = false;
+        let mut start = most;
+        while start < end {
+            let n = BLOCK.min(end - start);
+            if !fresh {
+                // The numbers before.
+                let mut before = [[0; 8]; ORDER];
+                for (k, (row, ..)) in rows.iter().enumerate() {
+                    for j in 0..most {
+                        before[ORDER - most + j][LANES[k]] = row[start - most + j];
+                    }
+                }
+                for (to, from) in w.past.0.iter_mut().zip(&before) {
+                    let v = _mm256_loadu_si256(from.as_ptr().cast());
+                    _mm256_store_pd(to[0].as_mut_ptr(), lower_halves(v));
+                    _mm256_store_pd(to[1].as_mut_ptr(), lower_halves(_mm256_srli_epi64::<32>(v)));
+                }
+                let last = _mm256_loadu_si256(before[ORDER - 1].as_ptr().cast());
+                w.last = [last, _mm256_srli_epi64::<32>(last)];
+                fresh = before.as_flattened().iter().all(|v| v.unsigned_abs() < 1 << BITS);
+            }
+            let mut sizes = _mm256_setzero_si256();
+            for t in (0..n).step_by(4) {
+                let mut v = [sizes; 4];
+                for j in 0..4 {
+                    v[j] = super::super::fast::two_halves(at[j].add(t), at[j + 4].add(t));
+                    sizes = _mm256_or_si256(sizes, _mm256_add_epi32(v[j], limit));
+                }
+                for (j, v) in super::super::fast::turn_halves(v).into_iter().enumerate() {
+                    _mm256_store_si256(w.x.0[t + j].as_mut_ptr().cast(), v);
+                }
+            }
+            fresh &= _mm256_testz_si256(sizes, too_large) != 0;
+            fresh = fresh && passes(w, orders, n);
+            if fresh {
+                for t in (0..n).step_by(4) {
+                    let mut v = [sizes; 4];
+                    for j in 0..4 {
+                        v[j] = _mm256_load_si256(w.x.0[t + j].as_ptr().cast());
+                    }
+                    for (j, v) in super::super::fast::turn_halves(v).into_iter().enumerate() {
+                        _mm_storeu_si128(at[j].add(t).cast(), _mm256_castsi256_si128(v));
+                        _mm_storeu_si128(at[j + 4].add(t).cast(), _mm256_extracti128_si256::<1>(v));
+                    }
+                }
+                w.past.0.copy_within(n..n + ORDER, 0);
+            } else {
+                for (row, by, order) in rows.iter_mut() {
+                    restore_some(row, by, *order, start..start + n);
+                }
+            }
+            start += n;
+            for k in 0..rows.len() {
+                at[LANES[k]] = at[LANES[k]].add(n);
+            }
+        }
+        for (row, by, order) in rows.iter_mut() {
+            restore_some(row, by, *order, end..samples);
+        }
+        true
     }
 }
 
@@ -1553,15 +1783,38 @@ unsafe fn restore_block<const PAIRS: usize>(_: &mut Block, _: &[[i32; 8]; ORDER]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flac::made::Lcg;
+
+    /// Two bands are joined in vectors as by the plain steps, also with many halves to round and where it is too loud.
+    #[test]
+    fn bands_joined_as_step_by_step() {
+        let mut rng = Lcg(1);
+        for round in 0..1000 {
+            let bits = 1 + round % 31;
+            let zeros = (round / 31 % 32).min(bits);
+            let mut value = || (rng.signed(32) >> (31 - bits)) >> zeros << zeros;
+            let samples = [512, 8, 240, 1024, 20, 456, 256, 2048][round % 8];
+            let mut past = [[0; PAST]; CHANNELS];
+            past[0] = std::array::from_fn(|_| value());
+            let mut band = || Band { samples: vec![(0..PAST + samples).map(|_| value()).collect()], ..Band::default() };
+            let bands = [band(), band()];
+            let [plain, fast] = [0, u8::MAX].map(|most| {
+                let mut set = Set { channels: 1, past, bands: [0, 1].map(|b| Band { samples: bands[b].samples.clone(), ..Band::default() }), ..Set::default() };
+                let mut to = Vec::new();
+                super::super::fast::MOST.set(most);
+                set.join(&mut to, samples);
+                super::super::fast::MOST.set(u8::MAX);
+                to
+            });
+            assert!(plain == fast, "round {round}: {samples} samples of {bits} bits, {zeros} of them zero");
+        }
+    }
 
     /// Predictors in vectors do as the plain loops, also where predictions are clipped.
     #[test]
     fn predictors_as_the_plain_ones() {
-        let mut seed = 1u64;
-        let mut next = |below: u32| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            ((seed >> 33) as u32) % below
-        };
+        let mut rng = Lcg(1);
+        let mut next = |below: u32| rng.next() % below;
         for round in 0..3000 {
             let samples = 1 + next(700) as usize;
             // From quiet to so loud that most is clipped.

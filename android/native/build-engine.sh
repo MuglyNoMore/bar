@@ -53,8 +53,7 @@ export PKG_CONFIG_ALLOW_CROSS=1
 export RUSTFLAGS="-L native=$DEPS/$ABI/lib --remap-path-prefix=$HOME=~ --remap-path-prefix=$REPO=barfoo"
 
 # Reject older dependency builds before replacing a working engine.
-needed=$("$BIN/llvm-readelf" -d "$DEPS/$ABI/lib/libavcodec.so" "$DEPS/$ABI/lib/libavformat.so")
-if printf '%s\n' "$needed" | grep -q 'NEEDED.*libswresample'; then
+if [ -e "$DEPS/$ABI/lib/libavformat.so" ] || "$BIN/llvm-readelf" -d "$DEPS/$ABI/lib/libavcodec.so" | grep -q 'NEEDED.*libswresample'; then
     echo "Rebuild dependencies with android/native/build-deps.sh $ABI before packaging." >&2
     exit 1
 fi
@@ -74,8 +73,8 @@ rm -rf "$REPO/android/app/src/debug/jniLibs/$ABI"
 mkdir -p "$JNI"
 cp "target/$TARGET/$PROFILE/barfoo" "$JNI/libbarfoo.so"
 # Discard obsolete libraries from earlier builds of this ABI.
-rm -f "$JNI/libavdevice.so" "$JNI/libavfilter.so" "$JNI/libswscale.so" "$JNI/libswresample.so"
-for l in avcodec avformat avutil; do
+rm -f "$JNI/libavdevice.so" "$JNI/libavfilter.so" "$JNI/libavformat.so" "$JNI/libswscale.so" "$JNI/libswresample.so"
+for l in avcodec avutil; do
     cp "$DEPS/$ABI/lib/lib$l.so" "$JNI/"
 done
 echo "Engine in $JNI"

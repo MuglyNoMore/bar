@@ -204,6 +204,16 @@ pub trait Eight: Copy {
     type Wide: Copy;
 
     fn load(from: &Lanes) -> Self;
+    /// Load rows of samples, and say what `loud` does of the sums of their sizes.
+    #[inline(always)]
+    fn load_rows(from: &[[i32; LANES]], to: &mut [Self]) -> Option<Self> {
+        let mut sum = Self::load(&[ZERO; LANES]);
+        for (to, v) in to.iter_mut().zip(from) {
+            *to = Self::load(&v.map(number));
+            sum = sum.add(to.abs());
+        }
+        sum.loud()
+    }
     fn store(self, to: &mut Lanes);
     fn add(self, b: Self) -> Self;
     fn sub(self, b: Self) -> Self;
@@ -228,6 +238,20 @@ pub trait Eight: Copy {
     /// Sums of products with factors of `BITS` bits, rounded with halves upwards.
     fn round<const BITS: i32>(sum: Self::Wide) -> Self;
 
+    /// `wide` and `times` for a sum that `rounded` ends, which may have what rounds it from its beginning.
+    #[inline(always)]
+    fn first_wide(self) -> Self::Wide {
+        self.wide()
+    }
+    #[inline(always)]
+    fn first_times(self, by: Num) -> Self::Wide {
+        self.times(by)
+    }
+    #[inline(always)]
+    fn rounded(sum: Self::Wide) -> Self {
+        Self::round::<23>(sum)
+    }
+
     /// The sums of eights of a row, from the last one on and each two before the one before, times
     /// those of `by`: of one half of the window for an output, and of another for the output that is
     /// made of the same values.
@@ -242,6 +266,23 @@ pub trait Eight: Copy {
             b = v.times_add(by[1][k], b);
         }
         [Self::round::<BITS>(a), Self::round::<BITS>(b)]
+    }
+
+    /// Two outputs of the window: each is made of a sum of the first row's and one of the second's.
+    #[inline(always)]
+    fn outputs<const BITS: i32>(by: [&[[Num; 8]; 2]; 2], first: &[Num; 14 + LANES], second: &[Num; 14 + LANES]) -> [[i32; LANES]; 2] {
+        let [a, b] = by;
+        let first = Self::products::<BITS>([&a[0], &b[0]], first);
+        let second = Self::products::<BITS>([&a[1], &b[1]], second);
+        [first[0].add(second[0]).clip().whole(), first[1].add(second[1]).clip().whole()]
+    }
+
+    /// Store eight rows as columns, `step` apart.
+    #[inline(always)]
+    fn turn(from: &[[i32; LANES]; 8], to: &mut [i32], step: usize) {
+        for (t, row) in turn(std::array::from_fn(|k| &from[k])).iter().enumerate() {
+            to[t * step..][..8].copy_from_slice(row);
+        }
     }
 }
 
@@ -340,7 +381,7 @@ impl Eight for Plain {
 /// and all of `f64`'s rules above hold for them.
 #[cfg(target_arch = "x86_64")]
 macro_rules! x86 {
-    ($name:ident, $type:ty, $vectors:literal: $($q:literal)+, $lanes:literal, $have:literal: $load:ident $store:ident $set:ident $add:ident $sub:ident $mul:ident $fma:ident $min:ident $max:ident $abs:ident, $whole:ident) => {
+    ($name:ident, $type:ty, $vectors:literal: $($q:literal)+, $lanes:literal, $have:literal: $load:ident $store:ident $set:ident $add:ident $sub:ident $mul:ident $fma:ident $min:ident $max:ident $abs:ident, $whole:ident; $($more:item)*) => {
         #[doc = concat!("With ", $have, ".")]
         #[derive(Clone, Copy)]
         pub struct $name([$type; $vectors]);
@@ -421,6 +462,7 @@ macro_rules! x86 {
                 // Adding the little to a constant would lose it.
                 Self([$(unsafe { $sub($add($add(sum.0[$q], $set(1.0 / (2u64 << BITS) as f64)), $set(WHOLE)), $set(WHOLE)) }),+])
             }
+            $($more)*
         }
     };
 }
@@ -449,8 +491,91 @@ mod x86 {
         ($v:expr) => { unsafe { std::mem::transmute::<__m256i, [i32; LANES]>(_mm512_cvtepi64_epi32(_mm512_castpd_si512($v[0]))) } };
     }
 
-    x86!(Avx2, __m256d, 2: 0 1, 4, "AVX2 and FMA": _mm256_loadu_pd _mm256_storeu_pd _mm256_set1_pd _mm256_add_pd _mm256_sub_pd _mm256_mul_pd _mm256_fmadd_pd _mm256_min_pd _mm256_max_pd abs_256, whole_256);
-    x86!(Avx512, __m512d, 1: 0, 8, "AVX-512": _mm512_loadu_pd _mm512_storeu_pd _mm512_set1_pd _mm512_add_pd _mm512_sub_pd _mm512_mul_pd _mm512_fmadd_pd _mm512_min_pd _mm512_max_pd abs_512, whole_512);
+    x86!(Avx2, __m256d, 2: 0 1, 4, "AVX2 and FMA": _mm256_loadu_pd _mm256_storeu_pd _mm256_set1_pd _mm256_add_pd _mm256_sub_pd _mm256_mul_pd _mm256_fmadd_pd _mm256_min_pd _mm256_max_pd abs_256, whole_256;
+        #[inline(always)]
+        fn load_rows(from: &[[i32; LANES]], to: &mut [Self]) -> Option<Self> {
+            unsafe {
+                let mut sum = _mm256_setzero_si256();
+                for (to, v) in to.iter_mut().zip(from) {
+                    let v = v.as_ptr();
+                    *to = Self([_mm256_cvtepi32_pd(_mm_loadu_si128(v.cast())), _mm256_cvtepi32_pd(_mm_loadu_si128(v.add(4).cast()))]);
+                    sum = _mm256_add_epi32(sum, _mm256_abs_epi32(_mm256_loadu_si256(v.cast())));
+                }
+                if _mm256_testz_si256(_mm256_cmpgt_epi32(sum, _mm256_set1_epi32(1 << 22)), _mm256_set1_epi32(-1)) != 0 {
+                    return None;
+                }
+                let halves = [_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum)];
+                Self([_mm256_cvtepi32_pd(halves[0]), _mm256_cvtepi32_pd(halves[1])]).loud()
+            }
+        }
+        // The little that rounds goes into a sum with its first product.
+        #[inline(always)]
+        fn first_wide(self) -> Self {
+            self.add(Self([unsafe { _mm256_set1_pd(1.0 / (2u64 << 23) as f64) }; 2]))
+        }
+        #[inline(always)]
+        fn first_times(self, by: f64) -> Self {
+            self.times_add(by, Self([unsafe { _mm256_set1_pd(1.0 / (2u64 << 23) as f64) }; 2]))
+        }
+        #[inline(always)]
+        fn rounded(sum: Self) -> Self {
+            let whole = Self([unsafe { _mm256_set1_pd(WHOLE) }; 2]);
+            sum.add(whole).sub(whole)
+        }
+        #[inline(always)]
+        fn outputs<const BITS: i32>(by: [&[[f64; 8]; 2]; 2], first: &[f64; 14 + LANES], second: &[f64; 14 + LANES]) -> [[i32; LANES]; 2] {
+            // SAFETY: all are where they are loaded from.
+            unsafe {
+                let whole = _mm256_set1_pd(WHOLE);
+                let little = _mm256_set1_pd(1.0 / (2u64 << BITS) as f64);
+                // All eight sums side by side, as each product waits for the one before, and so few can wait at a time that
+                // four sums would keep the next four out.
+                let (mut a, mut b, mut c, mut d) = (little, little, little, little);
+                let (mut e, mut f, mut g, mut h) = (little, little, little, little);
+                let mut k = 0;
+                while k < 8 {
+                    let (x, y) = (_mm256_loadu_pd(first.as_ptr().add(14 - 2 * k)), _mm256_loadu_pd(first.as_ptr().add(18 - 2 * k)));
+                    let (p, q) = (_mm256_set1_pd(by[0][0][k]), _mm256_set1_pd(by[1][0][k]));
+                    (a, b) = (_mm256_fmadd_pd(x, p, a), _mm256_fmadd_pd(y, p, b));
+                    (c, d) = (_mm256_fmadd_pd(x, q, c), _mm256_fmadd_pd(y, q, d));
+                    let (x, y) = (_mm256_loadu_pd(second.as_ptr().add(14 - 2 * k)), _mm256_loadu_pd(second.as_ptr().add(18 - 2 * k)));
+                    let (p, q) = (_mm256_set1_pd(by[0][1][k]), _mm256_set1_pd(by[1][1][k]));
+                    (e, f) = (_mm256_fmadd_pd(x, p, e), _mm256_fmadd_pd(y, p, f));
+                    (g, h) = (_mm256_fmadd_pd(x, q, g), _mm256_fmadd_pd(y, q, h));
+                    k += 1;
+                }
+                // Whole numbers in the lowest bits of each `f64`, of which a shuffle takes four pairs.
+                macro_rules! whole {
+                    ($a:ident, $b:ident) => {
+                        _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(_mm256_castpd_ps(_mm256_add_pd($a, whole)), _mm256_castpd_ps(_mm256_add_pd($b, whole))))
+                    };
+                }
+                let (x, y) = ([whole!(a, b), whole!(c, d)], [whole!(e, f), whole!(g, h)]);
+                let mut to = [[0; LANES]; 2];
+                for i in 0..2 {
+                    let sum = _mm256_add_epi32(x[i], y[i]);
+                    let sum = _mm256_max_epi32(_mm256_min_epi32(sum, _mm256_set1_epi32((1 << 23) - 1)), _mm256_set1_epi32(-(1 << 23)));
+                    _mm256_storeu_si256(to[i].as_mut_ptr().cast(), _mm256_permute4x64_epi64::<0xd8>(sum));
+                }
+                to
+            }
+        }
+        #[inline(always)]
+        fn turn(from: &[[i32; LANES]; 8], to: &mut [i32], step: usize) {
+            assert!(to.len() >= 7 * step + 8);
+            // SAFETY: AVX2 is there, and so is where eight columns are stored.
+            unsafe {
+                for half in [0, 4] {
+                    let row = |k: usize| super::two_halves(from[k].as_ptr().add(half), from[k + 4].as_ptr().add(half));
+                    let columns = super::turn_halves([row(0), row(1), row(2), row(3)]);
+                    for (t, v) in columns.into_iter().enumerate() {
+                        _mm256_storeu_si256(to.as_mut_ptr().add((half + t) * step).cast(), v);
+                    }
+                }
+            }
+        }
+    );
+    x86!(Avx512, __m512d, 1: 0, 8, "AVX-512": _mm512_loadu_pd _mm512_storeu_pd _mm512_set1_pd _mm512_add_pd _mm512_sub_pd _mm512_mul_pd _mm512_fmadd_pd _mm512_min_pd _mm512_max_pd abs_512, whole_512;);
 }
 #[cfg(target_arch = "x86_64")]
 pub use x86::*;
@@ -624,6 +749,14 @@ impl Scale {
         Scale { by, bits }
     }
 
+    /// The factor, and half of the last place, so that halves are rounded upwards. A whole number has none.
+    #[inline(always)]
+    pub fn numbers(self) -> (f64, f64) {
+        // 1 over 2^`bits`, by its exponent.
+        let one = f64::from_bits((1023 - self.bits as u64) << 52);
+        (self.by as f64 * one, if self.bits > 0 { one / 2.0 } else { 0.0 })
+    }
+
     /// Multiply a row.
     #[inline(always)]
     pub fn row<const FMA: bool>(self, row: &mut [i32]) {
@@ -632,9 +765,7 @@ impl Scale {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: only true in functions for processors with AVX2 and FMA.
         let row = if FMA { unsafe { self.eights(row) } } else { row };
-        // Half of the last place, so that halves are rounded upwards. A whole number has none.
-        let one = 1.0 / (1u64 << self.bits) as f64;
-        let (by, little) = (self.by as f64 * one, if self.bits > 0 { one / 2.0 } else { 0.0 });
+        let (by, little) = self.numbers();
         /// See `num`.
         const WHOLE: f64 = (3u64 << 51) as f64;
         const LEAST: f64 = WHOLE - 8_388_608.0;
@@ -651,9 +782,8 @@ impl Scale {
     #[inline(always)]
     unsafe fn eights(self, row: &mut [i32]) -> &mut [i32] {
         use std::arch::x86_64::*;
-        let one = 1.0 / (1u64 << self.bits) as f64;
-        let by = _mm256_set1_pd(self.by as f64 * one);
-        let little = _mm256_set1_pd(if self.bits > 0 { one / 2.0 } else { 0.0 });
+        let (by, little) = self.numbers();
+        let (by, little) = (_mm256_set1_pd(by), _mm256_set1_pd(little));
         let (least, most) = (_mm256_set1_pd(-8_388_608.0), _mm256_set1_pd(8_388_607.0));
         // See `num`.
         let whole = _mm256_set1_pd((3u64 << 51) as f64);
@@ -690,6 +820,24 @@ impl Scale {
         }
         rest
     }
+}
+
+/// Four numbers from each of two places.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub unsafe fn two_halves(low: *const i32, high: *const i32) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(_mm_loadu_si128(low.cast())), _mm_loadu_si128(high.cast()))
+}
+
+/// Four columns of four rows, in both halves. With the rows from 4 on in the upper ones they are columns of eight.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub unsafe fn turn_halves(v: [std::arch::x86_64::__m256i; 4]) -> [std::arch::x86_64::__m256i; 4] {
+    use std::arch::x86_64::*;
+    let (a, b) = (_mm256_unpacklo_epi32(v[0], v[1]), _mm256_unpackhi_epi32(v[0], v[1]));
+    let (c, d) = (_mm256_unpacklo_epi32(v[2], v[3]), _mm256_unpackhi_epi32(v[2], v[3]));
+    [_mm256_unpacklo_epi64(a, c), _mm256_unpackhi_epi64(a, c), _mm256_unpacklo_epi64(b, d), _mm256_unpackhi_epi64(b, d)]
 }
 
 /// Eight rows of eight as eight columns.
@@ -770,6 +918,52 @@ fn interleave_pairs(from: &[(&[i32], u32)], bits: u32, to: &mut [i32]) -> usize 
     count
 }
 
+/// `interleave` for four samples at a time of three to eight channels. Gives how many of each channel that made.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn interleave_fours(from: &[(&[i32], u32)], bits: u32, to: &mut [i32]) -> usize {
+    use std::arch::x86_64::*;
+    let channels = from.len();
+    // Eight are written for each sample, of which the next ones overwrite what is too much.
+    let samples = (to.len() / channels).min(to.len().saturating_sub(8 - channels) / channels) / 4 * 4;
+    assert!((3..=8).contains(&channels) && from.iter().all(|f| f.0.len() >= samples));
+    let (least, most) = (_mm256_set1_epi32(-1 << (bits - 1)), _mm256_set1_epi32((1 << (bits - 1)) - 1));
+    let up = _mm256_set1_epi32(32 - bits as i32);
+    let none = [0; 4];
+    let shift = |c: usize| from.get(c).map_or(0, |f| (f.1 & 31) as i32);
+    let mut shifts = [_mm256_setzero_si256(); 4];
+    for (c, to) in shifts.iter_mut().enumerate() {
+        *to = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(_mm_set1_epi32(shift(c))), _mm_set1_epi32(shift(c + 4)));
+    }
+    let shifted = from.iter().any(|f| f.1 > 0);
+    // Where each channel's samples are, and how far to go on from there.
+    let mut at = [(none.as_ptr(), 0); 8];
+    for (at, (from, _)) in at.iter_mut().zip(from) {
+        *at = (from.as_ptr(), 1);
+    }
+    for t in (0..samples).step_by(4) {
+        let mut v = [least; 4];
+        for c in 0..4 {
+            let (low, high) = (at[c], at[c + 4]);
+            v[c] = two_halves(low.0.add(t * low.1), high.0.add(t * high.1));
+            if shifted {
+                v[c] = _mm256_sllv_epi32(v[c], shifts[c]);
+            }
+            v[c] = _mm256_max_epi32(_mm256_min_epi32(v[c], most), least);
+            // Shifts by a constant are quicker.
+            v[c] = match bits {
+                16 => _mm256_slli_epi32::<16>(v[c]),
+                24 => _mm256_slli_epi32::<8>(v[c]),
+                _ => _mm256_sllv_epi32(v[c], up),
+            };
+        }
+        for (k, v) in turn_halves(v).into_iter().enumerate() {
+            _mm256_storeu_si256(to.as_mut_ptr().add((t + k) * channels).cast(), v);
+        }
+    }
+    samples
+}
+
 compiled! {
     /// Put the channels' samples in order, one of each at a time, left-justified. Each is shifted by
     /// its own number of bits first, and clipped to `bits`.
@@ -785,6 +979,11 @@ fn plain_interleave<const FMA: bool>(from: &[(&[i32], u32)], bits: u32, to: &mut
     #[cfg(target_arch = "arm")]
     if neon() {
         at = interleave_pairs(from, bits, to);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if FMA && (3..=8).contains(&channels) {
+        // SAFETY: only true in functions for processors with AVX2.
+        at = unsafe { interleave_fours(from, bits, to) };
     }
     if (3..=8).contains(&channels) {
         // Eight are written at a time, of which the next ones overwrite what is too much.
@@ -810,6 +1009,38 @@ fn plain_interleave<const FMA: bool>(from: &[(&[i32], u32)], bits: u32, to: &mut
     for (c, (from, shift)) in from.iter().enumerate().filter(|_| at < samples) {
         for (to, v) in to[at * channels + c..].iter_mut().step_by(channels).zip(&from[at..]) {
             *to = one(*v, *shift);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flac::made::Lcg;
+
+    /// Any number of channels and samples is put in order as one by one, with nothing written behind the last.
+    #[test]
+    fn channels_in_order_as_one_by_one() {
+        let mut rng = Lcg(1);
+        let mut next = |below: u32| rng.next() % below;
+        for round in 0..2000 {
+            let (channels, samples, bits) = (1 + round % 10, next(40) as usize, [16, 24, 20, 32][next(4) as usize]);
+            let planes: Vec<(Vec<i32>, u32)> = (0..channels)
+                .map(|_| {
+                    let quiet = next(32);
+                    ((0..samples).map(|_| ((next(1 << 31) << 1) as i32) >> quiet).collect(), if round % 3 == 0 { next(9) } else { 0 })
+                })
+                .collect();
+            let from: Vec<(&[i32], u32)> = planes.iter().map(|p| (&p.0[..], p.1)).collect();
+            let most = 1i64 << (bits - 1);
+            let want: Vec<i32> = (0..samples * channels).map(|i| ((from[i % channels].0[i / channels] << from[i % channels].1) as i64).clamp(-most, most - 1) as i32).map(|v| v << (32 - bits)).collect();
+            for most in [0, 1, u8::MAX] {
+                MOST.set(most);
+                let mut to = vec![7; samples * channels];
+                interleave(&from, bits, &mut to);
+                MOST.set(u8::MAX);
+                assert!(to == want, "round {round}: {channels} channels, {samples} samples of {bits} bits, up to {most}");
+            }
         }
     }
 }

@@ -7,7 +7,7 @@
 
 pub(super) mod fast;
 
-use super::vector::L;
+use super::vector::{padded, L};
 use super::{Filter, HighReader, DOWN, ONE, UP};
 use std::mem::offset_of;
 
@@ -57,14 +57,7 @@ extern "C" {
 /// Decodes the first `len` bytes of each of `N` channels.
 pub(super) fn read<const N: usize>(blocks: &mut [HighReader; L], outs: &mut [&mut [u8]; L], len: usize) {
     assert!(outs.iter().all(|o| o.len() >= len * N) && (N == 1 || N == 2));
-    // The blocks' bytes, with zeros after each: they are read past their ends.
-    let mut src = Vec::with_capacity(blocks.iter().map(|b| b.r.src.len() + 8).sum());
-    let places = blocks.each_ref().map(|b| {
-        let start = src.len();
-        src.extend_from_slice(b.r.src);
-        src.extend_from_slice(&[0; 8]);
-        start
-    });
+    let (src, places) = padded(blocks);
     // SAFETY: numbers and null pointers of all zeros are valid.
     let mut w: Box<Work> = unsafe { Box::new_zeroed().assume_init() };
     w.up = [UP; 4];
@@ -80,7 +73,7 @@ pub(super) fn read<const N: usize>(blocks: &mut [HighReader; L], outs: &mut [&mu
         w.coming[l] = b.r.ahead();
         (w.low[l], w.range[l], w.value[l]) = (b.r.low, b.r.range, b.r.value);
         for (f, w) in b.filters.iter().zip(&mut w.filters) {
-            for (i, v) in [f.f1, f.f2, f.f3, f.f4, f.f5, f.slope, f.factor, f.value].into_iter().enumerate() {
+            for (i, v) in f.numbers().into_iter().enumerate() {
                 w[place(i, l)] = v;
             }
         }
@@ -112,8 +105,7 @@ pub(super) fn read<const N: usize>(blocks: &mut [HighReader; L], outs: &mut [&mu
         b.r.at = w.next[l] as usize - from - places[l] + 4 - w.left[l] as usize;
         (b.r.low, b.r.range, b.r.value, b.crc) = (w.low[l], w.range[l], w.value[l], crcs[l]);
         for (f, w) in b.filters.iter_mut().zip(&w.filters) {
-            let [f1, f2, f3, f4, f5, slope, factor, value] = std::array::from_fn(|i| w[place(i, l)]);
-            *f = Filter { f1, f2, f3, f4, f5, slope, factor, value };
+            *f = Filter::of(std::array::from_fn(|i| w[place(i, l)]));
         }
     }
 }

@@ -2,18 +2,32 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::track::Track;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
 const EMPTY_ON_CLOSE: &str = "ui.empty_on_close";
+/// A track's columns but for its id and its place, in the order they are read and written.
+const COLUMNS: &str = "path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s, disc,
+    album_artist, genre, composer, comment, bitrate, size, track_gain, track_peak, album_gain, album_peak";
+
 /// "1" while a window is open.
 const WINDOW_OPEN: &str = "ui.window_open";
+
+/// The highest id of a track.
+const LAST: &str = "SELECT ifnull(max(id), 0) FROM tracks";
 
 pub struct Db {
     conn: Connection,
     /// The highest id of a playlist deleted since the start. SQLite would give it to the next one
     /// made, and tracks still being added to the old one would land there.
     deleted: std::cell::Cell<i64>,
+    /// The highest id a track has had since the start, for the same reason: one that was deleted may still be playing, and what
+    /// plays is known by its id.
+    last: i64,
+}
+
+fn has_playlist(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    conn.prepare("SELECT 1 FROM playlists WHERE id=?1")?.exists([id])
 }
 
 impl Db {
@@ -26,6 +40,8 @@ impl Db {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
+             -- 32 MB at most: with the usual 2 a large playlist's rows and paths are read and written over and over.
+             PRAGMA cache_size=-32768;
              CREATE TABLE IF NOT EXISTS playlists(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS tracks(
                  id INTEGER PRIMARY KEY,
@@ -38,26 +54,31 @@ impl Db {
              CREATE TABLE IF NOT EXISTS art(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, data BLOB NOT NULL);",
         )?;
         // Columns the CREATE above doesn't have: adding one fails harmlessly when it exists.
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN subtrack INTEGER NOT NULL DEFAULT 0", []);
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN start_s REAL NOT NULL DEFAULT 0", []);
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN end_s REAL NOT NULL DEFAULT 0", []);
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN disc TEXT NOT NULL DEFAULT ''", []);
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN album_artist TEXT NOT NULL DEFAULT ''", []);
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN genre TEXT NOT NULL DEFAULT ''", []);
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN composer TEXT NOT NULL DEFAULT ''", []);
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN comment TEXT NOT NULL DEFAULT ''", []);
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN bitrate INTEGER NOT NULL DEFAULT 0", []);
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN size INTEGER NOT NULL DEFAULT 0", []);
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN track_gain TEXT NOT NULL DEFAULT ''", []);
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN track_peak TEXT NOT NULL DEFAULT ''", []);
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN album_gain TEXT NOT NULL DEFAULT ''", []);
-        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN album_peak TEXT NOT NULL DEFAULT ''", []);
+        for column in [
+            "subtrack INTEGER NOT NULL DEFAULT 0",
+            "start_s REAL NOT NULL DEFAULT 0",
+            "end_s REAL NOT NULL DEFAULT 0",
+            "disc TEXT NOT NULL DEFAULT ''",
+            "album_artist TEXT NOT NULL DEFAULT ''",
+            "genre TEXT NOT NULL DEFAULT ''",
+            "composer TEXT NOT NULL DEFAULT ''",
+            "comment TEXT NOT NULL DEFAULT ''",
+            "bitrate INTEGER NOT NULL DEFAULT 0",
+            "size INTEGER NOT NULL DEFAULT 0",
+            "track_gain TEXT NOT NULL DEFAULT ''",
+            "track_peak TEXT NOT NULL DEFAULT ''",
+            "album_gain TEXT NOT NULL DEFAULT ''",
+            "album_peak TEXT NOT NULL DEFAULT ''",
+        ] {
+            let _ = conn.execute(&format!("ALTER TABLE tracks ADD COLUMN {column}"), []);
+        }
         let _ = conn.execute("ALTER TABLE playlists ADD COLUMN clear_on_close INTEGER NOT NULL DEFAULT 0", []);
         // Row order within a playlist (sorting); rows added later go after, by id.
         if conn.execute("ALTER TABLE tracks ADD COLUMN pos INTEGER", []).is_ok() {
             conn.execute("UPDATE tracks SET pos=id", [])?;
         }
-        Ok(Db { conn, deleted: Default::default() })
+        let last = conn.query_row(LAST, [], |r| r.get(0)).unwrap_or(0);
+        Ok(Db { conn, deleted: Default::default(), last })
     }
 
     pub fn playlists(&self) -> Result<Vec<(i64, String)>> {
@@ -114,39 +135,43 @@ impl Db {
     }
 
     fn read_tracks(&self, playlist: i64, mut visit: impl FnMut(Track) -> Result<()>) -> Result<()> {
-        let mut st = self.conn.prepare(
-            "SELECT id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s, disc, album_artist,
-                    genre, composer, comment, bitrate, size, track_gain, track_peak, album_gain, album_peak
-             FROM tracks WHERE playlist_id=?1 ORDER BY pos, id",
-        )?;
+        let mut st = self.conn.prepare(&format!("SELECT id, {COLUMNS} FROM tracks WHERE playlist_id=?1 ORDER BY pos, id"))?;
+        // One text that isn't UTF-8 must not take the playlist with it.
+        let text = |r: &rusqlite::Row, i: usize| -> rusqlite::Result<String> {
+            Ok(match r.get_ref(i)? {
+                rusqlite::types::ValueRef::Text(b) => crate::tags::latin_or_utf8(b),
+                rusqlite::types::ValueRef::Null => String::new(),
+                _ => r.get(i)?,
+            })
+        };
         let rows = st.query_map([playlist], |r| {
             Ok(Track {
                 id: r.get(0)?,
-                path: r.get(1)?,
-                title: r.get(2)?,
-                artist: r.get(3)?,
-                album: r.get(4)?,
-                track_no: r.get(5)?,
-                year: r.get(6)?,
+                path: text(r, 1)?,
+                title: text(r, 2)?,
+                artist: text(r, 3)?,
+                album: text(r, 4)?,
+                track_no: text(r, 5)?,
+                year: text(r, 6)?,
                 duration: r.get(7)?,
-                codec: r.get(8)?,
+                codec: text(r, 8)?,
                 rate: r.get(9)?,
                 bits: r.get(10)?,
                 channels: r.get(11)?,
                 subtrack: r.get(12)?,
                 start: r.get(13)?,
                 end: r.get(14)?,
-                disc: r.get(15)?,
-                album_artist: r.get(16)?,
-                genre: r.get(17)?,
-                composer: r.get(18)?,
-                comment: r.get(19)?,
+                disc: text(r, 15)?,
+                album_artist: text(r, 16)?,
+                genre: text(r, 17)?,
+                composer: text(r, 18)?,
+                comment: text(r, 19)?,
                 bitrate: r.get(20)?,
                 size: r.get::<_, i64>(21)? as u64,
-                track_gain: r.get(22)?,
-                track_peak: r.get(23)?,
-                album_gain: r.get(24)?,
-                album_peak: r.get(25)?,
+                track_gain: text(r, 22)?,
+                track_peak: text(r, 23)?,
+                album_gain: text(r, 24)?,
+                album_peak: text(r, 25)?,
             })
         })?;
         for row in rows {
@@ -160,34 +185,55 @@ impl Db {
         // The right to write from the start: got only after the reading below, it would be refused at once if
         // another connection (`OrderSaver`) wrote in between, however long the time to wait.
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if !tx.prepare("SELECT 1 FROM playlists WHERE id=?1")?.exists([playlist])? {
+        if !has_playlist(&tx, playlist)? {
             anyhow::bail!("the playlist is gone");
         }
+        let mut last;
         {
-            let mut st = tx.prepare(
-                "INSERT INTO tracks(playlist_id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s, disc, album_artist,
-                     genre, composer, comment, bitrate, size, track_gain, track_peak, album_gain, album_peak)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
-            )?;
-            let mut place = tx.prepare("UPDATE tracks SET pos=id WHERE id=?1")?;
+            // Each is the track's place, too.
+            last = tx.query_row(LAST, [], |r| r.get::<_, i64>(0))?.max(self.last);
+            let mut st = tx.prepare(&format!(
+                "INSERT INTO tracks(playlist_id, {COLUMNS}, id, pos)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?27)"
+            ))?;
             for t in tracks.iter_mut() {
+                last = last.checked_add(1).context("no ids left")?;
                 st.execute(params![
                     playlist, t.path, t.title, t.artist, t.album, t.track_no, t.year, t.duration, t.codec, t.rate,
                     t.bits, t.channels, t.subtrack, t.start, t.end, t.disc, t.album_artist,
-                    t.genre, t.composer, t.comment, t.bitrate, t.size as i64, t.track_gain, t.track_peak, t.album_gain, t.album_peak
+                    t.genre, t.composer, t.comment, t.bitrate, t.size as i64, t.track_gain, t.track_peak, t.album_gain, t.album_peak, last
                 ])?;
-                t.id = tx.last_insert_rowid();
-                place.execute([t.id])?;
+                t.id = last;
             }
         }
         tx.commit()?;
+        self.last = last;
         Ok(())
+    }
+
+    /// `add_tracks`, tried once more when it fails. What can't be added then is reported, unless its playlist is gone.
+    pub fn add_or_report(&mut self, playlist: i64, tracks: &mut [Track]) -> bool {
+        if self.add_tracks(playlist, tracks).is_ok() {
+            return true;
+        }
+        if !has_playlist(&self.conn, playlist).unwrap_or(true) {
+            return false;
+        }
+        let Err(e) = self.add_tracks(playlist, tracks) else { return true };
+        if let (Some(first), more) = (tracks.first(), tracks.len().saturating_sub(1)) {
+            let more = if more > 0 { format!(" (and {more} more after it)") } else { String::new() };
+            crate::errlog::report(&first.path, &format!("not added to the playlist{more}: {e:#}"));
+        }
+        false
     }
 
     pub fn remove_tracks(&mut self, ids: &[i64]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
             let mut st = tx.prepare("DELETE FROM tracks WHERE id=?1")?;
+            // In the order in which they lie in the file.
+            let mut ids = ids.to_vec();
+            ids.sort_unstable();
             for id in ids {
                 st.execute([id])?;
             }
@@ -207,32 +253,32 @@ impl Db {
         Ok(())
     }
 
-    /// Files' tags changed: refresh the cached columns of their entries, in one transaction.
+    /// Files were read again: refresh the cached columns of their entries, in one transaction.
     pub fn update_meta_many(&mut self, tracks: &[Track]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
             let mut st = tx.prepare(
                 "UPDATE tracks SET title=?2, artist=?3, album=?4, track_no=?5, year=?6, disc=?8, album_artist=?9,
                  genre=?10, composer=?11, comment=?12, track_gain=?13, track_peak=?14, album_gain=?15, album_peak=?16,
-                 bitrate=?17, size=?18
+                 bitrate=?17, size=?18, duration=?19, codec=?20, rate=?21, bits=?22, channels=?23
                  WHERE path=?1 AND subtrack=?7",
             )?;
             for t in tracks {
                 st.execute(params![t.path, t.title, t.artist, t.album, t.track_no, t.year, t.subtrack, t.disc, t.album_artist,
                     t.genre, t.composer, t.comment, t.track_gain, t.track_peak, t.album_gain, t.album_peak,
-                    t.bitrate, t.size as i64])?;
+                    t.bitrate, t.size as i64, t.duration, t.codec, t.rate, t.bits, t.channels])?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Remembered dialog choices.
     /// The file that a playlist's entry plays.
     pub fn path_of(&self, id: i64) -> Option<String> {
         self.conn.query_row("SELECT path FROM tracks WHERE id=?1", [id], |r| r.get(0)).ok()
     }
 
+    /// Remembered dialog choices.
     pub fn setting(&self, key: &str) -> Option<String> {
         self.conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).ok()
     }
@@ -248,6 +294,7 @@ impl Db {
     pub fn housekeeping(&self) -> Result<String> {
         use std::collections::HashSet;
         use std::path::Path;
+        let parent = |p: &str| Path::new(p).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
         // The folders whose picture a playlist row shows (a Blu-ray folder's sits beside BDMV/).
         let mut dirs: HashSet<String> = HashSet::new();
         let mut st = self.conn.prepare("SELECT DISTINCT path FROM tracks")?;
@@ -255,11 +302,10 @@ impl Db {
             let dir = if crate::bluray::is_folder_disc(&path) {
                 crate::bluray::root(&path)
             } else {
-                Path::new(&path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+                parent(&path)
             };
             dirs.insert(dir);
         }
-        let parent = |p: &str| Path::new(p).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
         let art: Vec<String> = self.conn.prepare("SELECT path FROM art")?.query_map([], |r| r.get(0))?.flatten().collect();
         let stale_art: Vec<&String> = art.iter().filter(|p| !dirs.contains(&parent(p))).collect();
         let picks: Vec<String> = self.conn.prepare("SELECT key FROM settings WHERE key LIKE 'art.%'")?.query_map([], |r| r.get(0))?.flatten().collect();
@@ -360,8 +406,11 @@ impl Db {
     pub fn set_order(&mut self, ids: &[i64]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
-            let mut st = tx.prepare("UPDATE tracks SET pos=?1 WHERE id=?2")?;
-            for (i, id) in ids.iter().enumerate() {
+            let mut st = tx.prepare("UPDATE tracks SET pos=?1 WHERE id=?2 AND pos IS NOT ?1")?;
+            // In the order in which they lie in the file.
+            let mut places: Vec<(i64, usize)> = ids.iter().copied().zip(0..).collect();
+            places.sort_unstable();
+            for (id, i) in places {
                 st.execute(params![i as i64, id])?;
             }
         }
@@ -437,15 +486,118 @@ impl OrderSaver {
     }
 }
 
+/// What a row becomes once its file was read again. `batch` has, by path, what each file that could be opened holds now; a row whose file isn't
+/// there stays as it is, to be read another time.
+pub fn renewed(t: &Track, batch: &std::collections::HashMap<String, Vec<Track>>) -> Option<Track> {
+    let found = batch.get(&t.path)?;
+    // A bitrate of at least 1 marks a row as done, so that it isn't read again at every start.
+    Some(match found.iter().find(|n| n.subtrack == t.subtrack) {
+        Some(new) => Track {
+            id: t.id,
+            start: t.start,
+            end: t.end,
+            duration: if new.duration > 0.0 { new.duration } else { t.duration },
+            bitrate: new.bitrate.max(1),
+            path: t.path.clone(),
+            ..new.clone()
+        },
+        // A cue sheet's track (its audio file read alone is one track): the file's details, its share of the size, and its own titles and times.
+        None => match found.iter().find(|n| n.subtrack == 0) {
+            Some(file) => Track {
+                album_artist: if t.album_artist.is_empty() { file.album_artist.clone() } else { t.album_artist.clone() },
+                genre: file.genre.clone(),
+                composer: file.composer.clone(),
+                comment: file.comment.clone(),
+                album_gain: file.album_gain.clone(),
+                album_peak: file.album_peak.clone(),
+                codec: file.codec.clone(),
+                rate: file.rate,
+                bits: file.bits,
+                channels: file.channels,
+                bitrate: file.bitrate.max(1),
+                size: if file.duration > 0.0 { (file.size as f64 * t.duration / file.duration) as u64 } else { 0 },
+                ..t.clone()
+            },
+            // It holds nothing that can be played.
+            None => Track { bitrate: t.bitrate.max(1), ..t.clone() },
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The place of a database, which is removed when this is dropped, with what SQLite puts beside it.
+    struct Temp(std::path::PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let file = Temp(std::env::temp_dir().join(format!("barfoo-{name}-{}.db", std::process::id())));
+            file.remove();
+            file
+        }
+
+        fn remove(&self) {
+            for end in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{end}", self.0.display()));
+            }
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            self.remove();
+        }
+    }
+
+    /// A file that was replaced by another one: its rows take over the new one's length and format. A text that isn't UTF-8 leaves the
+    /// other rows readable.
+    #[test]
+    fn rows_follow_their_files() {
+        let mut db = Db::open_at(std::path::Path::new(":memory:")).unwrap();
+        let p = db.create_playlist("x").unwrap();
+        let old = Track { path: "a.flac".into(), duration: 100.0, codec: "flac".into(), rate: 44_100, bits: 16, channels: 2, ..Default::default() };
+        db.add_tracks(p, &mut [old.clone(), Track { path: "b.mp3".into(), ..old.clone() }]).unwrap();
+        let new = Track { duration: 250.5, rate: 96_000, bits: 24, channels: 6, codec: "wavpack".into(), size: 1000, ..old.clone() };
+        let batch = std::collections::HashMap::from([(new.path.clone(), vec![new.clone()]), ("empty.flac".to_string(), Vec::new())]);
+        // A cue sheet's track of it keeps its times; one whose file was out of reach stays unread, one without music is done.
+        let cue = Track { subtrack: 3, start: 50.0, end: 75.05, duration: 25.05, title: "Third".into(), id: 9, ..old.clone() };
+        let cue = renewed(&cue, &batch).unwrap();
+        assert_eq!((cue.id, cue.start, cue.end, cue.duration, cue.rate, cue.bits, cue.channels, cue.size), (9, 50.0, 75.05, 25.05, 96_000, 24, 6, 100));
+        assert_eq!((cue.title.as_str(), cue.codec.as_str()), ("Third", "wavpack"));
+        assert!(renewed(&Track { path: "away.flac".into(), ..old.clone() }, &batch).is_none());
+        assert_eq!(renewed(&Track { path: "empty.flac".into(), ..old.clone() }, &batch).unwrap().bitrate, 1);
+        let new = renewed(&old, &batch).unwrap();
+        db.update_meta_many(std::slice::from_ref(&new)).unwrap();
+        let details = |t: &Track| (t.duration, t.codec.clone(), t.rate, t.bits, t.channels);
+        let rows = db.tracks(p).unwrap();
+        assert_eq!(details(&rows[0]), details(&new));
+        assert_eq!(rows[1].duration, 100.0);
+        db.conn.execute("UPDATE tracks SET artist=CAST(x'636166e9' AS TEXT) WHERE path='b.mp3'", []).unwrap();
+        let rows = db.tracks(p).unwrap();
+        assert_eq!((rows.len(), rows[1].artist.as_str()), (2, "caf\u{e9}"));
+        // The id of a row that was deleted isn't given to another, also when it was the highest.
+        let was = rows[1].id;
+        db.clear_playlist(p).unwrap();
+        let mut next = [old.clone(), old.clone()];
+        db.add_tracks(p, &mut next).unwrap();
+        db.remove_tracks(&[next[1].id]).unwrap();
+        db.add_tracks(p, &mut next[..1]).unwrap();
+        assert_eq!(next.map(|t| t.id - was), [3, 2]);
+        // Into a playlist that is gone nothing is added, and nothing is said.
+        let before = crate::errlog::reported_here();
+        assert!(!db.add_or_report(p + 7, &mut [Track::default()]));
+        assert_eq!(crate::errlog::reported_here(), before);
+        db.conn.execute_batch("DROP TABLE tracks").unwrap();
+        assert!(!db.add_or_report(p, &mut [Track::default()]));
+        assert_eq!(crate::errlog::reported_here(), before + 1);
+    }
+
     #[test]
     fn ticked_playlists_are_cleared_when_the_window_closes() {
-        let file = std::env::temp_dir().join(format!("barfoo-clear-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&file);
-        let mut db = Db::open_at(&file).unwrap();
+        let file = Temp::new("clear");
+        let mut db = Db::open_at(&file.0).unwrap();
         let [kept, ticked] = ["x", "y"].map(|n| db.create_playlist(n).unwrap());
         assert!(!db.clears_on_close(kept) && !db.clears_on_close(ticked));
         assert_eq!(db.empties_on_close(), cfg!(windows));
@@ -453,7 +605,7 @@ mod tests {
         db.set_clears_on_close(ticked, true).unwrap();
         // It is kept with the playlist.
         drop(db);
-        db = Db::open_at(&file).unwrap();
+        db = Db::open_at(&file.0).unwrap();
         assert!(!db.clears_on_close(kept) && db.clears_on_close(ticked));
 
         let add = |db: &mut Db, p: i64| {
@@ -485,42 +637,32 @@ mod tests {
         db.set_empties_on_close(true);
         db.window_closes();
         assert_eq!((left(&db), db.setting("ui.resume"), db.playlists().unwrap().len()), ([(0, false), (0, false)], None, 2));
-        drop(db);
-        for end in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
-        }
     }
 
     /// Another program is writing just then: the clearing fails, and what comes after it is still saved.
     #[test]
     fn a_failed_clearing_leaves_nothing_open() {
-        let file = std::env::temp_dir().join(format!("barfoo-clear-busy-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&file);
-        let mut db = Db::open_at(&file).unwrap();
+        let file = Temp::new("clear-busy");
+        let mut db = Db::open_at(&file.0).unwrap();
         let p = db.create_playlist("x").unwrap();
         db.set_clears_on_close(p, true).unwrap();
         db.conn.busy_timeout(std::time::Duration::from_millis(1)).unwrap();
-        let other = Connection::open(&file).unwrap();
+        let other = Connection::open(&file.0).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
         assert!(db.clear_ticked().is_err());
         assert!(db.conn.is_autocommit());
         other.execute_batch("COMMIT").unwrap();
         db.add_tracks(p, &mut [Track { path: "a".into(), ..Default::default() }]).unwrap();
         assert_eq!(db.tracks(p).unwrap().len(), 1);
-        drop((db, other));
-        for end in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
-        }
     }
 
     /// Tracks added while another connection writes wait for it.
     #[test]
     fn adding_waits_for_another_writer() {
-        let file = std::env::temp_dir().join(format!("barfoo-add-busy-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&file);
-        let mut db = Db::open_at(&file).unwrap();
+        let file = Temp::new("add-busy");
+        let mut db = Db::open_at(&file.0).unwrap();
         let p = db.create_playlist("x").unwrap();
-        let other = Db::open_at(&file).unwrap();
+        let other = Db::open_at(&file.0).unwrap();
         other.conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO settings(key, value) VALUES('k', '1');").unwrap();
         let writer = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -530,10 +672,6 @@ mod tests {
         writer.join().unwrap();
         added.unwrap();
         assert_eq!(db.tracks(p).unwrap().len(), 1);
-        drop(db);
-        for end in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
-        }
     }
 
     #[cfg(feature = "gui")]
@@ -567,16 +705,15 @@ mod tests {
 
     #[test]
     fn orders_are_saved_behind() {
-        let file = std::env::temp_dir().join(format!("barfoo-order-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&file);
-        let mut db = Db::open_at(&file).unwrap();
+        let file = Temp::new("order");
+        let mut db = Db::open_at(&file.0).unwrap();
         let p = db.create_playlist("x").unwrap();
         let q = db.create_playlist("y").unwrap();
         let mut a: Vec<Track> = (0..3000).map(|i| Track { path: i.to_string(), ..Default::default() }).collect();
         let mut b = a.clone();
         db.add_tracks(p, &mut a).unwrap();
         db.add_tracks(q, &mut b).unwrap();
-        let f = file.clone();
+        let f = file.0.clone();
         let saver = OrderSaver::with(move || Db::open_at(&f));
         let mut ids: Vec<i64> = a.iter().map(|t| t.id).collect();
         for turn in 0..7 {
@@ -594,9 +731,5 @@ mod tests {
         saver.finish();
         let order = |p| db.tracks(p).unwrap().iter().map(|t| t.id).collect::<Vec<_>>();
         assert_eq!((order(p), order(q)), (ids, back));
-        drop(db);
-        for end in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{end}", file.display()));
-        }
     }
 }

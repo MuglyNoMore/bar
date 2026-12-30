@@ -12,17 +12,11 @@
 use super::fast::*;
 use super::*;
 use crate::flac::neon::*;
-pub use super::neon::{output, wide_matrix, wide_output};
+pub use super::neon::{output, usable, wide_matrix_of, wide_output};
 use super::neon::columns_of_pair;
 
 /// Channels of a substream that the loops take at most: all that Atmos has.
 pub const CHANNELS: usize = ROW;
-
-/// Whether to use what is here. `BARFOO_MLP=plain` forces the portable code, for testing.
-pub fn usable() -> bool {
-    static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *USE.get_or_init(|| std::env::var_os("BARFOO_MLP").is_none_or(|v| v != "plain"))
-}
 
 /// There is only one way.
 pub fn wide() -> bool {
@@ -90,18 +84,12 @@ impl Plan {
         *self = Plan { readings: [None; CHANNELS], a: Default::default(), b: Default::default(), masks: Default::default(), orders: Default::default() };
         for (k, (ch, quantiser)) in s.channels.iter().zip(s.quantiser).enumerate() {
             let low = ch.lsbs - quantiser;
-            // Numbers are stored from the middle of their range.
-            let middle = match (ch.huffman, low) {
-                (0, 0) => 0,
-                (0, _) => 1 << (low - 1),
-                (kind, _) => ((4i64 << low) >> kind) as i32,
-            };
             let most = low + if ch.huffman > 0 { 9 } else { 0 };
             self.readings[k] = Some(Reading {
                 codes: (most <= WHOLE).then(|| codes(ch.huffman, low)),
                 table: bits::table(ch.huffman),
                 low,
-                add: ch.offset.wrapping_sub(middle),
+                add: ch.add(low),
                 quantiser: *quantiser,
             });
             let (pair, side) = (k / 2, k % 2);
@@ -242,8 +230,12 @@ pub unsafe fn read_and_predict(s: Part, which: usize, fast: &mut Fast, bits: &mu
     }
 }
 
-/// `matrix` with `N` terms, not none, and with a bypassed bit or without.
-unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
+/// A matrix with `N` terms, not none, and with a bypassed bit or without, on `rows` rows: `from` are the terms' columns, `to` its
+/// own, and `bits` the bypassed bits. Up to three rows more are written.
+///
+/// # Safety
+/// Room for that in all columns.
+pub unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
     let coeffs: [int32x2_t; N] = std::array::from_fn(|i| vdup_n_s32(m.coeffs[i]));
     let (mask, down, one) = (vdupq_n_s32(mask), vdupq_n_s32(-(m.bit as i32)), vdupq_n_s32(1));
     for row in (0..rows).step_by(4) {
@@ -259,28 +251,6 @@ unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const 
         }
         vst1q_s32(to.add(row), v);
     }
-}
-
-/// Work out a matrix on `rows` rows: `from` are the terms' columns, `to` its own, and `bits` the
-/// bypassed bits. Up to three rows more are written.
-///
-/// # Safety
-/// Room for that in all columns.
-pub unsafe fn matrix(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
-    macro_rules! ways {
-        ($($n:literal)*) => {
-            match (m.terms, m.bit != NO_BIT) {
-                $(($n, false) => matrix_of::<$n, false>(m, from, to, rows, mask, bits),
-                ($n, true) => matrix_of::<$n, true>(m, from, to, rows, mask, bits),)*
-                (_, bit) => {
-                    for row in 0..rows {
-                        *to.add(row) = if bit { *bits.add(row) >> m.bit & 1 } else { 0 };
-                    }
-                }
-            }
-        };
-    }
-    ways!(1 2 3 4 5 6 7 8 9 10)
 }
 
 /// Give `channels` their past from where the loops keep it, or take it from them.

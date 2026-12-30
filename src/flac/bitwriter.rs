@@ -382,6 +382,7 @@ impl BitWriter {
 
 #[cfg(test)]
 mod tests {
+    use super::super::made::Rng;
     use super::*;
 
     /// A bit-at-a-time model of the stream to check the writer against.
@@ -413,35 +414,28 @@ mod tests {
         }
     }
 
-    fn rng(seed: &mut u64) -> u64 {
-        *seed ^= *seed << 13;
-        *seed ^= *seed >> 7;
-        *seed ^= *seed << 17;
-        *seed
-    }
-
     #[test]
     fn raw_writes_match_model() {
-        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut rng = Rng(0x1234_5678_9abc_def1);
         let mut bw = BitWriter::new();
         let mut m = Model::default();
         for _ in 0..20000 {
-            let r = rng(&mut seed);
+            let r = rng.next();
             let n = (r % 33) as u32;
-            let val = (rng(&mut seed) as u32) & if n == 32 { u32::MAX } else { (1u32 << n) - 1 };
+            let val = (rng.next() as u32) & if n == 32 { u32::MAX } else { (1u32 << n) - 1 };
             match r >> 8 & 7 {
                 0 => {
                     assert!(bw.write_raw_uint32(val, n));
                     m.put(u64::from(val), n);
                 }
                 1 => {
-                    let v = rng(&mut seed) as i32;
+                    let v = rng.next() as i32;
                     bw.write_raw_int32(v, n);
                     m.put(u64::from(v as u32) & ((1u64 << n) - 1), n);
                 }
                 2 => {
                     let n64 = (r >> 16) as u32 % 65;
-                    let v = rng(&mut seed) as i64;
+                    let v = rng.next() as i64;
                     assert!(bw.write_raw_int64(v, n64));
                     let masked = if n64 == 64 { v as u64 } else { v as u64 & ((1u64 << n64) - 1) };
                     m.put(masked, n64);
@@ -487,7 +481,7 @@ mod tests {
 
     #[test]
     fn rice_blocks_match_model() {
-        let mut seed = 0x0bad_cafe_dead_beefu64;
+        let mut rng = Rng(0x0bad_cafe_dead_beef);
         for p in 0..31u32 {
             let mut bw = BitWriter::new();
             let mut m = Model::default();
@@ -497,7 +491,7 @@ mod tests {
             m.zeros(lead);
             let mut vals = Vec::new();
             for i in 0..3000 {
-                let r = rng(&mut seed);
+                let r = rng.next();
                 // mostly values near the parameter's scale, with some far larger
                 let spread = if i % 97 == 0 { (p + 9).min(31) } else { (p + 2).min(31) };
                 let mag = (r >> 20) as u32 & ((1u32 << spread) - 1);

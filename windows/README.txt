@@ -14,10 +14,13 @@ somewhere and start barfoo.exe. Keep the other files beside it.
 - For network amps and TVs: Settings > Outputs > Search network.
 
 barfoo's FLAC decoder and encoder are ported from libFLAC: licenses/flac.txt.
-The lossless integer PCM and DSD codec is based on WavPack 5.9.0: licenses/wavpack.txt.
+The WavPack codec is ported from WavPack 5.9.0: licenses/wavpack.txt.
 The MLP and TrueHD decoder is ported from the Rust crates truehd and oamd: licenses/truehd.txt.
-The DTS-HD Master Audio decoder and the DSD filter are under the GNU LGPL 2.1 or later.
-licenses/dts.txt says where their source is.
+The ALAC decoder follows Apple's reference decoder: licenses/alac.txt.
+The DST decoder is ported from libdstdec: licenses/dst.txt.
+The decoders for DTS-HD Master Audio, Monkey's Audio, TAK and WMA Lossless, the DSD filter and the
+writer of HDMI bitstreams are under the GNU LGPL 2.1 or later, and so is the resampler, which is
+ported from libsoxr. licenses/dts.txt and licenses/soxr.txt say where their source is.
 
 Phone app
 ---------

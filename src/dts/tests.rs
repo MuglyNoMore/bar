@@ -1,104 +1,89 @@
-//! Comparisons with FFmpeg's decoder, on real files and on streams made up at random.
+//! Comparisons with FFmpeg's program, on real files and on streams made up at random.
 
 use super::made::*;
 use super::*;
-use ffmpeg_next as ff;
+use crate::alac::tests::ffmpeg::{self, Theirs};
+use crate::demux::{self, Codec, Input, Reader, Want};
 
-/// What FFmpeg makes of one packet: its rate, its channels' ids, and the samples as barfoo gives
-/// them.
-type Theirs = std::result::Result<(u32, Vec<i32>, Vec<i32>), ff::Error>;
-
-/// FFmpeg's samples, with its core decoded exactly even where nothing lossless goes with it.
-pub fn by_ffmpeg(packets: &[Vec<u8>]) -> Vec<Theirs> {
-    ff::init().unwrap();
-    let codec = ff::decoder::find(ff::codec::Id::DTS).expect("FFmpeg's decoder");
-    let mut ctx = ff::codec::context::Context::new_with_codec(codec);
-    unsafe { (*ctx.as_mut_ptr()).flags |= ff::ffi::AV_CODEC_FLAG_BITEXACT as i32 };
-    let mut dec = ctx.decoder().audio().unwrap();
-    let mut frame = ff::frame::Audio::empty();
-    packets
-        .iter()
-        .map(|p| {
-            dec.send_packet(&ff::Packet::copy(p))?;
-            dec.receive_frame(&mut frame)?;
-            let (n, channels) = (frame.samples(), frame.channels() as usize);
-            let mut out = vec![0; n * channels];
-            for c in 0..channels {
-                let plane = unsafe { *(*frame.as_ptr()).extended_data.add(c) };
-                for (i, to) in out[c..].iter_mut().step_by(channels).enumerate() {
-                    *to = match frame.format() {
-                        ff::format::Sample::I32(_) => unsafe { (plane as *const i32).add(i).read() },
-                        ff::format::Sample::I16(_) => (unsafe { (plane as *const i16).add(i).read() } as i32) << 16,
-                        f => panic!("{f:?} from FFmpeg"),
-                    };
-                }
-            }
-            let ids = (0..channels as u32).map(|i| unsafe { ff::ffi::av_channel_layout_channel_from_index(&(*frame.as_ptr()).ch_layout, i) as i32 });
-            Ok((frame.rate(), ids.collect(), out))
-        })
-        .collect()
+/// Compares streams with FFmpeg's, whose core is decoded exactly even where nothing lossless goes with it. How many packets
+/// of each could be decoded, and how many of those were lossless. None without FFmpeg.
+fn compare(streams: &[(String, Vec<Vec<u8>>)]) -> Option<Vec<(usize, usize)>> {
+    let tracks: Vec<_> = streams.iter().map(|(_, packets)| ffmpeg::Track { codec: "A_DTS", private: vec![], rate: 48_000, channels: 2, packets }).collect();
+    let theirs = ffmpeg::packets(&["-flags", "+bitexact"], &tracks)?;
+    Some(streams.iter().zip(theirs).map(|((what, packets), theirs)| same(packets, &theirs, what)).collect())
 }
 
-/// Compare a stream's packets with FFmpeg's. How many could be decoded, and how many of those
-/// were lossless.
-fn compare(packets: &[Vec<u8>], what: &str) -> (usize, usize) {
+fn same(packets: &[Vec<u8>], theirs: &Theirs, what: &str) -> (usize, usize) {
     let (mut good, mut lossless) = (0, 0);
     let mut d = Decoder::new();
-    for (n, (p, theirs)) in packets.iter().zip(by_ffmpeg(packets)).enumerate() {
+    for (n, p) in packets.iter().enumerate() {
         let mut out = Vec::new();
         let mut got = d.decode(p, &mut out);
-        if let (Err(Error::Waiting), Ok((rate, ids, _))) = (got, &theirs) {
+        if let Err(Error::Waiting) = got {
             // Only the core: in FFmpeg's format, as there is no other.
             let mask = d.core.speakers(&Header::read(p).unwrap()).unwrap().iter().fold(0, |m, s| m | 1 << s);
-            d.format = Some(Format { rate: *rate, bits: 24, channels: speaker::channels(mask) });
-            assert_eq!(&d.format().unwrap().chmap(), ids, "{what}, packet {n}: channels");
+            d.format = Some(Format { rate: theirs.rate, bits: 24, channels: speaker::channels(mask) });
             d.reset();
             got = d.decode(p, &mut out);
         }
-        match (got, theirs) {
-            (Ok(g), Ok((rate, ids, samples))) => {
-                let f = d.format().unwrap();
-                assert_eq!((f.rate, f.chmap(), g.samples), (rate, ids, samples.len() / f.channels()), "{what}, packet {n}");
-                if let Some(at) = out.iter().zip(&samples).position(|(a, b)| a != b) {
-                    if std::env::var("BARFOO_DTS_ROUND").is_ok() {
-                        println!("ours {:x?}\ntheirs {:x?}", out[at % f.channels()..].iter().step_by(f.channels()).take(40).collect::<Vec<_>>(), samples[at % f.channels()..].iter().step_by(f.channels()).take(40).collect::<Vec<_>>());
-                    }
-                    let (c, wrong) = (f.channels(), out.iter().zip(&samples).filter(|(a, b)| a != b).count());
-                    panic!("{what}, packet {n}: sample {} of channel {} is {:x} and not {:x}; {wrong} of {} are wrong, sound: {}", at / c, at % c, out[at], samples[at], out.len(), g.sound);
-                }
-                good += 1;
-                lossless += usize::from(g.sound);
+        let (g, samples) = match (got, theirs.packet(n)) {
+            (Ok(g), Some(samples)) => (g, samples),
+            (Err(_), None) => continue,
+            (got, samples) => panic!("{what}, packet {n}: {:?}, but FFmpeg makes {:?} samples", got.map(|g| g.samples), samples.map(<[i32]>::len)),
+        };
+        let f = d.format().unwrap();
+        let c = f.channels();
+        assert_eq!((f.rate, f.chmap(), g.samples * c, out.len()), (theirs.rate, theirs.chmap.clone(), out.len(), samples.len()), "{what}, packet {n}");
+        if let Some(at) = out.iter().zip(samples).position(|(a, b)| a != b) {
+            if std::env::var("BARFOO_DTS_ROUND").is_ok() {
+                println!("ours {:x?}\ntheirs {:x?}", out[at % c..].iter().step_by(c).take(40).collect::<Vec<_>>(), samples[at % c..].iter().step_by(c).take(40).collect::<Vec<_>>());
             }
-            (Err(_), Err(_)) => {}
-            (ours, theirs) => panic!("{what}, packet {n} of {}: {ours:?}, but FFmpeg {:?}", packets.len(), theirs.map(|t| (t.0, t.1, t.2.len()))),
+            let wrong = out.iter().zip(samples).filter(|(a, b)| a != b).count();
+            panic!("{what}, packet {n}: sample {} of channel {} is {:x} and not {:x}; {wrong} of {} are wrong, sound: {}", at / c, at % c, out[at], samples[at], out.len(), g.sound);
         }
+        good += 1;
+        lossless += usize::from(g.sound);
     }
     (good, lossless)
 }
 
 /// The DTS packets of a file.
 pub fn packets(path: &str) -> Vec<Vec<u8>> {
-    ff::init().unwrap();
-    let mut ictx = ff::format::input(path).unwrap();
-    let stream = ictx.streams().find(|s| s.parameters().id() == ff::codec::Id::DTS).expect("a DTS stream").index();
-    let mut all = Vec::new();
-    let mut p = ff::Packet::empty();
-    while p.read(&mut ictx).is_ok() {
-        if p.stream() == stream {
-            all.push(p.data().unwrap().to_vec());
-        }
+    let demux = demux::open_reader(Reader::open(path).unwrap(), path.rsplit('.').next().unwrap(), Want::Audio).unwrap();
+    let stream = demux.info().streams.iter().position(|s| s.params.codec == Some(Codec::Dts)).expect("a DTS stream");
+    let mut input = Input::new(demux, stream);
+    let (mut all, mut p) = (vec![], demux::Packet::default());
+    while input.read(&mut p).unwrap() {
+        all.push(p.data.clone());
     }
     all
 }
 
-/// Files of one's own, whose paths are in `BARFOO_DTS_FILES`, separated by colons.
+/// Files of one's own, whose paths are in `BARFOO_DTS_FILES`, separated as in `PATH`.
 #[test]
 #[ignore = "needs files"]
 fn files_as_ffmpeg() {
-    for path in std::env::var("BARFOO_DTS_FILES").unwrap().split(':') {
-        let packets = packets(path);
-        let (good, lossless) = compare(&packets, path);
-        println!("{path}: {} packets, {good} decoded, {lossless} lossless", packets.len());
+    for path in std::env::split_paths(&std::env::var_os("BARFOO_DTS_FILES").unwrap()) {
+        let path = path.to_str().unwrap();
+        let stream = [(path.to_string(), packets(path))];
+        let (good, lossless) = compare(&stream).expect("FFmpeg")[0];
+        println!("{path}: {} packets, {good} decoded, {lossless} lossless", stream[0].1.len());
+    }
+}
+
+/// Channels whose speakers don't exist are damage, and not a format with nothing in it.
+#[test]
+fn channels_without_a_speaker() {
+    let l = Lossless { core: None, sets: vec![(3 << 28, 3)], rate: 48_000, two_bands: false, pcm_bits: 24, storage_bits: 24, samples: 9, speakers: true, other: false };
+    let mut d = Decoder::new();
+    for packet in lossless_stream(&mut Rng(5), &l, 3) {
+        assert_eq!(d.decode(&packet, &mut Vec::new()), Err(Error::Damaged("channels without a speaker")));
+        assert_eq!(d.format(), None);
+    }
+    for packet in for_a_file(1, 20) {
+        let mut out = Vec::new();
+        assert_eq!(d.decode(&packet, &mut out).map(|g| g.samples), Ok(512));
+        assert_eq!((d.format().unwrap().channels(), out.len()), (8, 8 * 512));
     }
 }
 
@@ -113,6 +98,7 @@ fn round(name: &str, rounds: std::ops::Range<u64>, mut one: impl FnMut(&mut Rng,
 
 #[test]
 fn random_cores_as_ffmpeg() {
+    let mut streams = vec![];
     round("cores", 0..400, |rng, r| {
         let k = Kind::random(rng);
         let packets: Vec<Vec<u8>> = (0..6)
@@ -128,17 +114,19 @@ fn random_cores_as_ffmpeg() {
                 frame
             })
             .collect();
-        assert_eq!(compare(&packets, &format!("round {r}, {k:?}")).0, 6);
+        streams.push((format!("round {r}, {k:?}"), packets));
     });
+    assert!(compare(&streams).is_none_or(|all| all.iter().all(|(good, _)| *good == 6)));
 }
 
 #[test]
 fn random_lossless_as_ffmpeg() {
+    let mut streams = vec![];
     round("lossless", 0..600, |rng, r| {
         let l = Lossless::random(rng);
-        let packets = lossless_stream(rng, &l, 6);
-        assert_eq!(compare(&packets, &format!("round {r}, {l:?}")), (6, 6));
+        streams.push((format!("round {r}, {l:?}"), lossless_stream(rng, &l, 6)));
     });
+    assert!(compare(&streams).is_none_or(|all| all.iter().all(|n| *n == (6, 6))));
 }
 
 thread_local! {

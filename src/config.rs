@@ -2,11 +2,11 @@
 //! ALSA device, the DLNA renderer) are set in the Settings window (right-click > Settings)
 //! and kept in `$XDG_CONFIG_HOME/barfoo/config` (normally `~/.config/barfoo/config`; on Windows
 //! `%APPDATA%\barfoo\config`), one `key = value` per line. Environment variables override them:
-//! BARFOO_LIBRARY, BARFOO_DEVICE, BARFOO_RENDERER, BARFOO_ATMOS. The rest of the settings below are fixed: change them here
-//! and rebuild.
+//! BARFOO_LIBRARY, BARFOO_DEVICE, BARFOO_RENDERER, BARFOO_ATMOS, BARFOO_THREADED, BARFOO_OUTPUT. The rest of the settings
+//! below are fixed: change them here and rebuild.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 /// Output (ALSA) buffer length in milliseconds.
@@ -211,12 +211,33 @@ static SETTINGS: RwLock<Option<Settings>> = RwLock::new(None);
 
 /// The settings as saved (read from the file the first time).
 pub fn settings() -> Settings {
+    kept().unwrap_or_else(|e| {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| crate::errlog::report(&path().to_string_lossy(), &format!("the settings can't be read: {e}")));
+        Settings::default()
+    })
+}
+
+fn kept() -> std::io::Result<Settings> {
     if let Some(s) = SETTINGS.read().unwrap().as_ref() {
-        return s.clone();
+        return Ok(s.clone());
     }
     // Locked while reading, so that an older text can't replace what `save` puts here meanwhile.
     let mut kept = SETTINGS.write().unwrap();
-    kept.get_or_insert_with(|| std::fs::read_to_string(path()).map(|t| Settings::from_text(&t)).unwrap_or_default()).clone()
+    if let Some(s) = kept.as_ref() {
+        return Ok(s.clone());
+    }
+    Ok(kept.insert(read(&path())?).clone())
+}
+
+/// Those in a file; without it, what they are at first.
+fn read(p: &Path) -> std::io::Result<Settings> {
+    match std::fs::read(p) {
+        // A letter in another encoding costs the value it is in, not all of them.
+        Ok(t) => Ok(Settings::from_text(&String::from_utf8_lossy(&t))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Read the settings file again the next time they are asked for (another program, the
@@ -225,18 +246,29 @@ pub fn reload() {
     *SETTINGS.write().unwrap() = None;
 }
 
-/// Save the settings to the file and use them from now on.
-pub fn save(s: &Settings) -> std::io::Result<()> {
-    let p = path();
+/// Change the settings, save them to the file and use them from now on. Where they can't be read nothing is written over them.
+pub fn change(f: impl FnOnce(&mut Settings)) -> std::io::Result<()> {
+    // One at a time: of two each would write what it had read before the other's change.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = kept()?;
+    f(&mut s);
+    put(&path(), &s.to_text())?;
+    *SETTINGS.write().unwrap() = Some(s);
+    Ok(())
+}
+
+/// Write a small file: beside it, and renamed once that is on the disk, so that there is never half of one.
+pub fn put(p: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // Written beside it and renamed, so a failed write never leaves half a file.
     let tmp = p.with_extension("new");
-    std::fs::write(&tmp, s.to_text())?;
-    std::fs::rename(&tmp, &p)?;
-    *SETTINGS.write().unwrap() = Some(s.clone());
-    Ok(())
+    let mut f = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut f, text.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, p)
 }
 
 thread_local! {
@@ -350,12 +382,23 @@ pub fn library() -> Vec<PathBuf> {
         Some(v) => v.split(if cfg!(windows) { ';' } else { ':' }).map(str::to_string).collect(),
         None => settings().library,
     };
-    let dirs: Vec<PathBuf> = given.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(expand).collect();
+    let dirs = folders(&given);
     if dirs.is_empty() {
         vec![music_dir()]
     } else {
         dirs
     }
+}
+
+/// The folders written so, each once: one may be there as `~/x` and in full, or with a separator at its end.
+fn folders(written: &[String]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for d in written.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(expand) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs
 }
 
 /// The login for an SMB share (`smb_login`): (user, password). None: connect as a guest.
@@ -424,6 +467,23 @@ mod tests {
         assert_eq!(Settings::from_text("resample_rate = 12345\nresample_precision = 27\n").resampling, Resampling::default());
         assert_eq!(Settings::from_text("dsd_rate = 12345\n").dsd_rate, 0);
     }
+
+    /// One letter that isn't UTF-8 costs only the value it is in, and a file that can't be read isn't one that isn't there.
+    #[test]
+    fn settings_out_of_reach() {
+        let dir = crate::testing::Folder::new("settings");
+        let p = dir.join("sub/config");
+        assert_eq!(read(&p).unwrap(), Settings::default());
+        put(&p, "device = a\n").unwrap();
+        put(&p, "device = hw:1\nsmb_login = //nas/a | me | pw\n").unwrap();
+        let text = [&std::fs::read(&p).unwrap()[..], b"library = /M\xfcsik\nlibrary = /b\n"].concat();
+        std::fs::write(&p, text).unwrap();
+        let s = read(&p).unwrap();
+        assert_eq!((s.device.as_str(), s.smb_logins.len(), s.library[1].as_str()), ("hw:1", 1, "/b"));
+        assert!(read(&dir).is_err(), "a folder");
+        assert_eq!(std::fs::read_dir(dir.join("sub")).unwrap().count(), 1);
+    }
+
     #[test]
     fn expands_home() {
         let h = home();
@@ -431,5 +491,12 @@ mod tests {
         assert_eq!(expand("~"), h);
         assert_eq!(expand("/srv/x"), PathBuf::from("/srv/x"));
         assert_eq!(expand("~bob/x"), PathBuf::from("~bob/x"));
+    }
+
+    #[test]
+    fn a_folder_is_listed_once() {
+        let full = home().join("Music").to_string_lossy().into_owned();
+        let given = ["~/Music", &full, " /srv/x", "", "/srv/x/", "/srv/x y"].map(String::from);
+        assert_eq!(folders(&given), [home().join("Music"), "/srv/x".into(), "/srv/x y".into()]);
     }
 }

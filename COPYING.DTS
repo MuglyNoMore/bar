@@ -22,6 +22,30 @@ or any later version.
   Copyright (c) 2010, 2020 Anssi Hannula
   Copyright (c) 2010 Carl Eugen Hoyos
 
+The decoder for Monkey's Audio in src/ape.rs and src/ape and the reader of its files in
+src/demux/ape.rs follow FFmpeg 9.1's libavcodec/apedec.c and libavformat/ape.c under the GNU
+Lesser General Public License, version 2.1 or any later version.
+
+  Copyright (c) 2007 Benjamin Zores, based upon libdemac from Dave Chapman
+
+The decoder for TAK in src/tak.rs and src/tak (but src/tak/crc.rs, which is barfoo's own) and
+the reader of its files in src/demux/tak.rs follow FFmpeg 9.1's libavcodec/takdec.c, takdsp.c
+and tak.c and libavformat/takdec.c under the GNU Lesser General Public License, version 2.1 or
+any later version.
+
+  Copyright (c) 2012, 2015 Paul B Mahol
+
+The decoder for WMA Lossless in src/wmal.rs and src/wmal (but src/wmal/tests.rs, which is
+barfoo's own) follows FFmpeg 9.1's libavcodec/wmalosslessdec.c, wma_common.c and
+lossless_audiodsp.c under the GNU Lesser General Public License, version 2.1 or any later
+version.
+
+  Copyright (c) 2007 Baptiste Coudurier, Benjamin Larsson, Ulion
+  Copyright (c) 2007 Benjamin Zores, based upon libdemac from Dave Chapman
+  Copyright (c) 2008 - 2011 Sascha Sommer, Benjamin Larsson
+  Copyright (c) 2011 Andreas Öman
+  Copyright (c) 2011 - 2012 Mashiat Sarker Shakkhar
+
 The rest of barfoo has a licence of its own.
 
 These files come without any warranty. The source code of all of barfoo, from which it can be built with

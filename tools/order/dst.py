@@ -1,5 +1,5 @@
 """DST's bit loop, two bits and half of a channel's sums: src/dst/arm/small.rs."""
-import re, race, sched, source
+import race, sched, source
 from sched import Op
 import os
 SRC = os.path.dirname(os.path.abspath(__file__)) + '/../../src/'

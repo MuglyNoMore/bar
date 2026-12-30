@@ -20,6 +20,9 @@
 //! refill loads eight bytes and counts only the whole bytes that fit), which is harmless because
 //! the next refill writes the same bits to the same places.
 
+#[cfg(target_arch = "x86_64")]
+pub mod two;
+
 /// A bit reader over a byte slice.
 pub struct BitReader<'a> {
     data: &'a [u8],
@@ -75,6 +78,13 @@ impl<'a> BitReader<'a> {
     pub fn bits_to_byte_boundary(&self) -> u32 {
         // `pos * 8` is a multiple of 8, so the position within the byte depends on `avail` only.
         self.avail & 7
+    }
+
+    /// Goes to a bit of the data, counted from its start.
+    #[cfg(target_arch = "x86_64")]
+    fn go_to(&mut self, bit: usize) {
+        (self.pos, self.window, self.avail) = (bit / 8, 0, 0);
+        self.read_bits((bit % 8) as u32);
     }
 
     /// Makes at least 56 bits available.
@@ -407,17 +417,18 @@ fn unfold(folded: u32) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::made::Lcg;
     use super::*;
 
     /// A plain bit writer, most significant bit first.
     #[derive(Default)]
-    struct Bits {
-        bytes: Vec<u8>,
+    pub(super) struct Bits {
+        pub(super) bytes: Vec<u8>,
         used: u32,
     }
 
     impl Bits {
-        fn put(&mut self, value: u64, n: u32) {
+        pub(super) fn put(&mut self, value: u64, n: u32) {
             for i in (0..n).rev() {
                 if self.used == 0 {
                     self.bytes.push(0);
@@ -435,15 +446,6 @@ mod tests {
             }
             self.put(1, 1);
             self.put(u64::from(folded) & ((1u64 << k) - 1), k);
-        }
-    }
-
-    struct Lcg(u64);
-
-    impl Lcg {
-        fn next(&mut self) -> u32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (self.0 >> 33) as u32
         }
     }
 

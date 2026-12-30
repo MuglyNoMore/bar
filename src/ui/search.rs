@@ -6,8 +6,9 @@
 //! path), ignoring case. `field:value` limits a word to one field (artist, title, album,
 //! year, codec, path); a leading '-' excludes a word.
 
+use super::parts::{button_row, label, margins, window};
 use super::{track_of, Ui};
-use crate::track::{fmt_time, matches, Track};
+use crate::track::{fmt_time, Query, Track};
 use gtk::prelude::*;
 use gtk::glib;
 use gtk4 as gtk;
@@ -42,11 +43,10 @@ fn rows_now<'a>(ui: &Ui, playlist: i64, hits: impl Iterator<Item = &'a Hit>) -> 
 }
 
 pub fn open(ui: &Rc<Ui>) {
-    let win = gtk::Window::builder().title("Search").transient_for(&ui.win).default_width(760).default_height(520).build();
+    let win = window(&ui.win, "Search", 760, 520);
+    win.set_modal(false);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    for m in [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end] {
-        m(&root, 12);
-    }
+    margins(&root, 12);
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let entry = gtk::SearchEntry::builder().hexpand(true).placeholder_text("Artist, title, album, year… (artist:name, -exclude)").build();
     let scope = gtk::DropDown::from_strings(&["Current playlist", "All playlists"]);
@@ -59,8 +59,7 @@ pub fn open(ui: &Rc<Ui>) {
     let picked = gtk::SingleSelection::new(Some(lines.clone()));
     let rows = gtk::SignalListItemFactory::new();
     rows.connect_setup(|_, item| {
-        let l = gtk::Label::new(None);
-        l.set_xalign(0.0);
+        let l = label("");
         l.set_ellipsize(gtk::pango::EllipsizeMode::End);
         l.set_margin_top(3);
         l.set_margin_bottom(3);
@@ -77,33 +76,31 @@ pub fn open(ui: &Rc<Ui>) {
     });
     let list = gtk::ListView::new(Some(picked.clone()), Some(rows));
     root.append(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).min_content_height(120).build());
-    let status = gtk::Label::new(Some("Type to search."));
-    status.set_xalign(0.0);
+    let status = label("Type to search.");
     status.add_css_class("dim-label");
     root.append(&status);
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    buttons.set_halign(gtk::Align::End);
-    let select = gtk::Button::with_label("Select in playlist");
+    let (buttons, [select, send, play]) = button_row(["Select in playlist", "Send to new playlist", "Play"]);
     select.set_tooltip_text(Some("Select every match in its playlist, ready for the right-click menu"));
-    let send = gtk::Button::with_label("Send to new playlist");
-    let play = gtk::Button::with_label("Play");
-    play.add_css_class("suggested-action");
     for b in [&select, &send, &play] {
         b.set_sensitive(false);
-        buttons.append(b);
     }
     root.append(&buttons);
     win.set_child(Some(&root));
 
     let hits: Rc<RefCell<Vec<Hit>>> = Rc::default();
+    // What `hits` were found for.
+    let searched: Rc<RefCell<Option<String>>> = Rc::default();
     let refresh = {
         let (ui, entry, scope, list, lines, status, hits, buttons) =
             (ui.clone(), entry.clone(), scope.clone(), list.clone(), lines.clone(), status.clone(), hits.clone(), [select.clone(), send.clone(), play.clone()]);
+        let searched = searched.clone();
         Rc::new(move || {
             let mut shown: Vec<String> = Vec::new();
             let query = entry.text().trim().to_string();
+            searched.replace(Some(query.clone()));
             let mut found = Vec::new();
             if !query.is_empty() {
+                let mut wanted = Query::new(&query);
                 let current = ui.current_tab();
                 let tabs = ui.tabs.borrow();
                 let names: Vec<String> = tabs.iter().map(|t| ui.notebook.tab_label_text(&t.page).map(|s| s.to_string()).unwrap_or_default()).collect();
@@ -114,7 +111,7 @@ pub fn open(ui: &Rc<Ui>) {
                     for row in 0..tab.store.n_items() {
                         let Some(obj) = tab.store.item(row) else { continue };
                         let t = track_of(&obj);
-                        if matches(&t, &query) {
+                        if wanted.fits(&t) {
                             if found.len() < SHOWN {
                                 let mut line = format!("{} — {}", if t.artist.is_empty() { "?" } else { &t.artist }, t.display_title());
                                 if !t.album.is_empty() {
@@ -178,9 +175,12 @@ pub fn open(ui: &Rc<Ui>) {
         list.connect_activate(move |_, row| p(row as usize));
     }
     {
-        let (p, picked) = (play_hit.clone(), picked.clone());
-        // Enter in the search box plays the highlighted result.
-        entry.connect_activate(move |_| {
+        let (p, picked, r) = (play_hit.clone(), picked.clone(), refresh.clone());
+        // Enter in the search box plays the highlighted result. Pressed right after typing it comes before the search for the new text.
+        entry.connect_activate(move |e| {
+            if searched.borrow().as_deref() != Some(e.text().trim()) {
+                r();
+            }
             if picked.selected_item().is_some() {
                 p(picked.selected() as usize);
             }
@@ -215,8 +215,7 @@ pub fn open(ui: &Rc<Ui>) {
                 return;
             }
             let name = format!("Search: {}", entry.text().trim());
-            if let Ok(id) = ui.db.borrow().create_playlist(&name) {
-                ui.add_tab(id, &name);
+            if let Ok(id) = ui.add_playlist(&name) {
                 let _ = ui.scan_tx.send((id, tracks));
             }
             if let Some(page) = ui.tabs.borrow().last().map(|t| t.page.clone()) {

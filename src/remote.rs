@@ -8,7 +8,7 @@ use crate::db::Db;
 use crate::dlna::Device;
 use crate::engine::{Cmd, Event, Gain, Out, PhoneState, PhoneStream, Player};
 use crate::formattest;
-use crate::httpd::{head_line, Quality, MAX_HEADERS};
+use crate::httpd::{head_line, Quality, Until, MAX_HEADERS};
 use crate::profile::{Answer, Options};
 use crate::track::Track;
 use serde_json::{json, Value};
@@ -34,7 +34,8 @@ pub enum Call {
     Remove(i64, Vec<i64>),
     Clear(i64),
     Play(i64, usize),
-    Pause,
+    /// Pause (true) or play on (false); without either, the one that it isn't.
+    Pause(Option<bool>),
     Stop,
     Next,
     Prev,
@@ -57,15 +58,19 @@ pub enum Call {
 pub const SEARCH_SHOWN: usize = 500;
 
 /// Collects search results as the playlists are walked.
-#[derive(Default)]
 pub struct Hits {
+    query: crate::track::Query,
     count: usize,
     hits: Vec<Value>,
 }
 
 impl Hits {
-    pub fn check(&mut self, query: &str, playlist: i64, index: usize, t: &Track) {
-        if crate::track::matches(t, query) {
+    pub fn new(query: &str) -> Self {
+        Hits { query: crate::track::Query::new(query), count: 0, hits: Vec::new() }
+    }
+
+    pub fn check(&mut self, playlist: i64, index: usize, t: &Track) {
+        if self.query.fits(t) {
             self.count += 1;
             if self.hits.len() < SEARCH_SHOWN {
                 self.hits.push(json!({ "playlist": playlist, "index": index, "track": track_json(t) }));
@@ -125,6 +130,11 @@ pub struct Snapshot<'a> {
     pub phone: Option<&'a PhoneStream>,
 }
 
+/// Where the count of changes to the playlists begins: later than any earlier run's, as the app reads them again only when it has changed.
+pub fn first_rev() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_millis() as u64)
+}
+
 pub fn state_json(s: &Snapshot) -> Value {
     let state = match (s.playing, s.paused) {
         (None, _) => "stopped",
@@ -161,10 +171,7 @@ pub fn start() -> Receiver<Request> {
             std::thread::spawn(move || {
                 // Kept alive for as long as we accept connections.
                 let _mdns = (!local).then(|| advertise(port).map_err(|e| eprintln!("barfoo: mDNS advertising failed: {e}")));
-                for conn in listener.incoming().flatten() {
-                    let tx = tx.clone();
-                    std::thread::spawn(move || serve(conn, &tx));
-                }
+                crate::httpd::accept(listener, crate::httpd::MOST_OPEN, move |conn| serve(conn, &tx));
             });
         }
         Err(e) => eprintln!("barfoo: remote control unavailable, port {port}: {e}"),
@@ -184,12 +191,19 @@ fn advertise(port: u16) -> Result<mdns_sd::ServiceDaemon, mdns_sd::Error> {
 /// Largest request body taken; a longer one is answered with 413.
 const MAX_BODY: usize = 1 << 20;
 
+/// How long the app may take over a request's head, and then over its body.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn serve(conn: TcpStream, tx: &Sender<Request>) {
-    let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut rd = BufReader::new(&conn);
+    answer(&conn, tx);
+    crate::httpd::part(&conn);
+}
+
+fn answer(conn: &TcpStream, tx: &Sender<Request>) {
+    let mut rd = BufReader::new(Until { conn, end: Instant::now() + REQUEST_TIMEOUT });
     let reply = |code: &str, out: Value| {
         let out = out.to_string();
-        let mut w = &conn;
+        let mut w = conn;
         // In one write: `write!` straight to the socket sends a packet for each piece.
         let all = format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
         let _ = w.write_all(all.as_bytes());
@@ -232,6 +246,7 @@ fn serve(conn: TcpStream, tx: &Sender<Request>) {
         return reply("413 Content Too Large", json!({ "error": format!("request body over {MAX_BODY} bytes") }));
     }
     let mut body = vec![0u8; len];
+    rd.get_mut().end = Instant::now() + REQUEST_TIMEOUT;
     if rd.read_exact(&mut body).is_err() {
         return;
     }
@@ -241,7 +256,7 @@ fn serve(conn: TcpStream, tx: &Sender<Request>) {
         return match art.map(|file| file.as_str().and_then(crate::art::of_track)) {
             Ok(Some(data)) => {
                 let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/*\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len());
-                let mut w = &conn;
+                let mut w = conn;
                 let _ = w.write_all(head.as_bytes()).and_then(|_| w.write_all(&data));
             }
             Ok(None) => reply("404 Not Found", json!({ "error": "no cover" })),
@@ -277,7 +292,7 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
         ("POST", ["api", "playlists", p, "add"]) => {
             let mut paths = Vec::new();
             for v in body["paths"].as_array().map(Vec::as_slice).unwrap_or_default() {
-                paths.push(allowed(v.as_str().unwrap_or(""))?);
+                paths.push(allowed(v.as_str().unwrap_or(""), &crate::config::library())?);
             }
             if paths.is_empty() {
                 return Err("paths is required".into());
@@ -288,7 +303,8 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
             body["playlist"].as_i64().ok_or("playlist is required")?,
             body["index"].as_u64().unwrap_or(0) as usize,
         ),
-        ("POST", ["api", "pause"]) => Call::Pause,
+        // {"paused": bool}: what is wanted, so that asking twice does no harm; without it, a toggle.
+        ("POST", ["api", "pause"]) => Call::Pause(body["paused"].as_bool()),
         ("POST", ["api", "stop"]) => Call::Stop,
         ("POST", ["api", "next"]) => Call::Next,
         ("POST", ["api", "prev"]) => Call::Prev,
@@ -336,7 +352,7 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
         ("POST", ["api", "search"]) => {
             let q = body["query"].as_str().unwrap_or("").trim().to_string();
             if q.is_empty() {
-                return Ok(Hits::default().json());
+                return Ok(Hits::new("").json());
             }
             Call::Search(q, body["playlist"].as_i64())
         }
@@ -362,7 +378,7 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
             formattest::stop();
             return Ok(json!({}));
         }
-        ("POST", ["api", "browse"]) => return browse(body["path"].as_str().unwrap_or("")),
+        ("POST", ["api", "browse"]) => return browse(body["path"].as_str().unwrap_or(""), &crate::config::library()),
         ("POST", ["api", "dlna", "search"]) => return dlna_search(),
         ("POST", ["api", "dlna", "forget"]) => return dlna_forget(body["id"].as_str().ok_or("id is required")?),
         ("GET", ["api", "iso"]) => return Ok(iso_json()),
@@ -390,21 +406,21 @@ fn ask(call: Call, tx: &Sender<Request>) -> Reply {
 fn dlna_search() -> Reply {
     let found = crate::dlna::devices().map_err(|e| format!("{e:#}"))?;
     let names: Vec<String> = found.iter().map(|r| r.name.clone()).collect();
-    let mut s = crate::config::settings();
-    let new = crate::dlna::merge(&mut s, found);
-    crate::config::save(&s).map_err(|e| format!("can't save the settings: {e}"))?;
+    let mut new = 0;
+    crate::config::change(|s| new = crate::dlna::merge(s, found)).map_err(|e| format!("can't save the settings: {e}"))?;
     Ok(json!({ "found": names, "new": new }))
 }
 
 /// Take a DLNA device off the outputs (until a search finds it again).
 fn dlna_forget(id: &str) -> Reply {
-    let mut s = crate::config::settings();
-    if s.dlna_devices.iter().any(|d| d.id == id && d.name == s.dlna_renderer) {
-        s.dlna_renderer.clear();
-    }
-    s.dlna_devices.retain(|d| d.id != id);
-    s.dlna_names.retain(|(d, _)| d != id);
-    crate::config::save(&s).map_err(|e| format!("can't save the settings: {e}"))?;
+    let forget = |s: &mut crate::config::Settings| {
+        if s.dlna_devices.iter().any(|d| d.id == id && d.name == s.dlna_renderer) {
+            s.dlna_renderer.clear();
+        }
+        s.dlna_devices.retain(|d| d.id != id);
+        s.dlna_names.retain(|(d, _)| d != id);
+    };
+    crate::config::change(forget).map_err(|e| format!("can't save the settings: {e}"))?;
     Ok(json!({}))
 }
 
@@ -442,29 +458,48 @@ fn listed(id: &str) -> Result<Device, String> {
     crate::config::settings().dlna_devices.into_iter().find(|d| d.id == id).ok_or_else(|| "that DLNA device is no longer in barfoo's list".to_string())
 }
 
+/// A path that may lead to another machine, as Windows reads it: it takes both slashes, also mixed. `\\server\share`, and all
+/// with the prefixes `\\?\`, `\\.\` and `\??\`.
+fn network_path(path: &str) -> Option<String> {
+    let path = path.replace('/', "\\");
+    (path.starts_with(r"\\") || path.starts_with(r"\??\")).then_some(path)
+}
+
+/// Does the path have a part that leads up? Windows shares take both slashes.
+fn climbs(path: &str) -> bool {
+    path.split(['/', '\\']).any(|c| c == "..")
+}
+
 /// Resolve a path from the app, refusing anything outside the library folders.
-fn allowed(path: &str) -> Result<PathBuf, String> {
+fn allowed(path: &str, library: &[PathBuf]) -> Result<PathBuf, String> {
+    let outside = || format!("{path} is outside the library");
     if crate::vfs::is_remote(path) {
         // No `..` (the share readers refuse it too), so a prefix check is enough.
         let path = path.trim_end_matches('/');
-        let inside = crate::config::library().iter().any(|r| {
+        let inside = library.iter().any(|r| {
             let r = r.to_string_lossy();
             within(path, r.trim_end_matches('/'))
         });
-        return if inside && !path.split('/').any(|c| c == "..") { Ok(PathBuf::from(path)) } else { Err(format!("{path} is outside the library")) };
+        return if inside && !climbs(path) { Ok(PathBuf::from(path)) } else { Err(outside()) };
     }
     // On Windows, looking at a path on another machine offers it the user's login: only for those
     // the library names.
-    if cfg!(windows) && (path.starts_with("\\\\") || path.starts_with("//")) {
-        let like = |p: &str| p.replace('/', "\\");
-        let named = crate::config::library().iter().any(|r| within(&like(path), like(&r.to_string_lossy()).trim_end_matches('\\')));
-        if !named || path.split(['/', '\\']).any(|c| c == "..") {
-            return Err(format!("{path} is outside the library"));
+    if let Some(path) = network_path(path).filter(|_| cfg!(windows)) {
+        let names = |root: &Path| within(&path, root.to_string_lossy().replace('/', "\\").trim_end_matches('\\'));
+        // A mapped drive has a network path, too.
+        let named = library.iter().any(|r| names(r)) || library.iter().any(|r| r.canonicalize().is_ok_and(|r| names(&crate::vfs::plain(r))));
+        if !named || climbs(&path) {
+            return Err(outside());
         }
     }
     let real = Path::new(path).canonicalize().map_err(|e| format!("{path}: {e}"))?;
-    let inside = crate::config::library().iter().filter_map(|r| r.canonicalize().ok()).any(|r| real.starts_with(r));
-    if inside { Ok(crate::vfs::plain(real)) } else { Err(format!("{path} is outside the library")) }
+    // Built on the folder as the library names it, so that what the app adds has the same path as what the window adds:
+    // canonical ones lead from a mapped drive to the share, and over links.
+    let inside = library.iter().find_map(|root| {
+        let rest = real.strip_prefix(root.canonicalize().ok()?).ok()?.to_path_buf();
+        Some(if rest.as_os_str().is_empty() { root.clone() } else { root.join(rest) })
+    });
+    inside.ok_or_else(outside)
 }
 
 /// A share path that is `root` or inside it, ignoring ASCII case. Compares bytes: the path
@@ -472,11 +507,11 @@ fn allowed(path: &str) -> Result<PathBuf, String> {
 /// panic inside a multi-byte one.
 fn within(path: &str, root: &str) -> bool {
     let (p, r) = (path.as_bytes(), root.as_bytes());
-    p.eq_ignore_ascii_case(r) || (p.len() > r.len() && p[..r.len()].eq_ignore_ascii_case(r) && p[r.len()] == b'/')
+    p.eq_ignore_ascii_case(r) || (p.len() > r.len() && p[..r.len()].eq_ignore_ascii_case(r) && matches!(p[r.len()], b'/' | b'\\'))
 }
 
 /// One folder of the library: sub-folders and audio files. An empty path lists the library roots.
-fn browse(path: &str) -> Reply {
+fn browse(path: &str, library: &[PathBuf]) -> Reply {
     let entry = |p: &Path| json!({ "name": p.file_name().unwrap_or(p.as_os_str()).to_string_lossy(), "path": p.to_string_lossy() });
     if path.is_empty() {
         // A share is listed even when it can't be reached: opening it says why.
@@ -484,10 +519,10 @@ fn browse(path: &str) -> Reply {
             let s = r.to_string_lossy();
             crate::vfs::is_remote(&s) || crate::vfs::is_dir(&s)
         };
-        let roots: Vec<Value> = crate::config::library().iter().filter(|r| shown(r)).map(|r| entry(r)).collect();
+        let roots: Vec<Value> = library.iter().filter(|r| shown(r)).map(|r| entry(r)).collect();
         return Ok(json!({ "path": "", "parent": Value::Null, "dirs": roots, "files": [] }));
     }
-    let dir = allowed(path)?;
+    let dir = allowed(path, library)?;
     let (mut dirs, mut files) = (Vec::new(), Vec::new());
     let d = dir.to_string_lossy();
     for (name, is_dir) in crate::vfs::list(&d).map_err(|e| e.to_string())? {
@@ -502,7 +537,7 @@ fn browse(path: &str) -> Reply {
     files.sort();
     // The parent of a library root is the list of roots.
     let parent = match dir.parent() {
-        Some(p) if allowed(&p.to_string_lossy()).is_ok() => p.to_string_lossy().into_owned(),
+        Some(p) if allowed(&p.to_string_lossy(), library).is_ok() => p.to_string_lossy().into_owned(),
         _ => String::new(),
     };
     Ok(json!({
@@ -587,7 +622,7 @@ pub fn run_headless() -> anyhow::Result<()> {
     player.send(Cmd::ReplayGain(gain));
     let mut h = Headless {
         db, player, loaded: 0, now: None, index: None, position: 0.0, paused: false, info: String::new(), output, device, volume: None,
-        shuffle: false, gain, rev: 1, error: String::new(), phone: None, adding: 0, wake: wake.clone(),
+        shuffle: false, gain, rev: first_rev(), error: String::new(), phone: None, adding: 0, wake: wake.clone(),
     };
     pass_on(start(), &wake, Wake::Call, Some(Wake::NoCalls));
     println!("barfoo: remote control on port {} as \"{}\"", crate::config::REMOTE_PORT, host_name());
@@ -609,9 +644,9 @@ pub fn run_headless() -> anyhow::Result<()> {
                 let _ = req.reply.send(h.handle(req.call));
             }
             Ok(Wake::Scanned(playlist, mut tracks)) => {
-                if h.db.add_tracks(playlist, &mut tracks).is_ok() {
+                if h.db.add_or_report(playlist, &mut tracks) {
                     if h.loaded == playlist {
-                        h.player.queue.lock().unwrap().extend(tracks.into_iter().map(Arc::new));
+                        h.player.add(tracks.into_iter().map(Arc::new).collect());
                     }
                     h.rev += 1;
                 }
@@ -620,9 +655,9 @@ pub fn run_headless() -> anyhow::Result<()> {
             Ok(Wake::NoCalls) => anyhow::bail!("remote control could not start"),
             Err(_) => {}
             Ok(Wake::Player(ev)) => match ev {
-                Event::TrackStarted(idx, info) => {
-                    h.now = h.player.queue.lock().unwrap().get(idx).cloned();
-                    (h.index, h.info, h.position, h.paused) = (Some(idx), info, 0.0, false);
+                Event::TrackStarted(track, info) => {
+                    (h.index, h.info, h.position, h.paused) = (h.player.row(track.id), info, 0.0, false);
+                    h.now = Some(track);
                     h.error.clear();
                 }
                 Event::Position(p) => h.position = p,
@@ -656,6 +691,12 @@ impl Session {
         }
         !same
     }
+}
+
+/// A position in a track of `length` seconds; 0 where that isn't known.
+pub(crate) fn inside(position: f64, length: f64) -> f64 {
+    let p = position.max(0.0);
+    if length > 0.0 { p.min(length) } else { p }
 }
 
 impl Headless {
@@ -696,8 +737,8 @@ impl Headless {
     /// Read the loaded playlist into the queue again after it changed; the track playing
     /// carries on (`Player::requeue`).
     fn reload_queue(&mut self) -> Result<(), String> {
-        let playing = self.now.as_ref().map_or(0, |t| t.id);
-        self.index = self.player.requeue(self.tracks()?, playing);
+        self.player.requeue(self.tracks()?);
+        self.index = self.now.as_ref().and_then(|t| self.player.row(t.id));
         Ok(())
     }
 
@@ -706,10 +747,9 @@ impl Headless {
         let ok = Ok(json!({}));
         match call {
             Call::State => {
-                let track = self.now.clone().or_else(|| self.index.and_then(|i| self.player.queue.lock().unwrap().get(i).cloned()));
                 return Ok(state_json(&Snapshot {
-                    playing: track.as_ref().map(|_| (self.loaded, self.index)),
-                    track: track.as_deref(),
+                    playing: self.now.as_ref().map(|_| (self.loaded, self.index)),
+                    track: self.now.as_deref(),
                     position: self.position,
                     paused: self.paused,
                     info: &self.info,
@@ -767,16 +807,18 @@ impl Headless {
             }
             Call::Play(id, index) => {
                 self.loaded = id;
-                *self.player.queue.lock().unwrap() = self.tracks()?;
+                let tracks = self.tracks()?;
                 self.error.clear();
-                self.player.send(Cmd::Play(index));
+                self.player.play(tracks, index);
+                // Until it starts the one before is shown, which may be in another playlist.
+                self.index = self.now.as_ref().and_then(|t| self.player.row(t.id));
                 return ok;
             }
-            Call::Pause => return { self.player.send(Cmd::TogglePause); ok },
+            Call::Pause(want) => return { self.player.send(want.map_or(Cmd::TogglePause, Cmd::Pause)); ok },
             Call::Stop => return { self.player.send(Cmd::Stop); ok },
             Call::Next => return { self.player.send(Cmd::Next); ok },
             Call::Prev => return { self.player.send(Cmd::Prev); ok },
-            Call::Seek(p) => return { self.player.send(Cmd::Seek(p)); ok },
+            Call::Seek(p) => return { self.player.send(Cmd::Seek(self.playing().0.unwrap_or(0), inside(p, self.now.as_ref().map_or(0.0, |t| t.duration)))); ok },
             Call::Output(o, phone, device) => {
                 let device = device.filter(|id| !id.is_empty()).map(|id| listed(&id)).transpose()?;
                 let moved = device.is_some() && device.as_ref().map(|d| &d.id) != self.device.as_ref().map(|d| &d.id);
@@ -818,13 +860,13 @@ impl Headless {
                 return ok;
             }
             Call::Search(query, only) => {
-                let mut hits = Hits::default();
+                let mut hits = Hits::new(&query);
                 for (id, _) in self.db.playlists().map_err(e)? {
                     if only.is_some_and(|o| o != id) {
                         continue;
                     }
                     for (i, t) in self.db.tracks(id).map_err(e)?.iter().enumerate() {
-                        hits.check(&query, id, i, t);
+                        hits.check(id, i, t);
                     }
                 }
                 return Ok(hits.json());
@@ -850,17 +892,89 @@ mod tests {
         assert!(within("SMB://NAS/Music", "smb://nas/music"));
         assert!(!within("smb://nas/musicals", "smb://nas/music"));
         assert!(!within("smb://nas", "smb://nas/music"));
+        assert!(within(r"\\nas\music\a", r"\\nas\music") && within(r"\\NAS\music", r"\\nas\music"));
+        assert!(!within(r"\\nas\musicals", r"\\nas\music"));
+    }
+
+    /// Whatever way the library names its folder, what is in it is found by the paths that were given out, which begin with that name.
+    #[test]
+    fn folders_open_by_the_names_given_out() {
+        let dir = crate::testing::Folder::new("browse");
+        let real = dir.join("Music");
+        std::fs::create_dir_all(real.join("Album").join("CD 1")).unwrap();
+        std::fs::create_dir_all(dir.join("Musicals")).unwrap();
+        std::fs::write(real.join("Album").join("CD 1").join("1.flac"), b"").unwrap();
+        let mut roots = vec![real.clone()];
+        // A link stands for a mapped drive, whose canonical path is another one, too.
+        let link = dir.join("Link");
+        #[cfg(windows)]
+        let _ = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([&link, &real]).output();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        if link.is_dir() {
+            roots.push(link.clone());
+        }
+        // The same folder as on a share: other machines may not have this one.
+        let shared = PathBuf::from(real.to_string_lossy().replacen(':', "$", 1)).to_string_lossy().into_owned();
+        let shared = PathBuf::from(format!(r"\\localhost\{shared}"));
+        if cfg!(windows) && shared.is_dir() {
+            roots.push(shared);
+        }
+        for root in &roots {
+            let library = [root.clone()];
+            let open = |path: &str| browse(path, &library).unwrap();
+            let first = |v: &Value, what: &str| v[what][0]["path"].as_str().unwrap_or_else(|| panic!("no {what} in {v}")).to_string();
+            let top = first(&open(""), "dirs");
+            let album = open(&first(&open(&top), "dirs"));
+            assert_eq!((album["path"].as_str(), album["parent"].as_str()), (root.join("Album").to_str(), root.to_str()));
+            let cd = open(&first(&album, "dirs"));
+            assert_eq!(first(&cd, "files"), root.join("Album").join("CD 1").join("1.flac").to_string_lossy());
+            assert_eq!(open(&top)["parent"], "");
+            let up = root.join("Album").join("..").join("..").join("Musicals");
+            for outside in [dir.join("Musicals"), dir.to_path_buf(), up, root.with_file_name("Musicals")] {
+                assert!(browse(&outside.to_string_lossy(), &library).unwrap_err().ends_with("is outside the library"));
+            }
+        }
+        if link.is_dir() {
+            let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+        }
+    }
+
+    #[test]
+    fn climbing_out_of_a_share() {
+        for path in ["smb://nas/music/a/../../b", r"smb://nas/music/a\..\..\b", r"smb://nas/music\..\b", ".."] {
+            assert!(climbs(path), "{path}");
+        }
+        for path in ["smb://nas/music/a", "smb://nas/music/..a/b..", r"\\nas\music\...\a", ""] {
+            assert!(!climbs(path), "{path}");
+        }
+    }
+
+    /// Windows offers its login to the machine that a path names: which ones do must be known without looking at them.
+    #[test]
+    fn paths_to_other_machines() {
+        for path in [r"\\h\s", "//h/s", r"\/h/s", r"/\h/s", r"\??\UNC\h\s", r"\\?\UNC\h\s", r"//?/UNC/h/s", r"\\.\UNC\h\s", r"/??/UNC/h/s"] {
+            assert!(network_path(path).is_some(), "{path}");
+        }
+        for path in [r"C:\Music", "Z:/Music", "/home/music", r"\Music", "Music", ""] {
+            assert!(network_path(path).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn seeks_stay_in_the_track() {
+        assert_eq!([(-30.0, 100.0), (5.0, 100.0), (1e9, 100.0), (-1.0, 0.0), (50.0, 0.0)].map(|(p, length)| inside(p, length)), [0.0, 5.0, 100.0, 0.0, 50.0]);
     }
 
     #[test]
     fn search_hits() {
         let t = |artist: &str, title: &str| Track { artist: artist.into(), title: title.into(), ..Default::default() };
-        let mut hits = Hits::default();
+        let mut hits = Hits::new("floyd");
         for (i, tr) in [t("Pink Floyd", "Time"), t("Led Zeppelin", "Time"), t("Pink Floyd", "Money")].iter().enumerate() {
-            hits.check("floyd", 7, i, tr);
+            hits.check(7, i, tr);
         }
         for i in 0..SEARCH_SHOWN + 5 {
-            hits.check("floyd", 8, i, &t("Pink Floyd", "Echoes"));
+            hits.check(8, i, &t("Pink Floyd", "Echoes"));
         }
         let v = hits.json();
         assert_eq!(v["count"], SEARCH_SHOWN + 7);
@@ -882,6 +996,26 @@ mod tests {
         // Sought.
         assert!(s.tell(&(Some(1), false), 9.5, after(60.0)) && s.tell(&(Some(1), false), 100.0, after(61.0)));
         assert!(!s.tell(&(Some(1), false), 101.0, after(62.0)) && s.tell(&(Some(2), false), 101.0, after(62.0)));
+    }
+
+    /// Twice the same pause is asked for as that, not as two toggles.
+    #[test]
+    fn pause_says_what_is_wanted() {
+        let (tx, calls) = channel::<Request>();
+        let player = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for r in calls {
+                let Call::Pause(want) = r.call else { panic!("another call") };
+                seen.push(want);
+                r.reply.send(Ok(json!({}))).unwrap();
+            }
+            seen
+        });
+        for body in [json!({ "paused": true }), json!({ "paused": true }), json!({ "paused": false }), json!({}), Value::Null] {
+            route("POST", "/api/pause", &body, &tx).unwrap();
+        }
+        drop(tx);
+        assert_eq!(player.join().unwrap(), [Some(true), Some(true), Some(false), None, None]);
     }
 
     /// `serve` answering `request` over a socket on 127.0.0.1, with no player behind it.

@@ -28,7 +28,7 @@ pub fn expand(paths: &[PathBuf]) -> Vec<String> {
 fn expand_counted(paths: &[PathBuf], found: &AtomicUsize) -> Vec<String> {
     let mut files = Vec::new();
     let mut named = Vec::new();
-    open_playlists(paths, 0, &mut named);
+    open_playlists(paths, &mut Vec::new(), &mut 0, &mut named);
     for p in &named {
         let s = p.to_string_lossy();
         if crate::vfs::is_remote(&s) {
@@ -42,31 +42,207 @@ fn expand_counted(paths: &[PathBuf], found: &AtomicUsize) -> Vec<String> {
             found.fetch_add(all.len(), Ordering::Relaxed);
             files.extend(all);
         } else if p.is_dir() {
-            for e in walkdir::WalkDir::new(p).follow_links(true).sort_by_file_name().into_iter().flatten() {
-                if e.file_type().is_file() && is_audio(e.path()) {
-                    files.push(e.path().to_string_lossy().into_owned());
-                    found.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            walk(p, found, &mut files);
         } else {
             files.push(p.to_string_lossy().into_owned());
         }
     }
     // An album file covered by a cue sheet is added through the sheet, not also whole.
-    let covered: std::collections::HashSet<PathBuf> = files
-        .iter()
-        .filter(|f| f.to_ascii_lowercase().ends_with(".cue"))
-        .flat_map(|f| crate::cue::referenced_files(f))
-        .collect();
-    files.retain(|f| !covered.contains(Path::new(f)));
+    let covered: std::collections::HashSet<PathBuf> = in_sheets(&files).iter().map(|f| same_file(f)).collect();
+    if !covered.is_empty() {
+        files.retain(|f| !covered.contains(&same_file(Path::new(f))));
+    }
     files
+}
+
+/// The files that cue sheets among these cover. Sheets are read side by side: on a share each takes a few round trips.
+fn in_sheets(files: &[String]) -> Vec<PathBuf> {
+    let sheets: Vec<&String> = files.iter().filter(|f| f.to_ascii_lowercase().ends_with(".cue")).collect();
+    let (next, all) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+    std::thread::scope(|s| {
+        for _ in 0..sheets.len().min(8) {
+            s.spawn(|| {
+                while let Some(f) = sheets.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let found = crate::cue::referenced_files(f);
+                    all.lock().unwrap().extend(found);
+                }
+            });
+        }
+    });
+    all.into_inner().unwrap()
+}
+
+/// A folder that is listed, or what is in it.
+struct Folder {
+    path: PathBuf,
+    /// Without links, the folders in which links were followed to get here.
+    through: Vec<PathBuf>,
+}
+
+enum Item {
+    File(String),
+    /// By its number.
+    Folder(usize),
+}
+
+/// What is left to list, and what was found.
+#[derive(Default)]
+struct Listing {
+    left: Vec<(usize, Folder)>,
+    /// By the folders' numbers.
+    found: Vec<Vec<Item>>,
+    /// Where something couldn't be looked into.
+    failed: Vec<(PathBuf, std::io::Error)>,
+    busy: usize,
+}
+
+/// The music in a folder and all those in it, in the order of the names, onto `files`. Many folders are listed at once: on a share each takes
+/// some round trips.
+fn walk(root: &Path, found: &AtomicUsize, files: &mut Vec<String>) {
+    let all = Mutex::new(Listing { left: vec![(0, Folder { path: root.to_path_buf(), through: Vec::new() })], found: vec![Vec::new()], failed: Vec::new(), busy: 0 });
+    let more = std::sync::Condvar::new();
+    let work = |first: bool| {
+        // Whatever ends this thread, the others don't wait for it.
+        struct Busy<'a>(&'a Mutex<Listing>, &'a std::sync::Condvar);
+        impl Drop for Busy<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).busy -= 1;
+                self.1.notify_all();
+            }
+        }
+        let mut now = all.lock().unwrap();
+        loop {
+            let Some((number, folder)) = now.left.pop() else {
+                if now.busy == 0 {
+                    return;
+                }
+                now = more.wait(now).unwrap();
+                continue;
+            };
+            now.busy += 1;
+            drop(now);
+            let busy = Busy(&all, &more);
+            let mut failed = Vec::new();
+            let listed = list(&folder, &mut failed);
+            let music = listed.iter().filter(|e| e.is_err()).count();
+            found.fetch_add(music, Ordering::Relaxed);
+            let mut lists = all.lock().unwrap();
+            lists.failed.append(&mut failed);
+            let items = listed.into_iter().map(|e| match e {
+                Err(file) => Item::File(file),
+                Ok(folder) => {
+                    let number = lists.found.len();
+                    lists.found.push(Vec::new());
+                    lists.left.push((number, folder));
+                    Item::Folder(number)
+                }
+            });
+            let items = items.collect();
+            lists.found[number] = items;
+            drop(lists);
+            drop(busy);
+            if first {
+                return;
+            }
+            now = all.lock().unwrap();
+        }
+    };
+    work(true);
+    let folders = all.lock().unwrap().left.len();
+    if folders > 0 {
+        // One arm gains nothing by going to and fro.
+        let threads = if crate::readers::start(std::iter::once(&*root.to_string_lossy())) <= 2 { 2 } else { 16 };
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| work(false));
+            }
+        });
+    }
+    let Listing { found: mut lists, failed, .. } = all.into_inner().unwrap_or_else(|e| e.into_inner());
+    failed.iter().for_each(|(at, e)| not_listed(at, e));
+    let mut open = vec![std::mem::take(&mut lists[0]).into_iter()];
+    while let Some(folder) = open.last_mut() {
+        match folder.next() {
+            Some(Item::File(f)) => files.push(f),
+            Some(Item::Folder(n)) => open.push(std::mem::take(&mut lists[n]).into_iter()),
+            None => drop(open.pop()),
+        }
+    }
+}
+
+/// The folders (Ok) and the music (Err) in a folder, by name.
+fn list(folder: &Folder, failed: &mut Vec<(PathBuf, std::io::Error)>) -> Vec<Result<Folder, String>> {
+    let entries = match std::fs::read_dir(&folder.path) {
+        Ok(entries) => entries,
+        Err(e) => {
+            failed.push((folder.path.clone(), e));
+            return Vec::new();
+        }
+    };
+    let mut names: Vec<(std::ffi::OsString, std::io::Result<std::fs::FileType>)> = Vec::new();
+    for e in entries {
+        match e {
+            Ok(e) => names.push((e.file_name(), e.file_type())),
+            Err(e) => {
+                failed.push((folder.path.clone(), e));
+                break;
+            }
+        }
+    }
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::with_capacity(names.len());
+    for (name, kind) in names {
+        let path = folder.path.join(name);
+        let link = kind.as_ref().is_ok_and(|k| k.is_symlink());
+        let kind = if link { std::fs::metadata(&path).map(|m| m.file_type()) } else { kind };
+        match kind {
+            Ok(k) if k.is_dir() => {
+                let mut through = folder.through.clone();
+                if link {
+                    let (Ok(here), Ok(to)) = (folder.path.canonicalize(), path.canonicalize()) else { continue };
+                    through.push(here);
+                    // A link back to a folder above it has nothing more to give.
+                    if through.iter().any(|t| t.starts_with(&to)) {
+                        continue;
+                    }
+                }
+                out.push(Ok(Folder { path, through }));
+            }
+            Ok(k) if k.is_file() && is_audio(&path) && !unfinished(&path) => out.push(Err(path.to_string_lossy().into_owned())),
+            Ok(_) => {}
+            Err(e) => failed.push((path, e)),
+        }
+    }
+    out
+}
+
+/// Is this what a conversion or an edit of tags leaves when barfoo is broken off (`tags::beside`, and the converter's own names)?
+fn unfinished(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| n.to_string_lossy().strip_prefix('.').is_some_and(|n| n.starts_with("barfoo-") || n.contains(".barfoo-")))
+}
+
+/// Tell of a folder, or a link to music, that couldn't be looked into: what is there is missing from the playlist.
+fn not_listed(at: &Path, e: &std::io::Error) {
+    // One that leads nowhere and isn't music is no loss.
+    if e.kind() != std::io::ErrorKind::NotFound || is_audio(at) {
+        crate::errlog::report(&at.to_string_lossy(), &format!("not added: {e}"));
+    }
+}
+
+/// A path to tell whether two name one file: a sheet may write a name in other capitals than its folder has, where
+/// that makes no difference.
+fn same_file(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if cfg!(windows) || crate::vfs::has_scheme(&s, "smb://") { s.to_lowercase().into() } else { p.into() }
 }
 
 /// `paths` with the files that playlist files (.m3u) name in their place, and the disc a tag
 /// XML belongs to in its. Only for a playlist
 /// file added itself: those in an added folder are passed over, as they mostly name the music
 /// beside them, which would then be added twice.
-fn open_playlists(paths: &[PathBuf], depth: usize, out: &mut Vec<PathBuf>) {
+///
+/// `within`: the playlist files that these were named in, one inside the other. `more`: how many of those that others name were opened.
+fn open_playlists(paths: &[PathBuf], within: &mut Vec<PathBuf>, more: &mut usize, out: &mut Vec<PathBuf>) {
     for p in paths {
         let s = p.to_string_lossy();
         if crate::xmllist::is_xml(&s) && !crate::vfs::is_dir(&s) {
@@ -81,21 +257,43 @@ fn open_playlists(paths: &[PathBuf], depth: usize, out: &mut Vec<PathBuf>) {
             out.push(p.clone());
             continue;
         }
-        // One may name another, but not without end (it may name itself).
-        if depth > 4 {
+        // One may name another, but not itself, straight or through others: that would have no end.
+        let this = same_file(p);
+        if within.contains(&this) {
+            continue;
+        }
+        if within.len() > 4 {
             crate::errlog::report(&s, "not added: too many playlist files inside one another");
             continue;
+        }
+        // A few that name each other many times over would be opened without an end.
+        if !within.is_empty() {
+            if *more >= 1000 || out.len() > 1_000_000 {
+                if *more < usize::MAX {
+                    crate::errlog::report(&s, "not added: too many playlist files inside others");
+                }
+                *more = usize::MAX;
+                continue;
+            }
+            *more += 1;
         }
         match crate::m3u::read(&s) {
             Ok(list) => {
                 if let Some(what) = list.problem() {
                     crate::errlog::report(&s, &what);
                 }
-                open_playlists(&list.found, depth + 1, out);
+                within.push(this);
+                open_playlists(&list.found, within, more, out);
+                within.pop();
             }
             Err(e) => crate::errlog::report(&s, &format!("not added: {e:#}")),
         }
     }
+}
+
+/// A file that is often found among music and isn't any: no loss.
+fn stray(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".cue") || crate::track::file_name(path).starts_with("._")
 }
 
 /// How far an add has got, for the status bar.
@@ -204,7 +402,6 @@ fn spawn_with<T: Copy + Send + 'static>(
                         return;
                     }
                     let f = &files[i];
-                    let disc = f.to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(f);
                     let (read, fresh) = match std::panic::catch_unwind(|| probe(f, asking)) {
                         Ok((read, fresh)) => (Ok(read), fresh),
                         Err(p) => (Err(p), true),
@@ -215,9 +412,9 @@ fn spawn_with<T: Copy + Send + 'static>(
                     let tracks = match read {
                         Ok(Ok(r)) => (r.tracks, r.versions),
                         Ok(Err(e)) => {
-                            // A disc image that can't be read (copy protection, damage) is
-                            // reported rather than left out without a word.
-                            if disc {
+                            // What can't be read (damage, copy protection) is reported rather than left out without a word. But a sheet
+                            // often lies beside the tracks that were made of its file, and macOS puts "._" files beside others.
+                            if let Err(e) = crate::vfs::File::open(f).map_err(anyhow::Error::from).and(if stray(f) { Ok(()) } else { Err(e) }) {
                                 crate::errlog::report(f, &format!("not added: {e:#}"));
                             }
                             Default::default()
@@ -238,7 +435,10 @@ fn spawn_with<T: Copy + Send + 'static>(
             let mut pending: Vec<Track> = Vec::new();
             // The choice to repeat for the discs still to come.
             let mut same: Option<Vec<Version>> = None;
-            let mut tuner = crate::readers::Tuner::new();
+            let (mut tuner, mut tuned) = (crate::readers::Tuner::new(), 0);
+            // Files done and those of them read by then, and the readers there were before remembered files took over: those are only looked at,
+            // by all readers there can be.
+            let (mut before, mut readers) = ((0, 0), None);
             while delivered < n {
                 std::thread::sleep(std::time::Duration::from_millis(if n < 50 { 20 } else { 100 }));
                 loop {
@@ -278,8 +478,20 @@ fn spawn_with<T: Copy + Send + 'static>(
                     last_send = std::time::Instant::now();
                 }
                 crate::filecache::flush();
-                if let Some(rate) = tuner.update(p.fresh.load(Ordering::Relaxed), &p.active) {
-                    p.rate.store(rate.to_bits(), Ordering::Relaxed);
+                let now = (p.read.load(Ordering::Relaxed), p.fresh.load(Ordering::Relaxed));
+                if now.1 > before.1 {
+                    if let Some(n) = readers.take() {
+                        p.active.store(n, Ordering::Relaxed);
+                        (tuner, tuned) = (crate::readers::Tuner::new(), now.1);
+                    }
+                } else if now.0 > before.0 && readers.is_none() {
+                    readers = Some(p.active.swap(MAX_READERS, Ordering::Relaxed));
+                }
+                before = now;
+                if readers.is_none() {
+                    if let Some(rate) = tuner.update(now.1 - tuned, &p.active) {
+                        p.rate.store(rate.to_bits(), Ordering::Relaxed);
+                    }
                 }
             }
             if !pending.is_empty() {
@@ -293,6 +505,91 @@ fn spawn_with<T: Copy + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An album isn't added whole beside the tracks of its cue sheet, whatever capitals the sheet names it in.
+    #[cfg(windows)]
+    #[test]
+    fn covered_in_other_capitals() {
+        let d = crate::cue::tests::Folder::new("covered");
+        d.wav("album.wav", 2);
+        d.wav("sub/Album.wav", 2);
+        d.wav("other.wav", 2);
+        let sheet = |name: &str| format!("FILE \"{name}\" WAVE\nTRACK 01 AUDIO\nINDEX 01 0:0:0\n");
+        let cue = d.put("x.cue", sheet("Album.WAV"));
+        let dir = Path::new(&cue).parent().unwrap().to_path_buf();
+        let found = || expand(&[dir.clone()]).iter().map(|f| Path::new(f).strip_prefix(&dir).unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(found(), ["other.wav", r"sub\Album.wav", "x.cue"]);
+        d.put("x.cue", sheet("SUB/album.WAV") + &sheet("Album.wav"));
+        assert_eq!(found(), ["other.wav", "x.cue"]);
+    }
+
+    /// One playlist file that names another a thousand times doesn't open it without an end.
+    #[test]
+    fn playlists_inside_others_have_an_end() {
+        let dir = crate::testing::Folder::new("scan-many");
+        std::fs::write(dir.join("1.mp3"), b"").unwrap();
+        std::fs::write(dir.join("inner.m3u"), "1.mp3\n").unwrap();
+        std::fs::write(dir.join("outer.m3u"), "inner.m3u\n".repeat(1100)).unwrap();
+        let mut out = Vec::new();
+        open_playlists(&[dir.join("outer.m3u")], &mut Vec::new(), &mut 0, &mut out);
+        assert_eq!(out.len(), 1000);
+    }
+
+    /// A file that a cue sheet names in other capitals isn't added a second time, and what can't be listed is reported.
+    #[test]
+    fn sheets_in_other_capitals_and_folders_out_of_reach() {
+        let dir = crate::testing::Folder::new("scan-cue");
+        std::fs::write(dir.join("album.flac"), b"").unwrap();
+        std::fs::write(dir.join("other.flac"), b"").unwrap();
+        // What was broken off isn't music.
+        for name in [".other.barfoo-12-part0.flac", ".barfoo-12-0.tmp.mp3"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let name = if cfg!(windows) { "Album.FLAC" } else { "album.flac" };
+        std::fs::write(dir.join("album.cue"), format!("FILE \"{name}\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n")).unwrap();
+        let names = |v: Vec<String>| v.iter().map(|f| Path::new(f).file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(names(expand(&[dir.to_path_buf()])), ["album.cue", "other.flac"]);
+        let before = crate::errlog::reported_here();
+        for name in ["gone.flac", "gone.txt"] {
+            not_listed(&dir.join(name), &std::fs::read_dir(dir.join(name)).unwrap_err());
+        }
+        assert_eq!(crate::errlog::reported_here(), before + 1);
+        // Where a folder can be closed off, the rest is found all the same.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let closed = dir.join("closed");
+            std::fs::create_dir(&closed).unwrap();
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0)).unwrap();
+            if std::fs::read_dir(&closed).is_err() {
+                assert_eq!(names(expand(&[dir.to_path_buf()])), ["album.cue", "other.flac"]);
+                assert_eq!(crate::errlog::reported_here(), before + 2);
+            }
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    /// Folders listed side by side give their music in the order of one after the other.
+    #[test]
+    fn folders_in_the_order_of_their_names() {
+        let dir = crate::testing::Folder::new("scan-walk");
+        for i in 0..400 {
+            let folder = dir.join(format!("{}/{}{}", i % 7, i % 31, ["", "/b", "/B/c d"][i % 3]));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(format!("{i}.{}", ["flac", "txt", "MP3"][i % 3])), b"").unwrap();
+            std::fs::write(folder.join(".wv"), b"").unwrap();
+        }
+        #[cfg(unix)]
+        for (link, to) in [("0/up", "0"), ("1/there", "2"), ("2/back", "1"), ("3/one.flac", "0/0/0.flac"), ("gone", "nowhere")] {
+            std::os::unix::fs::symlink(dir.join(to), dir.join(link)).unwrap();
+        }
+        let files = |e: walkdir::DirEntry| (e.file_type().is_file() && is_audio(e.path())).then(|| e.path().to_string_lossy().into_owned());
+        let want: Vec<String> = walkdir::WalkDir::new(&dir).follow_links(true).sort_by_file_name().into_iter().filter_map(|e| files(e.ok()?)).collect();
+        let (found, mut got) = (AtomicUsize::new(0), Vec::new());
+        walk(&dir, &found, &mut got);
+        assert!(want.len() > 100 && got == want, "{} of {}", got.len(), want.len());
+        assert_eq!(found.into_inner(), want.len());
+    }
 
     /// A DVD-Video's songs keep their numbers, also where only some have a title of their own.
     #[test]
@@ -320,7 +617,7 @@ mod tests {
 
     #[test]
     fn playlist_files() {
-        let dir = std::env::temp_dir().join(format!("barfoo-scan-m3u-{}", std::process::id()));
+        let dir = crate::testing::Folder::new("scan-m3u");
         std::fs::create_dir_all(dir.join("album")).unwrap();
         for f in ["2.mp3", "1.mp3", "album/a.flac", "album/b.flac"] {
             std::fs::write(dir.join(f), b"").unwrap();
@@ -328,21 +625,20 @@ mod tests {
         // Another playlist, a folder, and itself.
         std::fs::write(dir.join("outer.m3u8"), "2.mp3\ninner.m3u\nalbum\n").unwrap();
         std::fs::write(dir.join("inner.m3u"), "1.mp3\n").unwrap();
-        std::fs::write(dir.join("loop.m3u"), "1.mp3\nloop.m3u\n").unwrap();
+        std::fs::write(dir.join("loop.m3u"), format!("1.mp3\n{}2.mp3\n", "loop.m3u\nround.m3u\n".repeat(50))).unwrap();
+        std::fs::write(dir.join("round.m3u"), "loop.m3u\n").unwrap();
         let names = |p: PathBuf| -> Vec<String> {
             expand(&[p]).iter().map(|f| Path::new(f).file_name().unwrap().to_string_lossy().into_owned()).collect()
         };
         assert_eq!(names(dir.join("outer.m3u8")), ["2.mp3", "1.mp3", "a.flac", "b.flac"]);
-        assert_eq!(names(dir.join("loop.m3u")).len(), 5);
+        assert_eq!(names(dir.join("loop.m3u")), ["1.mp3", "2.mp3"]);
         // In a folder they are passed over.
-        assert_eq!(names(dir.clone()), ["1.mp3", "2.mp3", "a.flac", "b.flac"]);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names(dir.to_path_buf()), ["1.mp3", "2.mp3", "a.flac", "b.flac"]);
     }
 
     #[test]
     fn a_file_that_panics_is_left_out_and_the_add_ends() {
-        let dir = std::env::temp_dir().join(format!("barfoo-scan-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::Folder::new("scan");
         for n in ["1.flac", "2.flac", "3.flac"] {
             std::fs::write(dir.join(n), b"").unwrap();
         }
@@ -353,14 +649,14 @@ mod tests {
             (Ok(crate::filecache::Read { tracks: vec![Track { path: p.into(), ..Default::default() }], versions: Vec::new() }), true)
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        let progress = spawn_with(vec![dir.clone()], (), tx, None, probe);
+        let progress = spawn_with(vec![dir.to_path_buf()], (), tx, None, probe);
         let mut got = Vec::new();
         // The sender goes when the add is over.
         while let Ok((_, tracks)) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
             got.extend(tracks.into_iter().map(|t| t.path));
         }
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(progress.finished.load(Ordering::Relaxed), "the add never ended");
+        assert!(["/a/b.CUE", "/a/._1.flac"].iter().all(|f| stray(f)) && !["/a/1.flac", "/._a/b.wv"].iter().any(|f| stray(f)));
         assert_eq!(got, [dir.join("1.flac"), dir.join("3.flac")].map(|p| p.to_string_lossy().into_owned()));
     }
 }

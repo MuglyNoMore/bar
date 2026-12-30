@@ -41,7 +41,7 @@ barfoo says why.
 
 Discs often hold more than one version of the same programme, such as stereo and 5.1 mixes, or
 MLP and PCM. **Settings > ISO Track Loading** lets you rank formats (for example
-`DSD / 5.1` above `MLP / 24bit / 96kHz / 5.1`). barfoo then adds the best multichannel version
+`DSD / 1bit / 2.82MHz / 5.1` above `MLP / 24bit / 96kHz / 5.1`). barfoo then adds the best multichannel version
 of each disc, and the best stereo version too if you want it.
 
 By default 192 kHz comes first, then 24-bit above 16-bit, with lossy formats last.
@@ -127,8 +127,8 @@ barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
 - foobar2000-style columns: choose them, move them, and sort by clicking a header. An album art
   column and title-formatting strings are included.
 - Search, shuffle playback, and resume where you left off.
-- Tag editing for every common format, with MP3 tags written as ID3v2.4. Tags for DTS, WAV and
-  other files that can't carry them are kept in a sidecar file.
+- Tag editing for every common format, where everything you don't change stays as it is, byte for byte. Tags for
+  DTS, WAV and other files that can't carry them are kept in a sidecar file.
 - **MusicBrainz album tagging**, which also fetches the front cover from the Cover Art Archive
   for folders that don't have one.
 - **ReplayGain 2.0 scanning** (ITU-R BS.1770, gated album gain).
@@ -194,8 +194,8 @@ switch by hand.
 
 ## Building
 
-barfoo needs Rust and the development packages for FFmpeg, ALSA, GTK 4, libbluray and SQLite.
-Install the libsoxr runtime for sample rate changes, including the default DSD playback rate.
+barfoo needs Rust and the development packages for FFmpeg, ALSA, GTK 4, libbluray (1.5 or later) and SQLite.
+Of FFmpeg only libavcodec and libavutil are used.
 
 ```bash
 cargo build --release
@@ -213,13 +213,14 @@ cargo build --release --no-default-features
 ```
 
 barfoo has its own codecs, in Rust with assembly for x86-64 and ARM: FLAC and WavPack (PCM
-and DSD) both ways, and decoders for floating-point WavPack, DST, MLP, TrueHD with Atmos, and DTS-HD Master
-Audio. Barfoo reads DSF, DFF and uncompressed WAV and AIFF directly. It uses Lofty for
-embedded ID3v2 tags and artwork in DSF and DFF files. Its DSD filter
-produces one PCM sample per byte. Barfoo uses libsoxr for sample rate changes. The default 28-bit Very High Quality setting controls
-filter precision independently of the output bit depth. FFmpeg's libraries handle other formats
-and encode MP3 and AAC. Barfoo links [three FFmpeg libraries](FFMPEG.md) directly. FFmpeg itself can load libswresample for Opus. The
-`ffmpeg` program is only used to prepare some test and benchmark files. Online lookups use `curl`.
+and DSD) both ways, and decoders for floating-point WavPack, ALAC, TTA, Monkey's Audio, TAK, WMA Lossless, DST, MLP,
+TrueHD with Atmos, and DTS-HD Master Audio. It also takes every kind of file and disc apart itself, reads and writes
+their tags, and makes the MP3 and M4A files. Its DSD filter produces one PCM sample per byte. Sample rates are changed by
+a port of libsoxr. The default 28-bit Very High Quality setting controls filter precision independently of the output
+bit depth.
+
+[FFmpeg's libavcodec](FFMPEG.md) decodes the lossy formats and encodes MP3 and AAC. The `ffmpeg` program is only used by
+tests and benchmarks, to make files and to compare with what it decodes. Online lookups use `curl`.
 
 ### Windows
 
@@ -227,12 +228,15 @@ It needs Rust (MSVC), Visual Studio's C++ and Clang components, and [vcpkg](http
 with `VCPKG_ROOT` set. In PowerShell:
 
 ```powershell
-windows\setup-deps.ps1   # once, and slow: builds FFmpeg, libbluray and GTK into barfoo\ in the vcpkg folder
+windows\setup-deps.ps1   # once, and slow: builds FFmpeg, libbluray and GTK into barfoo\ in the vcpkg folder, and an ffmpeg for the tests (-NoTests: without)
 windows\build.ps1        # target\release\barfoo.exe, with everything it needs beside it
 windows\package.ps1      # packs it all into dist\barfoo-windows-x64.7z (-Apk adds the Android app)
 ```
 
-Add `-DaemonOnly` to the first two for the build without a window. Online lookups need `curl` beside
+`windows\build-native.ps1` builds for your own processor instead, into `target\native\release`. That program
+may not start on another PC, so don't share it.
+
+Add `-DaemonOnly` to the setup and build scripts for the build without a window. Online lookups need `curl` beside
 `barfoo.exe` or on the `PATH`.
 
 Two outputs play on the PC itself:
@@ -274,7 +278,8 @@ barfoo's SACD support stands on earlier open work:
   (MPEG-4 Audio, Subpart 10, lossless coding of oversampled audio), as distributed with
   [sacd-ripper](https://github.com/sacd-ripper/sacd-ripper) and Maxim V. Anisiutkin's
   foo_input_sacd. The vectorised prediction and the assembly version are barfoo's own; the bit
-  stream handling, filter and probability tables follow libdstdec.
+  stream handling, filter and probability tables follow libdstdec, whose notice is in
+  [`COPYING.DST`](COPYING.DST).
 - **SACD disc layout.** The reading of the master TOC, area TOCs, disc text and audio
   sectors in [`src/sacd.rs`](src/sacd.rs) follows sacd-ripper and foo_input_sacd.
 - **SACD metabase.** Tags for disc images are kept in the XML "SACD metabase" format of
@@ -293,11 +298,19 @@ the crate [oamd](https://github.com/truehdd/oamd) by the same author, under the 
 The DTS-HD Master Audio decoder ([`src/dts`](src/dts/mod.rs)) is a port of the one in the Rust
 crates [karbon-audio](https://crates.io/crates/karbon-audio) and karbon-audio-lgpl by LaRevueGeeK,
 which follows FFmpeg's by foo86. The [DSD filter](src/dsdpcm/filter.rs) uses coefficients from
-FFmpeg's dsd2pcm, based on Sebastian Gesemann's work. Both the DTS decoder and the DSD
-filter are under the GNU LGPL 2.1 or later
-([`COPYING.DTS`](COPYING.DTS)).
+FFmpeg's dsd2pcm, based on Sebastian Gesemann's work. The decoders for [Monkey's Audio](src/ape.rs), [TAK](src/tak.rs)
+and [WMA Lossless](src/wmal.rs) follow FFmpeg's, by Benjamin Zores, by Paul B Mahol, and by Sascha Sommer, Andreas Öman,
+Mashiat Sarker Shakkhar and others, as do the readers of [Monkey's Audio](src/demux/ape.rs) and [TAK files](src/demux/tak.rs) and the [writer of HDMI bursts](src/spdif/burst.rs). All of these are under the GNU
+LGPL 2.1 or later ([`COPYING.DTS`](COPYING.DTS)).
 
-Thanks also to [FFmpeg](https://ffmpeg.org), which does the rest of the decoding,
+The ALAC decoder ([`src/alac.rs`](src/alac.rs)) follows Apple's reference decoder, under the Apache License 2.0
+([`COPYING.alac`](COPYING.alac)).
+
+The resampler ([`src/soxr`](src/soxr.rs)) is a port of the [SoX Resampler Library](https://sourceforge.net/projects/soxr/)
+by Rob Sykes, with fast Fourier transforms of its own. It is under the GNU LGPL 2.1 or later, too
+([`COPYING.soxr`](COPYING.soxr)).
+
+Thanks also to [FFmpeg](https://ffmpeg.org), which decodes the lossy formats,
 [libbluray](https://www.videolan.org/developers/libbluray.html),
 [MusicBrainz](https://musicbrainz.org) and the [Cover Art Archive](https://coverartarchive.org),
 and to foobar2000 and DeaDBeeF, whose design barfoo follows.

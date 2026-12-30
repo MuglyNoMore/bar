@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds the C libraries Player mode needs (libbluray, libsoxr, LAME, Opus, FFmpeg, libsmb2, libnfs) for
-# one Android ABI.
+# Builds the C libraries Player mode needs (libbluray, LAME, Opus, FFmpeg, libsmb2, libnfs) for one
+# Android ABI.
 #
 #   android/native/build-deps.sh arm64-v8a     (phones and tablets)
 #   android/native/build-deps.sh armeabi-v7a   (devices whose Android is 32-bit only)
@@ -20,16 +20,15 @@ SMB2=libsmb2-6.0.0
 NFS=libnfs-libnfs-8.1.0
 BLURAY=libbluray-1.5.0
 UDFREAD=libudfread-1.2.0
-SOXR=soxr-0.1.3-Source
 LAME=lame-4.1
 OPUS=opus-1.6.1
 # What FFmpeg is and is built with: a change rebuilds it, and so does a new LAME. For a new version
 # of one of the others, delete its library in $OUT/lib first.
-# Keep container demuxers and parsers for audio in video files. Network shares
-# arrive through Barfoo's own AVIO callbacks.
+# It has only what barfoo takes from it: the lossy decoders listed in tools/ffmpeg-audio.txt, by configure's names, and the
+# encoders for MP3 and AAC.
 AUDIO=$(tr -d '\r' < "$(dirname "$0")/../../tools/ffmpeg-audio.txt" | paste -sd, -)
 test -n "$AUDIO" || exit 1
-FFMPEG_WITH="$FFMPEG $LAME aac mp4 native-iec61937 $OPUS file $AUDIO"
+FFMPEG_WITH="$FFMPEG $LAME $OPUS codec only $AUDIO"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in
@@ -48,8 +47,7 @@ export PATH
 JOBS=$(nproc)
 
 # libbluray, with libudfread built into it (for ISO images). Static: Meson gives shared
-# libraries versioned names (libbluray.so.3), which an APK can't carry. Only barfoo links it.
-# FFmpeg reads the playlist stream supplied by barfoo.
+# libraries versioned names (libbluray.so.3), which an APK can't carry.
 # No BD-J (Java menus), fonts or XML metadata: barfoo uses none of them.
 if [ ! -e "$OUT/lib/libbluray.a" ]; then
 [ -e "$DEPS/src/$BLURAY/subprojects/libudfread" ] || {
@@ -78,21 +76,6 @@ rm -rf "$BUILD/bluray"
 "$MESON" install -C "$BUILD/bluray" >/dev/null
 fi
 
-# Link libsoxr directly into the engine. Omit OpenMP and the duplicate copy in libswresample.
-# Its CMakeLists predates CMake 3.5, which current CMake refuses without the policy setting.
-if [ ! -e "$OUT/lib/libsoxr.a" ]; then
-rm -rf "$BUILD/soxr"
-mkdir -p "$BUILD/soxr"
-cd "$BUILD/soxr"
-cmake "$DEPS/src/$SOXR" -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-    -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-$API -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-    -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF -DWITH_OPENMP=OFF \
-    -DWITH_LSR_BINDINGS=OFF -DCMAKE_INSTALL_PREFIX="$OUT" >/dev/null
-make -j"$JOBS"
-make install >/dev/null
-fi
-
 # LAME, the MP3 encoder: static, into libavcodec, where barfoo reaches it as FFmpeg's
 # libmp3lame encoder. The library only: no program, and no MP3 decoder of its own. Its
 # assertions name the source files, which without the prefix map would hold this folder's path.
@@ -110,7 +93,7 @@ echo "$LAME" > "$OUT/lib/.lame-version"
 rm -f "$OUT/lib/.ffmpeg-with"
 fi
 
-# FFmpeg's native Opus decoder requires libswresample. Link libopus instead.
+# FFmpeg's own Opus decoder would need libswresample. Link libopus instead.
 # Its assertions name the source files too.
 if [ "$(cat "$OUT/lib/.opus-version" 2>/dev/null)" != "$OPUS" ] || [ ! -f "$OUT/lib/libopus.a" ]; then
 cmake -S "$DEPS/src/$OPUS" -B "$BUILD/$OPUS" -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
@@ -123,9 +106,7 @@ echo "$OPUS" > "$OUT/lib/.opus-version"
 rm -f "$OUT/lib/.ffmpeg-with"
 fi
 
-# FFmpeg: shared libraries, decoders and demuxers, and the little barfoo writes with:
-# MP3 (LAME) and AAC encoders, their MP3 and iPod muxers, and the MP4 remux fallback.
-# Use paths relative to the build folder: FFmpeg keeps its
+# FFmpeg: libavcodec and libavutil, shared. Use paths relative to the build folder: FFmpeg keeps its
 # configure options in the library, and an absolute path would put this folder's in it.
 if [ "$(cat "$OUT/lib/.ffmpeg-with" 2>/dev/null)" != "$FFMPEG_WITH" ]; then
 rm -rf "$BUILD/ffmpeg"
@@ -137,18 +118,15 @@ PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" PKG_CONFIG_PATH= \
     --cc=$CC --cxx=$CC++ --ar=llvm-ar --nm=llvm-nm \
     --ranlib=llvm-ranlib --strip=llvm-strip \
     --enable-shared --disable-static --enable-pic $ASM \
-    --disable-programs --disable-doc --disable-network --disable-protocols \
-    --disable-decoders --enable-decoder="$AUDIO" \
-    --disable-encoders --disable-muxers \
-    --enable-libmp3lame --enable-encoder=libmp3lame --enable-encoder=aac \
-    --enable-muxer=mp3 --enable-muxer=ipod --enable-muxer=mp4 --enable-protocol=file \
-    --disable-hwaccels --disable-indevs --disable-outdevs --disable-filters \
-    --disable-avdevice --disable-avfilter --disable-swscale --disable-swresample --enable-libopus \
-    --disable-libbluray --pkg-config=pkg-config --pkg-config-flags=--static --disable-libsoxr --extra-libs=-lm \
+    --disable-programs --disable-doc --disable-network \
+    --disable-avformat --disable-avfilter --disable-avdevice --disable-swscale --disable-swresample \
+    --disable-everything --enable-decoder="$AUDIO" --enable-encoder=aac,libmp3lame \
+    --enable-libmp3lame --enable-libopus --pkg-config=pkg-config --pkg-config-flags=--static --extra-libs=-lm \
     --extra-cflags=-I../../../$ABI/include --extra-ldflags=-L../../../$ABI/lib \
     --disable-debug
 make -j"$JOBS"
 make install DESTDIR="$OUT"
+rm -f "$OUT"/lib/libavformat.so "$OUT"/lib/libsw*.so
 echo "$FFMPEG_WITH" > "$OUT/lib/.ffmpeg-with"
 fi
 

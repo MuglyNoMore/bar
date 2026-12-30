@@ -1,65 +1,49 @@
-//! DTS-HD Master Audio for the decoder: the packets of a Blu-ray playlist or a file, decoded by
-//! barfoo's own decoder (`dts`). FFmpeg only takes the packets out. Streams without the lossless
-//! part, and those of a kind barfoo doesn't decode, stay with FFmpeg's decoder.
+//! DTS-HD Master Audio for the decoder: the packets of a Blu-ray's clip or a file, decoded by
+//! barfoo's own decoder (`dts`). Streams without the lossless part, and those of a kind barfoo doesn't
+//! decode, are for FFmpeg's.
 
-use crate::decode::{PcmFormat, Resampler};
+use crate::bluray::stream::Run;
+use crate::decode::PcmFormat;
+use crate::demux::{self, Input};
 use crate::dts;
-use crate::mlpsrc::{first_time, remix};
+use crate::fit::{Fit, Kind};
+use crate::mlpsrc::{end_of, trim, with_passed};
+use crate::bluray::units::DTS;
 use anyhow::{bail, Result};
-use ffmpeg_next as ff;
 use std::collections::VecDeque;
 
+#[derive(Default)]
 struct Packet {
     data: Vec<u8>,
-    /// Where it lies, when that is known.
+    /// Where it lies in seconds, when that is known.
     time: Option<f64>,
-    /// The time it came with, in seconds.
-    stamp: Option<f64>,
+    /// It is a disc's next clip's first.
+    joined: bool,
+    /// Where the sound ends in it, if it does.
+    end: Option<f64>,
 }
 
-/// Where another clip of a disc begins that was encoded by itself.
-#[derive(Clone, Copy)]
-struct Join {
-    /// Which clip it is.
-    clip: usize,
-    /// What its times are ahead of the playlist's.
-    start: f64,
-    /// Where its first packet lies, and from where on it is heard.
-    at: f64,
-    from: f64,
-}
-
-/// What a packet was decoded to.
-#[derive(Clone, Debug, PartialEq)]
-struct Kind {
-    rate: u32,
-    bits: u16,
-    chmap: Vec<i32>,
-}
-
-/// Brings what a disc's clip in another format has to the one the track began in.
-struct Converter {
-    from: Kind,
-    weights: Option<Vec<Vec<f64>>>,
-    resampler: Option<Resampler>,
+/// Where the packets come from.
+enum Packets {
+    /// A file's. Nothing after `end` is heard, a time in seconds. `packet` is only for its memory.
+    File { input: Box<Input>, packet: demux::Packet, end: Option<f64> },
+    /// A Blu-ray's, as far as they go on from each other. The clip that the last one was from.
+    Run { run: Box<Run>, clip: Option<usize> },
 }
 
 pub struct Dts {
-    ictx: ff::format::context::Input,
-    stream: usize,
-    tb: f64,
-    /// Of the file, or of the disc's clip being read.
-    start: f64,
-    length: Option<f64>,
-    /// For a Blu-ray playlist, which is sought by libbluray's entry points.
-    bd: Option<Box<crate::bluray::Seeker>>,
+    packets: Packets,
     decoder: dts::Decoder,
     pub fmt: PcmFormat,
     /// Packets read ahead, with their times.
     ahead: VecDeque<Packet>,
+    /// The last one's memory, for the next.
+    packet: Packet,
     /// Lossless audio came since the start or the last seek. Until then packets that can't be
     /// decoded are passed over, and what is lossy isn't damage.
     settled: bool,
+    /// Something was given since then, if only the core's sound.
+    given: bool,
     /// Samples per channel since `base`, a time in seconds. The packets give their own time until
     /// it is settled.
     base: f64,
@@ -68,21 +52,13 @@ pub struct Dts {
     next: f64,
     /// How long the last packet that could be decoded is, in seconds.
     unit: f64,
-    /// The same for the last DTS packet alone.
-    dts_unit: f64,
-    /// What the last packet was decoded to.
+    /// What the last packet was decoded to, and what brings it to `fmt`.
     kind: Option<Kind>,
-    /// A disc: its clips may have PCM where the playlist says DTS.
-    pcm: bool,
-    /// Which of the disc's clips is read, and the last time that came in it.
-    clip: usize,
+    fit: Fit,
+    /// The last packet's time.
     stamp: Option<f64>,
     /// How much that can't be decoded was passed over since the last `go`, in seconds.
     passed: f64,
-    join: Option<Join>,
-    /// What is before this isn't heard: a clip may have sound from before its beginning.
-    from: f64,
-    converter: Option<Converter>,
     /// The packet last read, interleaved and left-justified, and where it starts.
     pub data: Vec<i32>,
     at: f64,
@@ -91,201 +67,144 @@ pub struct Dts {
 
 /// How many packets may come before the first lossless one, which has the format.
 const SEARCH: usize = 64;
-/// How many packets are read after a seek to learn its time.
-const AHEAD: usize = 32;
+/// What the parts beside the core begin with.
+const EXTENSION: [u8; 4] = [0x64, 0x58, 0x20, 0x25];
 /// Seconds decoded before the place sought. The core's bands are predicted from their past, which
 /// is right again after a few packets.
-const PREROLL: f64 = 0.5;
-
-/// Times on discs are whole numbers of 1/90000 s. What differs by more is another time.
-const TICKS: f64 = 3.0 / 90_000.0;
-/// How far from a junction the clips' sound may end and begin, in seconds.
-const NEAR: f64 = 0.25;
-
-/// A Blu-ray's PCM packet: what it holds, and its samples, a frame's channels in the order they are
-/// stored in. With an odd number of channels a silent one follows. None if it isn't one.
-fn lpcm(packet: &[u8]) -> Option<(Kind, &'static [usize], &[u8])> {
-    let (head, samples) = packet.split_at_checked(4)?;
-    if u16::from_be_bytes([head[0], head[1]]) as usize != samples.len() || samples.is_empty() {
-        return None;
-    }
-    // FFmpeg's ids in the output's order, and which of them each stored channel is.
-    let (chmap, order): (&[i32], &'static [usize]) = match head[2] >> 4 {
-        1 => (&[2], &[0]),
-        3 => (&[0, 1], &[0, 1]),
-        4 => (&[0, 1, 2], &[0, 1, 2]),
-        5 => (&[0, 1, 8], &[0, 1, 2]),
-        6 => (&[0, 1, 2, 8], &[0, 1, 2, 3]),
-        7 => (&[0, 1, 9, 10], &[0, 1, 2, 3]),
-        8 => (&[0, 1, 2, 9, 10], &[0, 1, 2, 3, 4]),
-        9 => (&[0, 1, 2, 3, 9, 10], &[0, 1, 2, 4, 5, 3]),
-        10 => (&[0, 1, 2, 4, 5, 9, 10], &[0, 1, 2, 5, 3, 4, 6]),
-        11 => (&[0, 1, 2, 3, 4, 5, 9, 10], &[0, 1, 2, 6, 4, 5, 7, 3]),
-        _ => return None,
-    };
-    let rate = match head[2] & 15 {
-        1 => 48_000,
-        4 => 96_000,
-        5 => 192_000,
-        _ => return None,
-    };
-    let bits = match head[3] >> 6 {
-        1 => 16,
-        2 => 20,
-        3 => 24,
-        _ => return None,
-    };
-    let frame = chmap.len().next_multiple_of(2) * if bits == 16 { 2 } else { 3 };
-    (samples.len() % frame == 0).then(|| (Kind { rate, bits, chmap: chmap.to_vec() }, order, samples))
-}
-
-/// Is a Blu-ray's packet PCM, whatever its playlist says?
-pub fn is_lpcm(packet: &[u8]) -> bool {
-    lpcm(packet).is_some()
-}
-
-/// Add such a packet's samples to `out`, left-justified. Says how many there are of each channel.
-fn unpack(kind: &Kind, order: &[usize], samples: &[u8], out: &mut Vec<i32>) -> usize {
-    let (ch, width) = (kind.chmap.len(), if kind.bits == 16 { 2 } else { 3 });
-    let frames = samples.chunks_exact(ch.next_multiple_of(2) * width);
-    let (count, start) = (frames.len(), out.len());
-    out.resize(start + count * ch, 0);
-    for (to, from) in out[start..].chunks_exact_mut(ch).zip(frames) {
-        for (&c, v) in order.iter().zip(from.chunks_exact(width)) {
-            to[c] = i32::from_be_bytes([v[0], v[1], if width == 3 { v[2] } else { 0 }, 0]);
-        }
-    }
-    count
-}
-
-/// Where the packet after one that ends at `end` begins another of the `clips` than `clip`, encoded by
-/// itself. Its `stamp` tells: it doesn't go on where the clip with `start` is, or that is over.
-fn join(clips: &[crate::bluray::Clip], clip: usize, start: f64, end: f64, stamp: f64) -> Option<Join> {
-    let goes_on = (stamp - start - end).abs() <= TICKS;
-    clips.iter().enumerate().skip(clip + 1).filter(|(_, c)| (c.start - end).abs() < NEAR).find_map(|(clip, c)| {
-        let its = c.in_time - c.start;
-        let at = stamp - its;
-        let same = (its - start).abs() <= TICKS;
-        // Of the clip that is read, the last packets, or some after a gap.
-        let not_yet = goes_on && end < c.start - TICKS || same && at > end && at < c.start - TICKS;
-        let new = !not_yet && !(goes_on && same);
-        (new && (at - end).abs() < NEAR).then_some(Join { clip, start: its, at, from: c.start.max(at) })
-    })
-}
-
-/// Is the stream DTS with the lossless part?
-pub fn is_lossless(ictx: &ff::format::context::Input, stream: usize) -> bool {
-    use ff::ffi::{AV_PROFILE_DTS_HD_MA, AV_PROFILE_DTS_HD_MA_X, AV_PROFILE_DTS_HD_MA_X_IMAX};
-    ictx.stream(stream).is_some_and(|s| {
-        let p = s.parameters();
-        let profile = unsafe { (*p.as_ptr()).profile } as i64;
-        p.id() == ff::codec::Id::DTS && [AV_PROFILE_DTS_HD_MA as i64, AV_PROFILE_DTS_HD_MA_X as i64, AV_PROFILE_DTS_HD_MA_X_IMAX as i64].contains(&profile)
-    })
-}
+pub const PREROLL: f64 = 0.5;
 
 impl Dts {
-    /// The `stream` of a file FFmpeg opened; `length` in seconds when it is known. None when it
-    /// is one for FFmpeg.
-    pub fn contained(ictx: ff::format::context::Input, stream: usize, length: Option<f64>) -> Result<Option<Self>> {
-        let Some(st) = ictx.stream(stream) else { bail!("no such stream") };
-        let tb = f64::from(st.time_base());
-        let start = crate::decode::start_of(&st);
-        Self::new(ictx, stream, tb, start, length, None, 0.0)
+    /// The DTS that `input` was opened for. It comes back, at its beginning, when it has no lossless part that can be decoded: it is
+    /// one for libavcodec then.
+    pub fn file(input: Input) -> Result<std::result::Result<Self, Input>> {
+        let p = &input.stream().params;
+        if p.codec != Some(demux::Codec::Dts) || p.dts != demux::Dts::Lossless {
+            return Ok(Err(input));
+        }
+        let end = end_of(&input);
+        let mut s = Self::new(Packets::File { input: Box::new(input), packet: Default::default(), end });
+        // The packets before the first lossless one are to come in its format too.
+        while s.kind.is_none() && s.ahead.len() < SEARCH {
+            let mut packet = Packet::default();
+            if !s.take(&mut packet)? {
+                break;
+            }
+            let got = s.decode(&packet.data);
+            s.ahead.push_back(packet);
+            if matches!(got, Err(dts::Error::Unsupported(_))) {
+                s.kind = None;
+                break;
+            }
+        }
+        if s.kind.is_none() {
+            let Packets::File { mut input, .. } = s.packets else { unreachable!() };
+            input.seek(0.0)?;
+            // It is found again.
+            input.damage();
+            return Ok(Err(*input));
+        }
+        s.decoder.reset();
+        s.ready().map(Ok).ok_or_else(|| anyhow::anyhow!("no lossless DTS"))
     }
 
-    /// The `stream` of a Blu-ray playlist, opened at its beginning. It is delivered in the format it
-    /// has at `from` seconds, as a playlist's clips may differ.
-    pub fn bluray(ictx: ff::format::context::Input, stream: usize, seeker: Box<crate::bluray::Seeker>, from: f64) -> Result<Option<Self>> {
-        let Some(st) = ictx.stream(stream) else { bail!("no such stream") };
-        let (tb, start) = (f64::from(st.time_base()), seeker.title.offset_at(0.0));
-        Self::new(ictx, stream, tb, start, None, Some(seeker), from)
+    /// What goes on from one packet to the next on a Blu-ray. It comes back, as it was, when it is for FFmpeg.
+    pub fn run(mut run: Run) -> Result<std::result::Result<Self, Run>> {
+        let mut units = Vec::new();
+        let mut trial = Self::new(Packets::Run { run: Box::default(), clip: None });
+        while trial.kind.is_none() && units.len() < SEARCH {
+            let unit = match run.next() {
+                Ok(Some(unit)) => unit,
+                Ok(None) => break,
+                Err(e) => {
+                    // After the units before it.
+                    run.fail(e);
+                    break;
+                }
+            };
+            // Of these there may be none with the lossless part at all.
+            let plain = unit.coding == DTS && !unit.data.windows(4).any(|w| w == EXTENSION);
+            let got = trial.decode(&unit.data);
+            units.push(unit);
+            if plain || matches!(got, Err(dts::Error::Unsupported(_))) {
+                break;
+            }
+            trial.data.clear();
+        }
+        run.back(units.into_iter());
+        trial.decoder.reset();
+        Ok(match trial.ready() {
+            Some(s) => Ok(Dts { packets: Packets::Run { run: Box::new(run), clip: None }, ..s }),
+            None => Err(run),
+        })
     }
 
-    fn new(ictx: ff::format::context::Input, stream: usize, tb: f64, start: f64, length: Option<f64>, bd: Option<Box<crate::bluray::Seeker>>, from: f64) -> Result<Option<Self>> {
-        let pcm = bd.is_some();
-        let mut s = Dts {
-            ictx,
-            stream,
-            tb,
-            start,
-            length,
-            bd,
+    /// The Blu-ray's stream, which is taken from here for what comes after.
+    pub fn blu_ray(&mut self) -> &mut Run {
+        if !matches!(self.packets, Packets::Run { .. }) {
+            self.packets = Packets::Run { run: Box::default(), clip: None };
+        }
+        let Packets::Run { run, .. } = &mut self.packets else { unreachable!() };
+        run
+    }
+
+    fn new(packets: Packets) -> Self {
+        Dts {
+            packets,
             decoder: dts::Decoder::new(),
             fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: None },
             ahead: VecDeque::new(),
+            packet: Packet::default(),
             settled: false,
+            given: false,
             base: 0.0,
             count: 0,
             next: 0.0,
             unit: 0.0,
-            dts_unit: 0.0,
             kind: None,
-            pcm,
-            clip: 0,
+            fit: Fit::default(),
             stamp: None,
             passed: 0.0,
-            join: None,
-            from: 0.0,
-            converter: None,
             data: Vec::new(),
             at: 0.0,
             damage: Vec::new(),
-        };
-        // The packets before the first lossless one are to come in its format too. Where nothing can be
-        // decoded at `from`, the beginning tells.
-        let sought = from > 0.0;
-        for from in [sought.then_some(from), None] {
-            match from {
-                Some(from) => s.go(from)?,
-                None if sought => s.go(0.0)?,
-                None => {}
-            }
-            while s.kind.is_none() && s.ahead.len() < SEARCH {
-                let Some(packet) = s.take()? else { break };
-                let got = s.decode(&packet.data);
-                s.ahead.push_back(packet);
-                if matches!(got, Err(dts::Error::Unsupported(_))) {
-                    return Ok(None);
-                }
-            }
-            if s.kind.is_some() {
-                break;
-            }
         }
-        let Some(k) = s.kind.clone() else { return Ok(None) };
-        s.fmt = PcmFormat { rate: k.rate, channels: k.chmap.len() as u16, bits: k.bits as u8, chmap: k.chmap, spdif: None };
-        s.decoder.reset();
-        Ok(Some(s))
     }
 
-    /// The next packet from the file, and its time when it has one.
-    fn take(&mut self) -> Result<Option<Packet>> {
-        let mut pkt = ff::Packet::empty();
-        loop {
-            match pkt.read(&mut self.ictx) {
-                Ok(()) if pkt.stream() == self.stream => {
-                    let stamp = pkt.pts().map(|t| t as f64 * self.tb);
-                    return Ok(Some(Packet { data: pkt.data().unwrap_or_default().to_vec(), time: stamp.map(|t| t - self.start), stamp }));
+    /// Everything is delivered in the format that was found, if one was.
+    fn ready(mut self) -> Option<Self> {
+        self.fmt = self.kind.as_ref()?.format();
+        Some(self)
+    }
+
+    /// The next packet into `to`, whose memory is used again, and its time when it has one. False at the end.
+    fn take(&mut self, to: &mut Packet) -> Result<bool> {
+        match &mut self.packets {
+            Packets::File { input, packet, .. } => {
+                if !input.read(packet)? {
+                    return Ok(false);
                 }
-                Ok(()) => {}
-                Err(ff::Error::Eof) => return Ok(None),
-                Err(e) => return Err(e.into()),
+                std::mem::swap(&mut to.data, &mut packet.data);
+                let secs = |t: i64| input.stream().seconds(t);
+                to.time = packet.time.map(secs);
+                (to.joined, to.end) = (false, packet.end.map(secs));
+                Ok(true)
+            }
+            Packets::Run { run, clip } => {
+                let Some(u) = run.next()? else { return Ok(false) };
+                let joined = clip.replace(u.clip).is_some_and(|c| c != u.clip);
+                *to = Packet { data: u.data, time: Some(u.time), joined, end: None };
+                Ok(true)
             }
         }
     }
 
     /// Decode a packet and add its samples to `data`. Says whether all of it is right.
     fn decode(&mut self, packet: &[u8]) -> std::result::Result<bool, dts::Error> {
-        if let Some((kind, order, samples)) = lpcm(packet).filter(|_| self.pcm) {
-            let frames = unpack(&kind, order, samples, &mut self.data);
-            self.unit = frames as f64 / kind.rate as f64;
-            self.kind = Some(kind);
-            return Ok(true);
-        }
+        let start = self.data.len();
         let mut got = self.decoder.decode(packet, &mut self.data);
         if matches!(got, Err(dts::Error::Changed)) {
             // A clip encoded by itself, in another format.
-            self.data.clear();
+            self.data.truncate(start);
             self.decoder = dts::Decoder::new();
             got = self.decoder.decode(packet, &mut self.data);
         }
@@ -293,7 +212,6 @@ impl Dts {
         self.kind = self.decoder.format().map(|f| Kind { rate: f.rate, bits: f.bits, chmap: f.chmap() });
         if let Some(k) = &self.kind {
             self.unit = got.samples as f64 / k.rate as f64;
-            self.dts_unit = self.unit;
         }
         Ok(got.sound)
     }
@@ -301,41 +219,51 @@ impl Dts {
     /// Decode the next packet into `data`. False at the end.
     pub fn read(&mut self) -> Result<bool> {
         self.data.clear();
+        let (file, whole) = if let Packets::File { end, .. } = &self.packets { (true, *end) } else { (false, None) };
         loop {
-            let packet = match self.ahead.pop_front() {
-                Some(p) => Some(p),
-                None => self.take()?,
+            let mut packet = std::mem::take(&mut self.packet);
+            let there = match self.ahead.pop_front() {
+                Some(p) => {
+                    packet = p;
+                    true
+                }
+                None => self.take(&mut packet)?,
             };
             let rate = self.fmt.rate.max(1) as f64;
-            let Some(Packet { data: packet, time, stamp }) = packet else {
-                self.finish_conversion()?;
+            if !there {
+                self.fit.finish(&mut self.data, &self.fmt)?;
                 (self.at, self.count) = (self.base + self.count as f64 / rate, 0);
+                if file {
+                    self.at = trim(&mut self.data, 0, self.at, whole, &self.fmt);
+                }
                 return Ok(!self.data.is_empty());
-            };
-            let joined = self.join.is_some();
-            if let Some(join) = self.join.take() {
-                (self.start, self.clip) = (join.start, join.clip);
-                self.place(join.at);
-                self.from = join.from;
-                self.decoder.reset();
-            } else if let Some(t) = time.filter(|_| !self.settled) {
-                let t = self.after_nothing(stamp).unwrap_or(t);
-                self.place(t.max(0.0));
             }
-            let since = stamp.zip(self.stamp).map(|(t, last)| t - last);
-            self.stamp = stamp.or(self.stamp);
+            let Packet { time, joined, end, .. } = packet;
+            if let Some(t) = time.filter(|_| !self.settled) {
+                self.place(t);
+            }
+            let since = time.zip(self.stamp).map(|(t, last)| t - last);
+            self.stamp = time.or(self.stamp);
             let mut unit = None;
             let (mut heard, lies) = (self.base + self.count as f64 / rate, self.next);
-            match self.decode(&packet) {
+            if whole.is_some_and(|e| heard >= e) {
+                return Ok(false);
+            }
+            let got = self.decode(&packet.data);
+            self.packet = packet;
+            match got {
                 Ok(sound) => {
-                    // A clip's first packet has nothing before it.
+                    // Of a disc's next clip the first packet has nothing before it.
                     if self.settled && !sound && !joined {
                         self.damage.push(lies);
                     }
                     self.settled |= sound;
-                    self.convert()?;
+                    if let Some(kind) = &self.kind {
+                        self.fit.run(&mut self.data, 0, kind, &self.fmt)?;
+                    }
                 }
-                Err(e @ dts::Error::Unsupported(_)) => return Err(e.into()),
+                // Once something was decoded that is damage, as the header has no check.
+                Err(e @ dts::Error::Unsupported(_)) if self.kind.is_none() => return Err(e.into()),
                 Err(_) => {
                     self.data.clear();
                     // Packets that come faster aren't DTS.
@@ -343,7 +271,9 @@ impl Dts {
                     unit = Some(long);
                     let mut samples = (long * rate).round() as usize;
                     // Nothing for longer than a seek passes over: that is how it is here.
-                    self.passed += long;
+                    if !self.given {
+                        self.passed += long;
+                    }
                     if !self.settled && self.passed > 2.0 * PREROLL {
                         // What was passed over is silence, too.
                         self.settled = true;
@@ -352,10 +282,11 @@ impl Dts {
                         self.place(heard);
                         self.next = lies;
                     }
-                    if self.settled {
+                    if self.settled || self.given {
                         // Silence for its length, so that what follows keeps its time.
                         self.damage.push(lies);
-                        self.data.resize(samples * self.fmt.channels as usize, 0);
+                        self.fit.finish(&mut self.data, &self.fmt)?;
+                        self.data.resize(self.data.len() + samples * self.fmt.channels as usize, 0);
                     } else {
                         // Not heard, but what follows is that much later.
                         self.count += samples as u64;
@@ -364,14 +295,12 @@ impl Dts {
             }
             self.next += unit.unwrap_or(self.unit);
             self.count += (self.data.len() / self.fmt.channels as usize) as u64;
-            self.at = heard;
-            let early = ((self.from - heard) * rate).round().max(0.0) as usize * self.fmt.channels as usize;
-            if early > 0 {
-                self.data.drain(..early.min(self.data.len()));
-                self.at = self.from;
+            if file {
+                heard = trim(&mut self.data, 0, heard, end.into_iter().chain(whole).reduce(f64::min), &self.fmt);
             }
-            self.look_for_join()?;
+            self.at = heard;
             if !self.data.is_empty() {
+                self.given = true;
                 return Ok(true);
             }
         }
@@ -382,86 +311,6 @@ impl Dts {
         (self.base, self.count, self.next) = (secs, 0, secs);
     }
 
-    /// Where a packet lies that begins another clip after one that nothing could be decoded of: its
-    /// time is before the last.
-    fn after_nothing(&mut self, stamp: Option<f64>) -> Option<f64> {
-        let (clips, stamp) = (&self.bd.as_ref()?.title.clips, stamp?);
-        if stamp > self.stamp? - NEAR {
-            return None;
-        }
-        let (i, c) = clips.iter().enumerate().skip(self.clip + 1).find(|(_, c)| (stamp - c.in_time).abs() < NEAR)?;
-        (self.clip, self.start) = (i, c.in_time - c.start);
-        Some(stamp - self.start)
-    }
-
-    fn joins(&self, end: f64, stamp: Option<f64>) -> Option<Join> {
-        join(&self.bd.as_ref()?.title.clips, self.clip, self.start, end, stamp?)
-    }
-
-    /// When the next packet begins another clip, only what is before that is heard of `data`.
-    fn look_for_join(&mut self) -> Result<()> {
-        let end = self.next;
-        if !self.bd.as_ref().is_some_and(|bd| bd.title.clips.iter().skip(self.clip + 1).any(|c| (c.start - end).abs() < NEAR)) {
-            return Ok(());
-        }
-        if self.ahead.is_empty() {
-            let Some(p) = self.take()? else { return Ok(()) };
-            self.ahead.push_back(p);
-        }
-        self.join = self.joins(end, self.ahead[0].stamp);
-        if let Some(join) = self.join {
-            self.finish_conversion()?;
-            let keep = ((join.from - self.at) * self.fmt.rate as f64).round().max(0.0) as usize;
-            self.data.truncate(keep * self.fmt.channels as usize);
-        }
-        Ok(())
-    }
-
-    /// Bring `data` from the format it was decoded in to `fmt`.
-    fn convert(&mut self) -> Result<()> {
-        let Some(f) = &self.kind else { return Ok(()) };
-        let chmap = &f.chmap;
-        if f.rate == self.fmt.rate && f.bits <= self.fmt.bits as u16 && *chmap == self.fmt.chmap {
-            self.converter = None;
-            return Ok(());
-        }
-        let channels = self.fmt.channels;
-        if self.converter.as_ref().is_none_or(|c| c.from != *f) {
-            let resampler = if f.rate == self.fmt.rate {
-                None
-            } else {
-                let like = crate::flacsrc::frame(&[], channels, f.rate);
-                Some(unsafe { Resampler::new(like.as_ptr(), self.fmt.rate, 1.0, false, 28)? })
-            };
-            let weights = (*chmap != self.fmt.chmap).then(|| crate::convert::matrix(chmap, &self.fmt.chmap));
-            self.converter = Some(Converter { from: f.clone(), weights, resampler });
-        }
-        let Some(c) = &mut self.converter else { return Ok(()) };
-        if let Some(weights) = &c.weights {
-            remix(&mut self.data, 0, chmap.len(), weights);
-        }
-        if let Some(r) = &mut c.resampler {
-            self.data = r.run_pcm(&self.data)?;
-        }
-        self.whole_bits(0);
-        Ok(())
-    }
-
-    /// `data` from `start` on is to have no more bits than `fmt`.
-    fn whole_bits(&mut self, start: usize) {
-        let mask = -1i32 << (32 - self.fmt.bits.clamp(1, 32) as u32);
-        self.data[start..].iter_mut().for_each(|v| *v &= mask);
-    }
-
-    /// Add what the resampler still holds to `data`.
-    fn finish_conversion(&mut self) -> Result<()> {
-        let Some(mut r) = self.converter.take().and_then(|c| c.resampler) else { return Ok(()) };
-        let start = self.data.len();
-        self.data.extend(unsafe { r.run(std::ptr::null())? });
-        self.whole_bits(start);
-        Ok(())
-    }
-
     /// Where `data` starts, in seconds.
     pub fn at(&self) -> f64 {
         self.at
@@ -469,81 +318,30 @@ impl Dts {
 
     /// Where damage was passed over since the last call.
     pub fn damage(&mut self) -> Vec<f64> {
-        std::mem::take(&mut self.damage)
+        let found = std::mem::take(&mut self.damage);
+        if let Packets::File { input, .. } = &mut self.packets { with_passed(found, input.damage()) } else { found }
     }
 
     pub fn duration(&self) -> Option<f64> {
-        self.length
+        match &self.packets {
+            Packets::File { input, .. } => input.sure_length(),
+            Packets::Run { .. } => None,
+        }
     }
 
-    /// Read some packets ahead and give the first its true time, which is returned.
-    fn look_ahead(&mut self) -> Result<Option<f64>> {
-        let mut unit = self.unit;
-        let mut times: Vec<Option<f64>> = Vec::new();
-        while self.ahead.len() < AHEAD {
-            let Some(Packet { data, time, stamp }) = self.take()? else { break };
-            if self.pcm && times.is_empty() {
-                // The packets read before may have been of the other kind.
-                unit = match lpcm(&data) {
-                    Some((k, _, samples)) => (samples.len() / k.chmap.len().next_multiple_of(2) / if k.bits == 16 { 2 } else { 3 }) as f64 / k.rate as f64,
-                    None if self.dts_unit > 0.0 => self.dts_unit,
-                    None => unit,
-                };
-            }
-            // A disc's next clip has times of its own. The first packet's isn't to be relied on.
-            let other = matches!((times.first(), time), (Some(Some(a)), Some(b)) if (b - a - times.len() as f64 * unit).abs() > 0.25)
-                || times.len() > 1 && times.last().copied().flatten().is_some_and(|t| self.joins(t + unit, stamp).is_some());
-            self.ahead.push_back(Packet { data, time: None, stamp });
-            if other {
-                break;
-            }
-            times.push(time);
-        }
-        let mut first = first_time(&times, unit);
-        if self.bd.is_none() {
-            // The file's times are rounded, to a millisecond in Matroska. Where they are a whole
-            // number of packets from its start but for that, that's what they are.
-            first = first.map(|t| {
-                let whole = (t / unit).round() * unit;
-                if (t - whole).abs() < 1.5 * self.tb { whole } else { t }
-            });
-        }
-        if let (Some(bd), Some(t)) = (&self.bd, first) {
-            self.clip = bd.title.clips.iter().rposition(|c| c.start <= t + TICKS).unwrap_or(0);
-        }
-        if let Some(p) = self.ahead.front_mut() {
-            p.time = first;
-        }
-        Ok(first)
-    }
-
-    /// Go to a place somewhat before `secs`: `at` tells where, after the next `read`.
+    /// Go to a place somewhat before `secs`: `at` tells where, after the next `read`. Not on Blu-rays,
+    /// whose streams are sought before they come here.
     pub fn seek(&mut self, secs: f64) -> Result<()> {
-        // Not from a disc's clip before, which was encoded by itself.
-        let from = self.bd.as_ref().map_or(0.0, |bd| bd.title.encoded_from(secs));
-        let to = (secs - PREROLL).max(from);
-        self.go(to)?;
-        // What was found may lie later.
-        if self.look_ahead()?.is_some_and(|t| t > (secs - PREROLL / 2.0).max(1e-6)) && to > from {
-            self.go((to - 2.0 * PREROLL).max(from))?;
-            self.look_ahead()?;
+        match &mut self.packets {
+            // It begins early enough by itself (`demux::preroll`).
+            Packets::File { input, .. } => input.seek(secs)?,
+            Packets::Run { .. } => bail!("only its stream can be sought in"),
         }
-        Ok(())
-    }
-
-    fn go(&mut self, secs: f64) -> Result<()> {
         self.ahead.clear();
-        if let Some(bd) = &mut self.bd {
-            self.start = bd.seek(&mut self.ictx, secs)?;
-        } else {
-            let ts = ((secs + self.start) * ff::ffi::AV_TIME_BASE as f64) as i64;
-            self.ictx.seek(ts, ..ts + 1)?;
-        }
         self.place(secs);
-        (self.join, self.converter, self.stamp) = (None, None, None);
-        // Until `look_ahead` finds it.
-        (self.clip, self.from) = (0, 0.0);
-        (self.settled, self.passed) = (false, 0.0);
+        self.fit.reset();
+        self.stamp = None;
+        (self.settled, self.given, self.passed) = (false, false, 0.0);
         self.decoder.reset();
         Ok(())
     }
@@ -552,21 +350,111 @@ impl Dts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::demux::{Codec, Length, Params};
+    use crate::mlpsrc::tests::{held_with, in_container, in_memory};
+
+    fn rest(d: &mut Dts) -> (f64, Vec<i32>) {
+        let (mut first, mut all) = (None, Vec::new());
+        while d.read().unwrap() {
+            let from = *first.get_or_insert(d.at());
+            assert!((d.at() - from - (all.len() / d.fmt.channels as usize) as f64 / f64::from(d.fmt.rate)).abs() < 1e-6, "{} after {from}", d.at());
+            all.extend_from_slice(&d.data);
+        }
+        (first.unwrap_or(-1.0), all)
+    }
+
+    fn decoded(packets: &[Vec<u8>]) -> (Vec<i32>, dts::Format) {
+        let (mut decoder, mut samples) = (dts::Decoder::new(), Vec::new());
+        packets.iter().for_each(|p| assert!(decoder.decode(p, &mut samples).is_ok()));
+        (samples, decoder.format().unwrap().clone())
+    }
+
+    /// The same samples come out of a bare file, Matroska and a transport stream, whole and from anywhere in them.
+    #[test]
+    fn files_come_out_whole() {
+        for seed in 1..=4 {
+            let packets = crate::dts::made::for_a_file(seed, 300);
+            let (samples, f) = decoded(&packets);
+            let (rate, ch) = (f64::from(f.rate), f.channels());
+            let bare = packets.concat();
+            let mut files = vec![("dts", bare.clone())];
+            for container in ["mka", "m2ts"] {
+                files.extend(in_container(&bare, "dts", container).map(|f| (container, f)));
+            }
+            for (name, file) in files {
+                let mut d = Dts::file(in_memory(file, name)).unwrap().ok().unwrap();
+                assert_eq!((d.fmt.rate, &d.fmt.chmap), (f.rate, &f.chmap()));
+                assert!(rest(&mut d) == (0.0, samples.clone()), "{name} {seed}");
+                assert!(d.damage().is_empty());
+                // By itself it doesn't say how long it is.
+                let length = (samples.len() / ch) as f64 / rate;
+                assert!(d.duration().map_or(name == "dts", |l| (l - length).abs() < 0.003), "{name} {seed}: {:?} for {length}", d.duration());
+                for secs in [length / 2.0, 0.001, length - 0.01, 0.7, 0.0] {
+                    d.seek(secs).unwrap();
+                    let (at, got) = rest(&mut d);
+                    // (A transport stream this small is read from anywhere.) What comes before the place wanted is only right once the core's bands have found their feet.
+                    let (from, to) = ((at * rate).round() as usize * ch, (secs * rate).round() as usize * ch);
+                    assert!(at <= secs + 1e-9 && (at > secs - 0.6 || name == "m2ts") && got.len() == samples.len() - from, "{name} {seed}: {at} for {secs}");
+                    assert!(got[to - from..] == samples[to..], "{name} {seed} from {secs}");
+                }
+            }
+        }
+    }
+
+    /// Packets before 0 and after the end aren't heard, nor what the last packet's own end leaves out.
+    #[test]
+    fn only_what_lies_inside_is_heard() {
+        let packets = crate::dts::made::for_a_file(1, 200);
+        let (samples, f) = decoded(&packets);
+        let ch = f.channels();
+        let params = Params { codec: Some(Codec::Dts), rate: f.rate, channels: ch as u16, dts: demux::Dts::Lossless, ..Default::default() };
+        let whole = (samples.len() / ch) as i64;
+        for (before, length, end) in [(0, whole, None), (700, whole - 700 - 333, None), (0, 40_000, None), (0, whole, Some(whole - 13)), (90, whole, Some(whole - 90 - 41))] {
+            let to = end.unwrap_or(length).min(length);
+            let want = &samples[before as usize * ch..(before + to) as usize * ch];
+            let input = held_with(params.clone(), packets.clone(), 512, -before, if end.is_some() { Length::Given(length) } else { Length::Exact(length) }, |_| true, end, vec![]);
+            let mut d = Dts::file(input).unwrap().ok().unwrap();
+            assert!(rest(&mut d) == (0.0, want.to_vec()), "{before} before, {length}, {end:?}");
+            d.seek(0.8).unwrap();
+            let (at, got) = rest(&mut d);
+            let from = (0.8 * 48_000.0f64 - (at * 48_000.0).round()) as usize * ch;
+            assert!(at <= 0.8 && got[from..] == want[38_400 * ch..], "{before} before, {at}");
+        }
+    }
+
+    /// What isn't for barfoo's decoder comes back as it was given, with its first packet still to come.
+    #[test]
+    fn what_comes_back_is_at_its_beginning() {
+        // Something was passed over before the first packet, which is told once.
+        let lossless = |p: &[Vec<u8>]| held_with(Params { codec: Some(Codec::Dts), rate: 48_000, channels: 8, dts: demux::Dts::Lossless, ..Default::default() }, p.to_vec(), 512, 0, Length::Unknown, |_| true, None, vec![0]);
+        // Something that barfoo's decoder doesn't know, a core that is said to have more, and one that isn't.
+        let other = crate::dts::made::for_a_file(5, 50);
+        let core: Vec<Vec<u8>> = crate::dts::made::for_a_file(1, 90).into_iter().map(|p| {
+            let size = (usize::from(p[5] & 3) << 12 | usize::from(p[6]) << 4 | usize::from(p[7]) >> 4) + 1;
+            p[..size].to_vec()
+        }).collect();
+        for (packets, input) in [(&other, lossless(&other)), (&core, lossless(&core)), (&core, in_memory(core.concat(), "dts"))] {
+            let Err(mut back) = Dts::file(input).unwrap() else { panic!("taken") };
+            let (mut p, mut n) = (demux::Packet::default(), 0);
+            assert!(back.damage().is_empty());
+            while back.read(&mut p).unwrap() {
+                assert!(p.data == packets[n] && p.time == Some(512 * n as i64), "{n}");
+                n += 1;
+            }
+            assert_eq!(n, packets.len());
+        }
+    }
 
     /// Packets that can't be decoded where a seek begins to read aren't heard, but have their time.
     #[test]
     fn what_a_seek_passes_over_has_its_time() {
-        ff::init().unwrap();
         for seed in 1..=4 {
             let packets = crate::dts::made::for_a_file(seed, 20);
-            let p = std::env::temp_dir().join(format!("barfoo-dts-passed-{seed}-{}.dts", std::process::id()));
-            std::fs::write(&p, packets.concat()).unwrap();
-            let mut d = Dts::contained(ff::format::input(&p).unwrap(), 0, None).unwrap().unwrap();
-            let _ = std::fs::remove_file(&p);
+            let mut d = Dts::file(in_memory(packets.concat(), "dts")).unwrap().ok().unwrap();
             for bad in 0..3 {
-                d.go(0.0).unwrap();
-                // As `look_ahead` leaves them: only the first has a time.
-                d.ahead = packets[bad..].iter().map(|p| Packet { data: p.clone(), time: None, stamp: None }).collect();
+                d.seek(0.0).unwrap();
+                // Only the first has a time.
+                d.ahead = packets[bad..].iter().map(|p| Packet { data: p.clone(), ..Default::default() }).collect();
                 d.ahead[0].time = Some(1.0);
                 d.ahead.iter_mut().take(bad).for_each(|p| p.data.truncate(6));
                 assert!(d.read().unwrap());
@@ -576,127 +464,95 @@ mod tests {
         }
     }
 
-    /// Another clip of a disc begins where its first packet's time says, though the last packet of the
-    /// one before reaches past that. One that goes on in the same stream isn't cut.
+    /// A core's header has no check: a wrong bit in it is damage in one packet, not the end of the track.
     #[test]
-    fn where_clips_join() {
-        let clip = |start, in_time| crate::bluray::Clip { start, in_time, id: String::new() };
-        let clips = [clip(0.0, 600.0), clip(100.0, 600.0), clip(200.0, 700.0)];
-        let found = |clip, start, end, stamp| join(&clips, clip, start, end, stamp).map(|j| (j.clip, j.start, j.at, j.from));
-        // Times that begin anew, and times that go on but for the packet that reaches over.
-        assert_eq!(found(0, 600.0, 100.008, 600.0), Some((1, 500.0, 100.0, 100.0)));
-        assert_eq!(found(1, 500.0, 200.008, 700.0), Some((2, 500.0, 200.0, 200.0)));
-        // Its first packet is somewhat before the clip: what is before isn't heard.
-        assert_eq!(found(1, 500.0, 200.0, 699.995), Some((2, 500.0, 199.995, 200.0)));
-        // A clock that differs little: the last packets before the junction are still the first clip's.
-        let near = [clip(0.0, 600.0), clip(2.002, 602.0)];
-        assert!(join(&near, 0, 600.0, 1.76, 601.76).is_none() && join(&near, 0, 600.0, 1.997, 601.997).is_none());
-        assert!(join(&near, 0, 600.0, 2.0073, 602.0).is_some_and(|j| j.from == 2.002));
-        // A gap before the junction.
-        assert_eq!(found(1, 500.0, 199.9, 699.95), None);
-        // The same stream.
-        assert_eq!(found(1, 500.0, 200.008, 700.008), None);
-        assert_eq!(found(1, 500.0, 150.0, 650.0), None);
-        // Already there, or far from any junction.
-        assert_eq!(found(2, 500.0, 200.008, 700.0), None);
-        assert_eq!(found(0, 600.0, 99.0, 600.0), None);
+    fn a_wrong_bit_in_a_header() {
+        for seed in [1, 2, 4] {
+            let packets = crate::dts::made::for_a_file(seed, 40);
+            let mut d = Dts::file(in_memory(packets.concat(), "dts")).unwrap().ok().unwrap();
+            let mut play = |packets: &[Vec<u8>]| {
+                d.seek(0.0).unwrap();
+                while d.take(&mut Packet::default()).unwrap() {}
+                d.ahead = packets.iter().map(|p| Packet { data: p.clone(), ..Default::default() }).collect();
+                d.ahead[0].time = Some(0.0);
+                d.damage();
+                let mut all = Vec::new();
+                while d.read().unwrap() {
+                    all.extend_from_slice(&d.data);
+                }
+                (all, d.damage())
+            };
+            let (whole, damage) = play(&packets);
+            assert!(damage.is_empty() && !whole.is_empty());
+            let unit = whole.len() / 40;
+            for (byte, bit) in [(4, 0x40), (4, 0x04), (5, 0x04), (5, 0x10), (8, 0x08)] {
+                let mut bad = packets.clone();
+                bad[20][byte] ^= bit;
+                let (got, damage) = play(&bad);
+                assert_eq!(got.len(), whole.len(), "{seed}, byte {byte}, {bit:x}");
+                assert!(got[..19 * unit] == whole[..19 * unit] && got[30 * unit..] == whole[30 * unit..], "{seed}, byte {byte}, {bit:x}");
+                assert!(!damage.is_empty(), "{seed}, byte {byte}, {bit:x}");
+            }
+        }
+    }
+
+    /// A damaged packet between those that only have a core, before the first lossless one, is silence for its length.
+    #[test]
+    fn damage_before_anything_lossless() {
+        let packets = crate::dts::made::for_a_file(1, 30);
+        let mut d = Dts::file(in_memory(packets.concat(), "dts")).unwrap().ok().unwrap();
+        let unit = 512 * usize::from(d.fmt.channels);
+        let mut play = |bad: Option<usize>| {
+            d.seek(0.0).unwrap();
+            while d.take(&mut Packet::default()).unwrap() {}
+            d.ahead = packets.iter().enumerate().map(|(i, p)| Packet { data: p.clone(), time: Some(i as f64 * 512.0 / 48_000.0), ..Default::default() }).collect();
+            for p in d.ahead.iter_mut().take(4) {
+                let size = (usize::from(p.data[5] & 3) << 12 | usize::from(p.data[6]) << 4 | usize::from(p.data[7]) >> 4) + 1;
+                p.data.truncate(size);
+            }
+            if let Some(bad) = bad {
+                d.ahead[bad].data.truncate(6);
+            }
+            d.damage();
+            (rest(&mut d).1, d.damage().len())
+        };
+        let whole = play(None);
+        assert_eq!((whole.0.len(), whole.1), (30 * unit, 0));
+        for bad in 1..4 {
+            let got = play(Some(bad));
+            assert_eq!((got.0.len(), got.1), (30 * unit, 1), "{bad}");
+            assert!(got.0[..bad * unit] == whole.0[..bad * unit] && got.0[bad * unit..][..unit].iter().all(|v| *v == 0), "{bad}");
+            assert!(got.0[20 * unit..] == whole.0[20 * unit..], "{bad}");
+        }
     }
 
     /// A clip at another rate is heard at the track's, as long as it is.
     #[test]
     fn a_clip_at_another_rate() {
-        ff::init().unwrap();
         for (first, second) in [(1, 2), (2, 1)] {
             let (a, b) = (crate::dts::made::for_a_file(first, 20), crate::dts::made::for_a_file(second, 20));
-            let p = std::env::temp_dir().join(format!("barfoo-dts-rates-{first}-{}.dts", std::process::id()));
-            std::fs::write(&p, a.concat()).unwrap();
-            let mut d = Dts::contained(ff::format::input(&p).unwrap(), 0, None).unwrap().unwrap();
+            let mut d = Dts::file(in_memory(a.concat(), "dts")).unwrap().ok().unwrap();
             let mut alone = Vec::new();
             while d.read().unwrap() {
                 alone.extend_from_slice(&d.data);
             }
-            let _ = std::fs::remove_file(&p);
             let fmt = d.fmt.clone();
-            d.go(0.0).unwrap();
-            d.ahead = a.iter().chain(&b).map(|p| Packet { data: p.clone(), time: None, stamp: None }).collect();
+            d.seek(0.0).unwrap();
+            d.ahead = a.iter().chain(&b).chain(&a).map(|p| Packet { data: p.clone(), ..Default::default() }).collect();
             d.ahead[0].time = Some(0.0);
             // The file's own packets aren't to follow.
-            while d.take().unwrap().is_some() {}
+            while d.take(&mut Packet::default()).unwrap() {}
             let mut all = Vec::new();
             while d.read().unwrap() {
                 all.extend_from_slice(&d.data);
             }
             assert_eq!((d.fmt.rate, d.fmt.channels, d.fmt.bits), (fmt.rate, fmt.channels, fmt.bits));
             assert!(all[..alone.len()] == alone[..], "{first}: what was before the change");
-            let frames = |v: usize| v as f64 / fmt.channels as f64 / fmt.rate as f64;
-            let (one, other) = (frames(alone.len()), frames(all.len() - alone.len()));
-            // Both streams have packets of the same length.
-            assert!((one - other).abs() < 0.001, "{first}: {one} s, then {other} s");
-            assert!(all[alone.len()..].iter().any(|v| *v != 0) && all.iter().all(|v| v & 0xff == 0));
+            // Both streams have packets of the same length, and the first comes again: nothing of the other's end is lost.
+            assert_eq!(all.len(), 3 * alone.len(), "{first}");
+            let (other, again) = all[alone.len()..].split_at(alone.len());
+            assert!(again == alone, "{first}: what was after it");
+            assert!(other.iter().any(|v| *v != 0) && all.iter().all(|v| v & 0xff == 0));
         }
-    }
-
-    /// Blu-ray PCM packets of `frames` frames; `at` says what is stored, by frame and place in it.
-    fn pcm_packet(assignment: u8, rate: u8, bits: u8, places: usize, frames: usize, at: impl Fn(usize, usize) -> i32) -> Vec<u8> {
-        let width = if bits == 1 { 2 } else { 3 };
-        let mut p = ((frames * places * width) as u16).to_be_bytes().to_vec();
-        p.extend([assignment << 4 | rate, bits << 6]);
-        for f in 0..frames {
-            (0..places).for_each(|c| p.extend(&at(f, c).to_be_bytes()[..width]));
-        }
-        p
-    }
-
-    #[test]
-    fn pcm_channels_go_where_they_belong() {
-        let value = |f: usize, c: usize| ((f as i32 + 1) << 20) + ((c as i32 + 1) << 16);
-        // How many places a frame has, and the place each channel comes from.
-        let layouts: [(u8, usize, &[usize]); 5] =
-            [(1, 2, &[0]), (3, 2, &[0, 1]), (8, 6, &[0, 1, 2, 3, 4]), (9, 6, &[0, 1, 2, 5, 3, 4]), (11, 8, &[0, 1, 2, 7, 4, 5, 3, 6])];
-        for (assignment, places, from) in layouts {
-            for bits in [1, 3] {
-                let p = pcm_packet(assignment, 4, bits, places, 5, value);
-                let (kind, order, samples) = lpcm(&p).unwrap();
-                assert_eq!((kind.rate, kind.bits, kind.chmap.len()), (96_000, if bits == 1 { 16 } else { 24 }, from.len()));
-                let mut out = Vec::new();
-                assert_eq!(unpack(&kind, order, samples, &mut out), 5);
-                let want: Vec<i32> = (0..5).flat_map(|f| from.iter().map(move |c| value(f, *c))).collect();
-                assert_eq!(out, want, "{assignment}");
-                assert!(lpcm(&p[..p.len() - 1]).is_none());
-            }
-        }
-        assert!(crate::dts::made::for_a_file(1, 3).iter().all(|p| lpcm(p).is_none()));
-        assert!(lpcm(&[]).is_none() && lpcm(&[0, 0, 0x34, 0xc0]).is_none());
-    }
-
-    /// A disc's clip in PCM after one in DTS is heard, bit for bit in the channels it has, and one in
-    /// DTS after that again.
-    #[test]
-    fn a_clip_in_pcm() {
-        ff::init().unwrap();
-        let dts = crate::dts::made::for_a_file(1, 20);
-        let p = std::env::temp_dir().join(format!("barfoo-dts-pcm-{}.dts", std::process::id()));
-        std::fs::write(&p, dts.concat()).unwrap();
-        let mut d = Dts::contained(ff::format::input(&p).unwrap(), 0, None).unwrap().unwrap();
-        let _ = std::fs::remove_file(&p);
-        let value = |f: usize, c: usize| ((f as i32 * 7919 + c as i32 * 104_729) << 8) ^ 0x1234_5600;
-        let pcm: Vec<Vec<u8>> = (0..30).map(|n| pcm_packet(3, 1, 3, 2, 240, |f, c| value(n * 240 + f, c))).collect();
-        d.pcm = true;
-        d.go(0.0).unwrap();
-        while d.take().unwrap().is_some() {}
-        d.ahead = dts.iter().chain(&pcm).chain(&dts).map(|p| Packet { data: p.clone(), time: None, stamp: None }).collect();
-        d.ahead[0].time = Some(0.0);
-        let mut all = Vec::new();
-        while d.read().unwrap() {
-            all.extend_from_slice(&d.data);
-        }
-        assert!(d.damage.is_empty());
-        let (ch, one) = (d.fmt.channels as usize, 20 * 512);
-        assert_eq!(all.len(), (2 * one + 30 * 240) * ch);
-        for (f, frame) in all[one * ch..(one + 30 * 240) * ch].chunks_exact(ch).enumerate() {
-            assert_eq!(frame[..2], [value(f, 0), value(f, 1)], "{f}");
-            assert!(frame[2..].iter().all(|v| *v == 0));
-        }
-        assert!(all[(one + 30 * 240) * ch..].iter().any(|v| *v != 0));
     }
 }

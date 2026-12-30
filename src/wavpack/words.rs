@@ -48,6 +48,19 @@ pub(super) fn log(x: u32) -> u32 {
 pub(super) const fn exp_part(n: u32) -> u64 {
     256 + EXP2[n as usize & 255] as u64
 }
+/// For the assembly: `exp_part`, and the last eight bits of `log` by a number's first nine.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(super) const HYBRID_TABLES: ([u16; 256], [u8; 512]) = {
+    let mut t = ([0; 256], [0; 512]);
+    let mut i = 0;
+    while i < 256 {
+        t.0[i] = exp_part(i as u32) as u16;
+        // The nine bits of a number that isn't 0 begin with a 1.
+        t.1[256 + i] = LOG2[i];
+        i += 1;
+    }
+    t
+};
 pub(super) fn exp(log: i32) -> i32 {
     let n = log.unsigned_abs();
     let v = 256 + EXP2[n as usize & 255] as u32;
@@ -64,50 +77,6 @@ pub(super) fn exp(log: i32) -> i32 {
 }
 pub(super) fn sample(data: &mut &[u8]) -> Result<i32> {
     Ok(exp(short(data)? as i16 as i32))
-}
-pub(super) struct Bits<'a> {
-    bytes: &'a [u8],
-    cache: u64,
-    left: u32,
-}
-impl<'a> Bits<'a> {
-    pub fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            cache: 0,
-            left: 0,
-        }
-    }
-    // Up to 32 cached bits remain when we refill. A short final word
-    // contributes only its real bits, never implicit zero padding.
-    #[inline]
-    fn refill(&mut self) {
-        if let Some((word, rest)) = self.bytes.split_first_chunk::<4>() {
-            self.cache |= (u32::from_le_bytes(*word) as u64) << self.left;
-            self.left += 32;
-            self.bytes = rest;
-        } else {
-            self.cache |= (super::le(self.bytes) as u64) << self.left;
-            self.left += self.bytes.len() as u32 * 8;
-            self.bytes = &[];
-        }
-    }
-    #[inline]
-    fn consume(&mut self, n: u32) -> Result<()> {
-        ensure!(self.left >= n, "truncated WavPack bitstream");
-        self.left -= n;
-        self.cache >>= n;
-        Ok(())
-    }
-    #[inline]
-    pub fn get(&mut self, n: u32) -> Result<u32> {
-        if self.left < n {
-            self.refill();
-        }
-        let x = self.cache & ((1u64 << n) - 1);
-        self.consume(n)?;
-        Ok(x as u32)
-    }
 }
 #[derive(Default)]
 struct Channel {
@@ -248,6 +217,20 @@ impl<'a> Words<'a> {
         }
         self.read_any::<N>(frames, 0)
     }
+    /// `read` with the processor's own `words`, which says how many frames it did and how many samples of the next one.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline(always)]
+    pub(super) fn read_by<const N: usize>(&mut self, mut frames: &mut [[i32; 2]], words: impl Fn(&mut Self, &mut [[i32; 2]]) -> (usize, usize)) -> Result<()> {
+        while !frames.is_empty() {
+            let (done, samples) = words(self, frames);
+            // Whatever stopped it, and a few frames more so as not to come back for each.
+            let rest = &mut frames[done..];
+            let few = rest.len().min(8);
+            self.read_any::<N>(&mut rest[..few], samples)?;
+            frames = &mut frames[done + few..];
+        }
+        Ok(())
+    }
     /// `read`, of whose first frame `have` samples are there already.
     #[inline(always)]
     pub(super) fn read_any<const N: usize>(&mut self, frames: &mut [[i32; 2]], mut have: usize) -> Result<()> {
@@ -325,6 +308,10 @@ pub(super) struct Writer {
     used: u32,
 }
 impl Writer {
+    /// To write on after whole bytes.
+    pub fn after(data: Vec<u8>) -> Self {
+        Self { data, bits: 0, used: 0 }
+    }
     // At most 31 pending bits and up to 32 more per call fit in u64.
     #[inline]
     pub fn put(&mut self, x: u32, n: u32) {
@@ -401,6 +388,15 @@ impl Entropy {
     pub fn scan(&mut self, samples: &[[i32; 2]], n: usize) {
         let mut medians = [[0; 3]; 2];
         for _ in 0..2048usize.div_ceil(samples.len()) {
+            #[cfg(target_arch = "x86_64")]
+            if super::x86::avx2() {
+                // SAFETY: the processor has what it takes.
+                unsafe { super::x86::samples::scan(&mut medians, samples) };
+                if n == 1 {
+                    medians[1] = [0; 3];
+                }
+                continue;
+            }
             if n == 1 { scan_1(&mut medians, samples) } else { scan_2(&mut medians, samples) }
         }
         self.0 = medians.map(|median| Channel { median });
@@ -458,7 +454,7 @@ impl Entropy {
             let mut slow = 0;
             while done < part.len() {
                 if slow == 0 {
-                    let n = if N == 2 { medians.write(&part[done..], &mut p, &mut bytes) } else { 0 };
+                    let n = medians.write(&part[done..], &mut p, &mut bytes);
                     done += n;
                     // Whatever stopped it, and where it is stopped at once, a few frames more.
                     slow = if n == 0 && p.ones < 8 { 8 } else { 1 };
@@ -506,9 +502,8 @@ impl Entropy {
 pub(super) trait Medians: Copy {
     fn new(m: [[u32; 3]; 2]) -> Self;
     fn get(self) -> [[u32; 3]; 2];
-    /// Writes frames of two samples up to one it leaves to the caller, and says how many: none for
-    /// one channel. A run of zeros could begin in that frame, or a class is above 3, or two words
-    /// are too long for one go.
+    /// Writes frames up to one it leaves to the caller, and says how many. A run of zeros could begin in
+    /// that frame, or a class is above 3, or two words are too long for one go.
     fn write(&mut self, frames: &[[i32; 2]], p: &mut Put, bytes: &mut [u8]) -> usize;
 }
 impl Medians for [[u32; 3]; 2] {
@@ -665,8 +660,8 @@ fn flush(bits: &mut Writer, (ones, body, len): (u32, u32, u32), more: bool) {
 pub(super) mod tests {
     use super::{Channel, Entropy, Words, SLACK};
 
-    /// Compares a way of writing two channels with the plain loop: the bytes, and the medians after.
-    pub fn same_words(write: impl Fn(&mut Entropy, &[[i32; 2]]) -> Vec<u8>) {
+    /// Compares a way of writing `N` channels with the plain loop: the bytes, and the medians after.
+    pub fn same_words<const N: usize>(write: impl Fn(&mut Entropy, &[[i32; 2]]) -> Vec<u8>) {
         let mut x = 1u32;
         let mut next = || {
             x = x.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -695,11 +690,11 @@ pub(super) mod tests {
                     let mut plain = Entropy::default();
                     // From medians too low, and from what fits.
                     if often != 20 {
-                        plain.scan(&frames, 2);
+                        plain.scan(&frames, N);
                     }
                     let mut fast = Entropy([0, 1].map(|c| Channel { median: plain.0[c].median }), Vec::new());
                     for part in frames.chunks(777) {
-                        let want = plain.write::<2, [[u32; 3]; 2]>(part);
+                        let want = plain.write::<N, [[u32; 3]; 2]>(part);
                         assert!(write(&mut fast, part) == want, "{size} and {other} bits, {often} of 128 with {far} more");
                         assert_eq!(fast.0[0].median, plain.0[0].median);
                         assert_eq!(fast.0[1].median, plain.0[1].median);

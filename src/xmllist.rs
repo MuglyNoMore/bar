@@ -70,8 +70,7 @@ mod tests {
 
     #[test]
     fn finds_the_music() {
-        let dir = std::env::temp_dir().join(format!("barfoo-xml-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testing::Folder::new("xml");
         std::fs::create_dir_all(dir.join("Movie/BDMV")).unwrap();
         for f in ["Album.ISO", "Other.iso", "a.dts", "Movie/BDMV/index.bdmv", "Album.xml", "Movie/Movie.xml"] {
             std::fs::write(dir.join(f), b"").unwrap();
@@ -86,6 +85,5 @@ mod tests {
         assert_eq!(of("barfoo.xml"), Ok(vec![dir.join("a.dts")]));
         assert!(of("lost.xml").unwrap_err().contains("isn't beside it"));
         assert!(of("page.xml").unwrap_err().contains("not a tag file"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

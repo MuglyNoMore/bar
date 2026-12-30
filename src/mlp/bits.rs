@@ -47,6 +47,28 @@ impl<'a> Bits<'a> {
         if n == 0 { 0 } else { v }
     }
 
+    /// A flag, and where it is set the next `n` bits as `signed` has them, from 1 to 32. 0 where it isn't.
+    #[inline(always)]
+    pub fn maybe_signed(&mut self, n: u32) -> i32 {
+        let window = self.window() as i64;
+        let on = window >> 63;
+        self.at += 1 + (on as usize & n as usize);
+        (window << 1 >> (64 - n) & on) as i32
+    }
+
+    /// As many numbers of `n` bits, 1 to 16, as `to` has room for.
+    #[inline(always)]
+    pub fn signed_many(&mut self, n: u32, to: &mut [i32]) {
+        for three in to.chunks_mut(3) {
+            let mut window = self.window() as i64;
+            for v in &mut *three {
+                *v = (window >> (64 - n)) as i32;
+                window <<= n;
+            }
+            self.at += n as usize * three.len();
+        }
+    }
+
     #[inline(always)]
     pub fn flag(&mut self) -> bool {
         self.get(1) != 0
@@ -96,7 +118,7 @@ impl<'a> Bits<'a> {
 
 /// Eight bytes from `from` on as a number, with zeros past the end.
 #[inline(always)]
-fn load(data: &[u8], from: usize) -> u64 {
+pub fn load(data: &[u8], from: usize) -> u64 {
     match data.get(from..).and_then(|d| d.first_chunk()) {
         Some(b) => u64::from_be_bytes(*b),
         None => load_last(data, from),

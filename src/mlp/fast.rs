@@ -21,6 +21,7 @@ use super::x86 as here;
 /// Most bytes of an access unit, and what a block can read past its end before that is noticed.
 const UNIT_BYTES: usize = 8192;
 const SLACK: usize = ((MAX_UNIT + 2) * (48 + CHANNELS * 40) / 8 + 64).next_multiple_of(64);
+pub const ROOM: usize = UNIT_BYTES + SLACK;
 /// Rows of a column, with room to work past the end: up to seven rows to the next eight, and on
 /// ARM eight more that are loaded ahead.
 pub const COLUMN: usize = MAX_UNIT + 16;
@@ -33,7 +34,9 @@ const BYPASSED: u32 = 32;
 /// Samples that `block` may write past its own.
 pub const SPARE: usize = 8 * MAX_CHANNELS;
 
-#[repr(C, align(64))]
+// At a whole page on x86-64, as otherwise it is by luck which loads look like stores on their way, which costs up to 5%.
+#[cfg_attr(target_arch = "x86_64", repr(C, align(4096)))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C, align(64)))]
 pub struct Fast {
     /// The unit's samples, a column for each channel and then the noise. These come first to begin
     /// at whole cache lines, all of them: a small ARM core is a good deal slower otherwise.
@@ -41,7 +44,7 @@ pub struct Fast {
     /// The block's bypassed bits, the last matrix's lowest.
     pub bypassed: [i32; COLUMN],
     /// A substream's bytes, with room after them.
-    pub data: [u8; UNIT_BYTES + SLACK],
+    pub data: [u8; ROOM],
     pub work: here::Work,
     pub plans: [here::Plan; MAX_SUBSTREAMS + 1],
     pub past: [here::Past; MAX_SUBSTREAMS + 1],
@@ -49,6 +52,9 @@ pub struct Fast {
     /// threads move between ARM's large and small cores.
     pub wide: bool,
     pub asked: u32,
+    /// What `x86::lean` says.
+    #[cfg(target_arch = "x86_64")]
+    pub lean: bool,
 }
 
 const _: () = assert!((COLUMN * 4).is_multiple_of(64));
@@ -58,6 +64,10 @@ impl Fast {
         // SAFETY: numbers and pointers that aren't followed before they are set: all may be zero.
         let mut fast = here::usable().then(|| unsafe { Box::<Fast>::new_zeroed().assume_init() })?;
         (fast.wide, fast.asked) = (here::wide(), 512);
+        #[cfg(target_arch = "x86_64")]
+        {
+            fast.lean = here::lean();
+        }
         Some(fast)
     }
 
@@ -68,6 +78,8 @@ impl Fast {
             (self.wide, self.asked) = (here::wide(), 512);
         }
         self.data[..data.len()].copy_from_slice(data);
+        #[cfg(target_arch = "x86_64")]
+        self.work.turned.renew(data.len());
     }
 
     /// Work out one of Atmos's matrices, for column `dest` from row `done` on.
@@ -75,13 +87,18 @@ impl Fast {
     /// # Safety
     /// What `m` points to must be columns, with `rows` rows to come. Where it goes is set here.
     pub unsafe fn wide_matrix(&mut self, mut m: WideMatrix, dest: usize, done: usize, rows: usize) {
-        assert!(done + rows <= MAX_UNIT && m.terms <= WIDE_TERMS);
+        assert!(done + rows <= MAX_UNIT);
+        type Way = unsafe fn(&WideMatrix, usize);
+        macro_rules! ways {
+            ($($n:literal)*) => { [$([here::wide_matrix_of::<$n, false>, here::wide_matrix_of::<$n, true>]),*] };
+        }
+        static WAYS: [[Way; 2]; WIDE_TERMS + 1] = ways!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17);
         let to = &mut self.columns[dest][done..];
         // What lies past the block are samples of the next one.
         let past: [i32; 8] = *to[rows..].first_chunk().unwrap();
         m.to = to.as_mut_ptr();
         // SAFETY: there is a `Fast` only when `usable` says so, and columns have room past their end.
-        here::wide_matrix(&m, rows);
+        WAYS[m.terms][m.moving as usize](&m, rows);
         self.columns[dest][done + rows..][..8].copy_from_slice(&past);
     }
 
@@ -152,10 +169,31 @@ unsafe fn rematrix(s: &mut Substream, fast: &mut Fast, done: usize, rows: usize,
         // What lies past the block may be samples of the next one already.
         let past: [i32; 8] = *to[rows..].first_chunk().unwrap();
         let mask = -1 << s.quantiser[m.dest];
-        here::matrix(m, &from, to.as_mut_ptr(), rows, mask, bits);
+        matrix(m, &from, to.as_mut_ptr(), rows, mask, bits);
         to[rows..rows + 8].copy_from_slice(&past);
     }
 }
+
+/// One of the matrices, as `here::matrix_of`.
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn matrix(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
+    macro_rules! ways {
+        ($($n:literal)*) => {
+            match (m.terms, m.bit != NO_BIT) {
+                $(($n, false) => here::matrix_of::<$n, false>(m, from, to, rows, mask, bits),
+                ($n, true) => here::matrix_of::<$n, true>(m, from, to, rows, mask, bits),)*
+                (_, bit) => {
+                    for row in 0..rows {
+                        *to.add(row) = if bit { *bits.add(row) >> m.bit & 1 } else { 0 };
+                    }
+                }
+            }
+        };
+    }
+    ways!(1 2 3 4 5 6 7 8 9 10)
+}
+#[cfg(target_arch = "x86_64")]
+use here::matrix;
 
 /// `Substream::deliver`, from columns, for `channels` channels. Says whether all is in range.
 ///
@@ -288,7 +326,7 @@ pub fn finish(
     fast: &mut Fast,
     done: usize,
     rows: usize,
-    out: &mut [i32],
+    out: &mut [MaybeUninit<i32>],
     channels: usize,
     slots: &[usize; MAX_CHANNELS],
     dither: &mut Dither,
@@ -298,7 +336,7 @@ pub fn finish(
     // SAFETY: as above; `deliver` writes whole vectors, eight rows at a time, which `SPARE` is for.
     let good = unsafe {
         rematrix(s, fast, done, rows, unit, dither);
-        deliver(s, fast, done, rows, out[done * channels..].as_mut_ptr(), channels, slots)
+        deliver(s, fast, done, rows, out[done * channels..].as_mut_ptr().cast(), channels, slots)
     };
     if !good {
         return Err(Error::Damaged("samples out of range"));

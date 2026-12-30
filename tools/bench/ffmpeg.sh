@@ -36,7 +36,7 @@ case $ABI in
         PKG_CONFIG_LIBDIR=$OUT/lib/pkgconfig PKG_CONFIG_PATH= "$SRC/configure" $COMMON $STATIC --target-os=android $CPU \
             --enable-cross-compile --cc=$CC --cxx=$CC++ --ar=llvm-ar --nm=llvm-nm --ranlib=llvm-ranlib --strip=llvm-strip \
             --enable-libmp3lame --enable-encoder=libmp3lame --enable-libbluray --pkg-config=pkg-config \
-            --pkg-config-flags=--static --enable-libsoxr --extra-libs=-lm --extra-cflags="-I$OUT/include" --extra-ldflags="-L$OUT/lib" ;;
+            --pkg-config-flags=--static --extra-libs=-lm --extra-cflags="-I$OUT/include" --extra-ldflags="-L$OUT/lib" ;;
 esac
 make -j"$(nproc)"
 rm -f "$OUT"/lib/libav*.so "$OUT"/lib/libsw*.so

@@ -35,6 +35,13 @@ pub struct Step {
 pub fn plan(items: &[(Track, titlefmt::Fields)], op: Op, folder: Option<&Path>, pattern: &str) -> Vec<Step> {
     let mut seen = std::collections::HashSet::new();
     let mut steps = Vec::new();
+    // In a folder that isn't there yet nothing has to be looked for.
+    let mut folders = std::collections::HashMap::new();
+    let mut there = |file: &Path| {
+        let Some(folder) = file.parent() else { return file.exists() };
+        let known = folders.get(folder).copied();
+        known.unwrap_or_else(|| *folders.entry(folder.to_path_buf()).or_insert(folder.as_os_str().is_empty() || folder.exists())) && file.exists()
+    };
     for (t, fields) in items {
         if !seen.insert(t.path.clone()) {
             continue;
@@ -51,9 +58,11 @@ pub fn plan(items: &[(Track, titlefmt::Fields)], op: Op, folder: Option<&Path>, 
             (_, Some(f)) => f.to_path_buf(),
         };
         let dst = base.join(format!("{name}{ext}"));
-        let dst = if dst == src {
+        let dst = if op != Op::Rename && base.as_os_str().is_empty() {
+            Err("no destination folder is chosen".into())
+        } else if dst == src {
             Err("nothing to do: already named that".into())
-        } else if dst.exists() {
+        } else if there(&dst) && (op == Op::Copy || !same_file(src, &dst)) {
             Err(format!("{} already exists", dst.display()))
         } else {
             Ok(dst)
@@ -64,7 +73,8 @@ pub fn plan(items: &[(Track, titlefmt::Fields)], op: Op, folder: Option<&Path>, 
     let mut taken = std::collections::HashSet::new();
     for s in steps.iter_mut() {
         if let Ok(d) = &s.dst {
-            if !taken.insert(d.clone()) {
+            // On Windows capitals make no difference.
+            if !taken.insert(if cfg!(windows) { d.to_string_lossy().to_lowercase().into() } else { d.clone() }) {
                 s.dst = Err(format!("another selected file is also going to {}", d.display()));
             }
         }
@@ -72,34 +82,64 @@ pub fn plan(items: &[(Track, titlefmt::Fields)], op: Op, folder: Option<&Path>, 
     steps
 }
 
-/// Moves, renames or copies one file.
+/// Is `dst`, which exists, the file `src` itself, under a name that differs only in its capitals? Not where one is a link to the other: a link
+/// renamed to what it leads to would take its place.
+fn same_file(src: &Path, dst: &Path) -> bool {
+    if [src, dst].iter().any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink())) {
+        return false;
+    }
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    name(src) == name(dst) && src.canonicalize().is_ok_and(|a| dst.canonicalize().is_ok_and(|b| a == b))
+}
+
+/// Moves, renames or copies one file. It has its new name only once it is whole.
 fn carry(src: &Path, dst: &Path, op: Op) -> Result<(), String> {
+    carry_with(src, dst, op, |from, to| std::fs::copy(from, to).map(drop))
+}
+
+fn carry_with(src: &Path, dst: &Path, op: Op, bytes: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
     let copy = || -> Result<(), String> {
-        std::fs::copy(src, dst).map_err(|e| {
-            let _ = std::fs::remove_file(dst);
+        let part = crate::tags::beside(dst, "part");
+        let all = || -> std::io::Result<()> {
+            bytes(src, &part)?;
+            // A file that can't be written to is copied with that, too.
+            let rights = std::fs::metadata(&part)?.permissions();
+            if rights.readonly() {
+                let mut open = rights.clone();
+                #[allow(clippy::permissions_set_readonly_false)]
+                open.set_readonly(false);
+                std::fs::set_permissions(&part, open)?;
+            }
+            // On the disk before a move deletes the original.
+            let f = std::fs::File::options().write(true).open(&part)?;
+            if let Ok(m) = std::fs::metadata(src).and_then(|m| m.modified()) {
+                let _ = f.set_modified(m);
+            }
+            f.sync_all()?;
+            drop(f);
+            if rights.readonly() {
+                std::fs::set_permissions(&part, rights)?;
+            }
+            std::fs::rename(&part, dst)
+        };
+        all().map_err(|e| {
+            let _ = std::fs::remove_file(&part);
             format!("copy to {}: {e}", dst.display())
-        })?;
-        // On the disk before a move deletes the original.
-        std::fs::File::options()
-            .write(true)
-            .open(dst)
-            .and_then(|f| {
-                if let Ok(m) = std::fs::metadata(src).and_then(|m| m.modified()) {
-                    let _ = f.set_modified(m);
-                }
-                f.sync_all()
-            })
-            .map_err(|e| {
-                let _ = std::fs::remove_file(dst);
-                format!("copy to {}: {e}", dst.display())
-            })
+        })
     };
     match op {
         Op::Copy => copy()?,
         Op::Move | Op::Rename => {
-            if std::fs::rename(src, dst).is_err() {
+            if let Err(e) = std::fs::rename(src, dst) {
+                if dst.exists() {
+                    return Err(format!("rename to {}: {e}", dst.display()));
+                }
                 copy()?;
-                std::fs::remove_file(src).map_err(|e| format!("copied, but could not remove the original: {e}"))?;
+                std::fs::remove_file(src).map_err(|e| {
+                    // Not half a move: the copy would be in the way of the next try, and what goes along with the file stays at the old place, too.
+                    let back = src.exists() && std::fs::remove_file(dst).is_ok();
+                    format!("{}: could not remove the original{}: {e}", src.display(), if back { "" } else { ", which is copied" })
+                })?;
             }
         }
     }
@@ -110,7 +150,9 @@ fn carry(src: &Path, dst: &Path, op: Op) -> Result<(), String> {
 /// file went, and what went wrong after it got there.
 pub fn run(step: &Step, op: Op) -> Result<(PathBuf, Option<String>), String> {
     let dst = step.dst.clone()?;
-    if dst.exists() {
+    let src = Path::new(&step.src);
+    let taken = |from: &Path, to: &Path| to.exists() && (op == Op::Copy || !same_file(from, to));
+    if taken(src, &dst) {
         return Err(format!("{} already exists", dst.display()));
     }
     if let Some(dir) = dst.parent() {
@@ -119,15 +161,15 @@ pub fn run(step: &Step, op: Op) -> Result<(PathBuf, Option<String>), String> {
     // A hybrid WavPack's correction file goes along, and first: without it the other is lossy.
     let along = crate::wavpack::existing_correction(&step.src).map(|c| (PathBuf::from(c), PathBuf::from(crate::wavpack::correction(&dst.to_string_lossy()))));
     if let Some((from, to)) = &along {
-        if to.exists() {
+        if taken(from, to) {
             return Err(format!("{} already exists", to.display()));
         }
         carry(from, to, op)?;
     }
-    if let Err(e) = carry(Path::new(&step.src), &dst, op) {
+    if let Err(e) = carry(src, &dst, op) {
         if let Some((from, to)) = &along {
             // Only where the file itself stayed.
-            if Path::new(&step.src).exists() && !dst.exists() {
+            if src.exists() && (!dst.exists() || same_file(src, &dst)) {
                 let _ = if op == Op::Copy { std::fs::remove_file(to).map_err(|e| e.to_string()) } else { carry(to, from, op) };
             }
         }
@@ -249,6 +291,21 @@ pub fn rename_tagged(step: &Step) -> Result<PathBuf, String> {
     Ok(dst)
 }
 
+/// Delete a file with `gone` (for good, or to the trash), and a hybrid WavPack's correction file after it: only when the .wv itself went, as
+/// the other one alone is lossy music. An error means that the file is still there; else, what is left of it.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn delete(path: &str, gone: impl Fn(&Path) -> Result<(), String>) -> Result<Option<String>, String> {
+    let along = crate::wavpack::existing_correction(path);
+    gone(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+    Ok(along.and_then(|c| gone(Path::new(&c)).err().map(|e| format!("{c}: {e}"))))
+}
+
+/// The size of these files together, each counted once however many tracks it holds.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn total_size<'a>(paths: impl Iterator<Item = &'a str>) -> u64 {
+    paths.collect::<std::collections::HashSet<_>>().into_iter().map(crate::vfs::size).sum()
+}
+
 /// Remove the folder a file was moved out of, and its parents, while they are empty. Stops
 /// at the library folders and at three levels.
 pub fn remove_empty_folders(moved_from: &Path) {
@@ -320,7 +377,7 @@ mod tests {
 
     #[test]
     fn move_and_rename() {
-        let root = std::env::temp_dir().join(format!("barfoo-fileops-{}", std::process::id()));
+        let root = crate::testing::Folder::new("fileops");
         let src_dir = root.join("in");
         std::fs::create_dir_all(&src_dir).unwrap();
         let mk = |name: &str, title: &str, n: &str| {
@@ -349,14 +406,12 @@ mod tests {
         let steps = super::plan(&moved, Op::Rename, None, "%title% - %artist%");
         run(&steps[0], Op::Rename).unwrap();
         assert!(dest.join("Band/Record/Two - Band.flac").exists());
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A hybrid WavPack's two files stay together, or both stay where they are.
     #[test]
     fn correction_files_go_along() {
-        let root = std::env::temp_dir().join(format!("barfoo-fileops-wvc-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::testing::Folder::new("fileops-wvc");
         let read = |name: &str| std::fs::read_to_string(root.join(name)).ok();
         let step = |src: &str, dst: &str| Step { src: root.join(src).to_string_lossy().into_owned(), dst: Ok(root.join(dst)) };
         for (name, what) in [("a.wv", "main"), ("a.wvc", "rest"), ("taken.wvc", "other")] {
@@ -368,12 +423,119 @@ mod tests {
         assert_eq!([read("b.wvc"), read("in/c.wv"), read("in/c.wvc")], [Some("rest".into()), Some("main".into()), Some("rest".into())]);
         assert!(run(&step("b.wv", "taken.wv"), Op::Move).is_err());
         assert_eq!([read("b.wv"), read("b.wvc"), read("taken.wvc")], [Some("main".into()), Some("rest".into()), Some("other".into())]);
-        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Where the original can't be deleted neither of the two is moved.
+    #[cfg(windows)]
+    #[test]
+    fn half_a_move_is_undone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = crate::testing::Folder::new("fileops-held");
+        for held in ["a.wv", "a.wvc"] {
+            for name in ["a.wv", "a.wvc"] {
+                std::fs::write(root.join(name), name).unwrap();
+            }
+            // Others may read it, but not delete it.
+            let _open = std::fs::File::options().read(true).share_mode(1).open(root.join(held)).unwrap();
+            let step = Step { src: root.join("a.wv").to_string_lossy().into_owned(), dst: Ok(root.join("b.wv")) };
+            let e = run(&step, Op::Move).unwrap_err();
+            assert!(e.contains(held), "{e}");
+            let mut names: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            assert_eq!(names, ["a.wv", "a.wvc"], "{held} held");
+        }
+    }
+
+    /// A name whose capitals change only: the file and what goes with it are renamed, and a real clash is still refused.
+    #[test]
+    fn other_capitals() {
+        let root = crate::testing::Folder::new("fileops-case");
+        for (name, what) in [("track.wv", "main"), ("track.wvc", "rest"), ("other.wv", "other")] {
+            std::fs::write(root.join(name), what).unwrap();
+        }
+        let item = |name: &str, title: &str| {
+            let t = Track { path: root.join(name).to_string_lossy().into_owned(), ..Default::default() };
+            (t, titlefmt::Fields::from([("title".to_string(), title.to_string())]))
+        };
+        assert!(plan(&[item("other.wv", "track")], Op::Rename, None, "%title%")[0].dst.is_err());
+        if cfg!(windows) {
+            assert!(plan(&[item("other.wv", "TRACK")], Op::Rename, None, "%title%")[0].dst.is_err());
+            assert!(plan(&[item("track.wv", "Track")], Op::Copy, None, "%title%")[0].dst.is_err());
+            assert!(plan(&[item("track.wv", "New"), item("other.wv", "NEW")], Op::Rename, None, "%title%")[1].dst.is_err());
+        }
+        let steps = plan(&[item("track.wv", "Track")], Op::Rename, None, "%title%");
+        run(&steps[0], Op::Rename).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["Track.wv", "Track.wvc", "other.wv"]);
+        // A link whose name differs from the file's only in capitals doesn't take the file's place.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("other.wv"), root.join("Other.wv")).unwrap();
+            assert!(plan(&[item("Other.wv", "other")], Op::Rename, None, "%title%")[0].dst.is_err());
+        }
+    }
+
+    /// A copy that fails in the middle leaves nothing behind, and one that fits has its own date.
+    #[test]
+    fn copies_are_whole_or_not_there() {
+        let root = crate::testing::Folder::new("fileops-part");
+        let (a, b) = (root.join("a.flac"), root.join("b.flac"));
+        std::fs::write(&a, "music").unwrap();
+        let half = |_: &Path, to: &Path| {
+            assert!(!b.exists());
+            std::fs::write(to, "mu")?;
+            Err(std::io::Error::other("no room"))
+        };
+        assert!(carry_with(&a, &b, Op::Copy, half).unwrap_err().contains("no room"));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        carry(&a, &b, Op::Copy).unwrap();
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "music");
+        assert_eq!(std::fs::metadata(&a).unwrap().modified().unwrap(), std::fs::metadata(&b).unwrap().modified().unwrap());
+        assert_eq!(total_size([&a, &b, &a].map(|p| p.to_str().unwrap()).into_iter()), 10);
+        // One that can't be written to, as from a CD-R.
+        let c = root.join("c.flac");
+        let set = |p: &Path, on: bool| {
+            let mut rights = std::fs::metadata(p).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            rights.set_readonly(on);
+            std::fs::set_permissions(p, rights).unwrap();
+        };
+        set(&a, true);
+        carry(&a, &c, Op::Copy).unwrap();
+        assert!(std::fs::metadata(&c).unwrap().permissions().readonly());
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "music");
+        [&a, &c].iter().for_each(|p| set(p, false));
+    }
+
+    /// The .wvc stays where its .wv can't be deleted.
+    #[test]
+    fn deleted_together() {
+        let root = crate::testing::Folder::new("fileops-delete");
+        let wv = root.join("a.wv");
+        for name in ["a.wv", "a.wvc"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        let path = wv.to_string_lossy();
+        let remove = |p: &Path| std::fs::remove_file(p).map_err(|e| e.to_string());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _open = std::fs::File::options().read(true).share_mode(0).open(&wv).unwrap();
+            assert!(delete(&path, remove).is_err());
+            assert!(wv.exists() && root.join("a.wvc").exists());
+        }
+        assert!(delete(&path, |p| if p == wv { Err("in use".into()) } else { remove(p) }).is_err());
+        assert!(root.join("a.wvc").exists());
+        assert!(delete(&path, |p| if p != wv { Err("in use".into()) } else { remove(p) }).unwrap().unwrap().contains("a.wvc: in use"));
+        std::fs::write(&wv, "x").unwrap();
+        assert_eq!(delete(&path, remove), Ok(None));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 
     #[test]
     fn tags_in_barfoo_xml_go_along() {
-        let root = std::env::temp_dir().join(format!("barfoo-fileops-xml-{}", std::process::id()));
+        let root = crate::testing::Folder::new("fileops-xml");
         let (a, b) = (root.join("a"), root.join("b"));
         std::fs::create_dir_all(&a).unwrap();
         let path = |dir: &Path, name: &str| dir.join(name).to_string_lossy().into_owned();
@@ -394,11 +556,16 @@ mod tests {
         // A copy takes a copy of them.
         run(&step(path(&a, "two.wav"), b.join("dos.wav")), Op::Copy).unwrap();
         assert_eq!((title(path(&b, "dos.wav")).as_deref(), title(path(&a, "two.wav")).as_deref()), (Some("Two"), Some("Two")));
+        // To where it is, by another spelling of its folder.
+        let same = if cfg!(windows) { root.join("A") } else { root.join("link") };
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&a, &same).unwrap();
+        run(&step(path(&a, "two.wav"), same.join("two.wav")), Op::Move).unwrap();
+        assert_eq!(title(path(&a, "two.wav")).as_deref(), Some("Two"));
         // The last file moved out takes the folder's barfoo.xml with it.
         run(&step(path(&a, "two.wav"), b.join("two.wav")), Op::Move).unwrap();
         assert!(!a.join("barfoo.xml").exists());
         assert_eq!(title(path(&b, "two.wav")).as_deref(), Some("Two"));
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 

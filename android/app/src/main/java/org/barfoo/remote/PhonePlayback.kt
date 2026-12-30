@@ -18,6 +18,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +54,9 @@ class PhonePlayback : Service() {
         private const val LOOK_ON = 500L
         private const val LOOK_OFF = 2000L
 
+        /** Milliseconds that a pause made here holds against barfoo's word: what barfoo gives this app to follow it. */
+        private const val HOLD = 4000L
+
         /** Whether the service is running, for the screen to know. */
         @Volatile var running = false
             private set
@@ -84,11 +88,20 @@ class PhonePlayback : Service() {
     private var mp: MediaPlayer? = null
     private var stream: Stream? = null
     private var prepared = false
+    /**
+     * The player waits to be started: it was prepared, paused or sought. Not to be taken from isPlaying, which is
+     * false at a track's end too, before that is told: a start would play the track again.
+     */
+    private var resting = false
+    /** A seek isn't done yet: an end that is told meanwhile was reached before it. */
+    private var seeking = false
     /** Stream generation that has reported its end, so it is reported once. */
     private var ended = -1L
     private var title = "barfoo"
     private var artist = ""
     private var wantPaused = false
+    /** Until when (SystemClock) a pause made here holds, as barfoo may not have heard of it yet; 0: it has. */
+    private var held = 0L
 
     private var wifi: WifiManager.WifiLock? = null
     /** Between tracks too, when no MediaPlayer holds one. */
@@ -117,7 +130,12 @@ class PhonePlayback : Service() {
         // Must go to the foreground straight away, before anything can fail.
         goForeground()
         when (intent?.action) {
-            ACTION_TOGGLE -> send { it.pause() }
+            ACTION_TOGGLE -> {
+                // What the button says, however often it is pressed.
+                val on = !wantPaused
+                if (!on) held = 0
+                send { it.pause(on) }
+            }
             ACTION_NEXT -> send { it.next() }
             ACTION_STOP -> send { it.stop() }
             else -> {
@@ -125,6 +143,12 @@ class PhonePlayback : Service() {
                 if (host != null) {
                     val p = Player(intent.getStringExtra("name") ?: host, host, intent.getIntExtra("port", DEFAULT_PORT))
                     if (p != player) {
+                        // Another barfoo's streams have numbers and addresses of their own, which may be those of the last one's.
+                        if (p.host != player?.host || p.port != player?.port) {
+                            release()
+                            ended = -1L
+                            held = 0L
+                        }
                         player = p
                         api = Api(p)
                         loop?.cancel()
@@ -157,10 +181,21 @@ class PhonePlayback : Service() {
     /** Silent at once, and then in barfoo, so everything shows it. */
     private fun pauseHere() {
         val m = mp ?: return
-        if (!prepared || !m.isPlaying) return
-        m.pause()
+        if (wantPaused) return
         wantPaused = true
-        send { it.pause() }
+        held = SystemClock.elapsedRealtime() + HOLD
+        if (prepared && m.isPlaying) rest(m)
+        send { it.pause(true) }
+    }
+
+    private fun rest(m: MediaPlayer) {
+        m.pause()
+        resting = true
+    }
+
+    private fun go(m: MediaPlayer) {
+        resting = false
+        m.start()
     }
 
     private suspend fun follow() {
@@ -186,7 +221,9 @@ class PhonePlayback : Service() {
                 if (mp != null) release()
                 showNote(s.track?.title ?: "Stopped", "Stopped")
             } else {
-                wantPaused = s.state == "paused"
+                val paused = s.state == "paused"
+                if (paused || SystemClock.elapsedRealtime() >= held) held = 0
+                wantPaused = paused || held != 0L
                 if (st.gen != stream?.gen) load(a, st, s.track)
                 keepUp(s)
                 report(a)
@@ -208,9 +245,14 @@ class PhonePlayback : Service() {
         title = track?.title ?: "barfoo"
         artist = listOfNotNull(track?.artist, track?.album).filter { it.isNotEmpty() }.joinToString(" · ")
         val m = mp
-        if (m != null && prepared && st.seekable && old?.seekable == true && old.path == st.path) {
+        // The same file, when no more than what follows the `?` is another.
+        val same = old != null && old.seekable && st.seekable && old.path.substringBefore('?') == st.path.substringBefore('?')
+        if (m != null && prepared && same) {
             stream = st
+            seeking = true
             m.seekTo((st.start * 1000).toInt())
+            // It may have been at its end.
+            resting = true
             return
         }
         release()
@@ -218,6 +260,8 @@ class PhonePlayback : Service() {
         Log.i("barfoo", "loading ${a.streamUrl(st)} from ${st.start} s")
         acquire()
         prepared = false
+        resting = false
+        seeking = false
         mp = MediaPlayer().apply {
             setAudioAttributes(
                 AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
@@ -225,13 +269,20 @@ class PhonePlayback : Service() {
             setOnPreparedListener { p ->
                 if (stream?.gen != st.gen) return@setOnPreparedListener
                 prepared = true
+                resting = true
                 if (st.seekable && st.start > 0) p.seekTo((st.start * 1000).toInt())
-                if (!wantPaused) p.start()
+                if (!wantPaused) go(p)
             }
-            setOnCompletionListener { finished(st, "ended") }
-            setOnErrorListener { _, what, extra ->
+            // The stream is another after a seek, so these take the one that is on then.
+            setOnSeekCompleteListener { p -> if (p === mp) seeking = false }
+            setOnCompletionListener { p -> if (p === mp && !seeking) finished("ended") }
+            setOnErrorListener { p, what, extra ->
                 Log.w("barfoo", "can't play ${st.path}: $what/$extra")
-                finished(st, "error")
+                if (p === mp) {
+                    finished("error")
+                    // This player is of no more use, for a seek either.
+                    prepared = false
+                }
                 true
             }
             setDataSource(a.streamUrl(st))
@@ -240,8 +291,9 @@ class PhonePlayback : Service() {
     }
 
     /** The stream ended or failed: say so once, at once, so the next track comes quickly. */
-    private fun finished(st: Stream, state: String) {
-        if (ended == st.gen || stream?.gen != st.gen) return
+    private fun finished(state: String) {
+        val st = stream ?: return
+        if (ended == st.gen) return
         ended = st.gen
         val at = position()
         val a = api ?: return
@@ -259,10 +311,10 @@ class PhonePlayback : Service() {
     private fun keepUp(s: Status) {
         val m = mp ?: return
         if (prepared && ended != stream?.gen) {
-            if (wantPaused && m.isPlaying) m.pause()
-            if (!wantPaused && !m.isPlaying) {
+            if (wantPaused && m.isPlaying) rest(m)
+            if (!wantPaused && resting) {
                 acquire()
-                m.start()
+                go(m)
             }
         }
         showNote(title, artist.ifEmpty { s.info }, playing = !wantPaused)

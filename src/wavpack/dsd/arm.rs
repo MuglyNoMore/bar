@@ -326,17 +326,8 @@ unsafe fn write_two(data: &[u8], state: &mut High, c: &mut Coder, out: &mut [u8]
     if data.len() < 2 || at >= limit {
         return at;
     }
-    let [a, b] = state.filters;
-    let mut filters = [
-        [a.f1, b.f1],
-        [a.f2, b.f2],
-        [a.f3, b.f3],
-        [a.f4, b.f4],
-        [a.f5, b.f5],
-        [a.slope, b.slope],
-        [a.factor, b.factor],
-        [a.value, b.value],
-    ];
+    let [a, b] = state.filters.map(|f| f.numbers());
+    let mut filters: [_; 8] = std::array::from_fn(|i| [a[i], b[i]]);
     let start = out.as_mut_ptr();
     let mut to = start.add(at);
     let (mut low, mut range) = (c.low as u64, c.range as u64);
@@ -407,9 +398,8 @@ unsafe fn write_two(data: &[u8], state: &mut High, c: &mut Coder, out: &mut [u8]
         settle!("315" "215"), settle!("316" "216"),
     }
     (c.low, c.range) = (low as u32, range as u32);
-    let [f1, f2, f3, f4, f5, slope, factor, value] = filters;
     for (i, g) in state.filters.iter_mut().enumerate() {
-        *g = Filter { f1: f1[i], f2: f2[i], f3: f3[i], f4: f4[i], f5: f5[i], slope: slope[i], factor: factor[i], value: value[i] };
+        *g = Filter::of(filters.map(|v| v[i]));
     }
     to.offset_from(start) as usize
 }

@@ -1,7 +1,6 @@
 """Orders of instructions for a Cortex-A55: a list scheduler that gives out registers on the way, tried many times over,
 and a climb from its best orders by the times they really take. See README.md."""
 import random, re, time
-from multiprocessing import Pool
 # What can't go together, by measurement on a Cortex-A55: l loads, L loads into a lane, h shifts by a register,
 # m multiplications, M those that add too, s stores, P stores of two registers, v whole vectors, S stores of them
 CLASH = {p for a, b in (l.split() for l in ('l lL', 'L L', 'h hMP', 'm mMS', 'M MPS', 'P PsS', 's sS', 'S S', 'v vLS', 'L S')) for q in b for p in (a+q, q+a)}

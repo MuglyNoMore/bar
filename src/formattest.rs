@@ -5,7 +5,7 @@
 
 use crate::profile::{self, Answer, Options, Step, Verdict};
 use serde_json::{json, Value};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -147,18 +147,26 @@ pub fn start(options: Options) -> Result<(), String> {
         Ok(())
     })?;
     std::thread::spawn(move || profile::run(options, tx, waiting));
-    std::thread::spawn(move || {
-        for step in steps {
-            with(|s| s.view.apply(step));
-        }
-        with(|s| {
-            if s.view.stage.running() {
-                s.view.apply(Step::Failed("the test stopped unexpectedly".into()));
-            }
-            s.answers = None;
-        });
-    });
+    std::thread::spawn(move || listen(steps));
     Ok(())
+}
+
+/// Show what a test tells, up to its last step. That is noticed under the lock under which it is applied, as another test may
+/// begin right after it.
+fn listen(steps: Receiver<Step>) {
+    let apply = |step| {
+        with(|s| {
+            s.view.apply(step);
+            let over = !s.view.stage.running();
+            if over {
+                s.answers = None;
+            }
+            over
+        })
+    };
+    if !steps.into_iter().any(apply) {
+        apply(Step::Failed("the test stopped unexpectedly".into()));
+    }
 }
 
 /// Answer question number `question`.
@@ -188,6 +196,50 @@ pub fn stop() {
 mod tests {
     use super::*;
 
+    /// The tests that use the one session take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    fn session(stage: Stage, question: u64) -> std::sync::mpsc::Receiver<Answer> {
+        let (tx, rx) = channel();
+        with(|s| *s = Session { view: View { stage, question, ..Default::default() }, answers: Some(tx) });
+        rx
+    }
+
+    /// A test begun right after another has ended isn't touched by what is left of that.
+    #[test]
+    fn an_old_test_leaves_the_next_alone() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, steps) = channel();
+        let _old = session(Stage::Finding, 0);
+        let old = std::thread::spawn(move || listen(steps));
+        tx.send(Step::Done("Done".into())).unwrap();
+        while running() {
+            std::thread::yield_now();
+        }
+        assert!(with(|s| s.answers.is_none()));
+        let answers = session(Stage::Finding, 0);
+        let _ = tx.send(Step::Survey(3));
+        drop(tx);
+        old.join().unwrap();
+        assert_eq!((view().stage, view().surveyed, view().summary.as_str()), (Stage::Finding, 0, ""));
+        stop();
+        assert_eq!(answers.try_iter().collect::<Vec<_>>(), [Answer::Stop]);
+        with(|s| *s = Session { view: View::default(), answers: None });
+    }
+
+    #[test]
+    fn a_test_without_a_last_step_has_failed() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, steps) = channel();
+        let _answers = session(Stage::Finding, 0);
+        tx.send(Step::Survey(3)).unwrap();
+        drop(tx);
+        listen(steps);
+        assert_eq!((view().stage, view().surveyed, view().summary.as_str()), (Stage::Ended, 3, "the test stopped unexpectedly"));
+        assert!(with(|s| s.answers.is_none()));
+        with(|s| *s = Session { view: View::default(), answers: None });
+    }
+
     #[test]
     fn steps_make_the_view() {
         let mut v = View { stage: Stage::Finding, ..Default::default() };
@@ -208,8 +260,8 @@ mod tests {
 
     #[test]
     fn late_answers_are_refused() {
-        let (tx, rx) = channel();
-        with(|s| *s = Session { view: View { stage: Stage::Asking, question: 5, ..Default::default() }, answers: Some(tx) });
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let rx = session(Stage::Asking, 5);
         assert!(answer(4, Answer::Plays).is_err());
         assert!(answer(5, Answer::Silent).is_ok());
         assert!(answer(5, Answer::Plays).is_err());

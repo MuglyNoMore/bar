@@ -1,73 +1,22 @@
 //! The rest of the right-click menu: File Operations > Delete, Send to playlist, Open
 //! containing folder, ReplayGain, Tagging and Utilities.
 
+use super::parts::{button_row, cancels, closes, confirm, drop_down, heading, label, message, padded, plural, stops, text_view, window};
 use super::Ui;
 use crate::rg::{self, Mode};
 use crate::tags;
 use crate::titlefmt::{self, Fields};
-use crate::track::Track;
+use crate::track::{file_name, Track};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use gtk4 as gtk;
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
-
-fn label(text: &str) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    l.set_xalign(0.0);
-    l
-}
-
-fn window(ui: &Ui, title: &str, width: i32, height: i32) -> gtk::Window {
-    gtk::Window::builder().title(title).transient_for(&ui.win).modal(true).default_width(width).default_height(height).build()
-}
-
-fn padded(spacing: i32) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Vertical, spacing);
-    for m in [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end] {
-        m(&b, 14);
-    }
-    b
-}
-
-fn button_row(labels: &[&str]) -> (gtk::Box, Vec<gtk::Button>) {
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    b.set_halign(gtk::Align::End);
-    let buttons: Vec<gtk::Button> = labels.iter().map(|l| gtk::Button::with_label(l)).collect();
-    if let Some(last) = buttons.last() {
-        last.add_css_class("suggested-action");
-    }
-    for x in &buttons {
-        b.append(x);
-    }
-    (b, buttons)
-}
-
-fn text_view() -> (gtk::ScrolledWindow, gtk::TextView) {
-    let v = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).wrap_mode(gtk::WrapMode::WordChar).build();
-    let s = gtk::ScrolledWindow::builder().child(&v).vexpand(true).hexpand(true).min_content_height(120).build();
-    (s, v)
-}
-
-fn message(ui: &Ui, text: &str) {
-    gtk::AlertDialog::builder().message(text).modal(true).build().show(Some(&ui.win));
-}
-
-/// Ask a yes/no question; `then` runs on yes.
-fn confirm(ui: &Ui, text: &str, detail: &str, yes: &str, then: impl FnOnce() + 'static) {
-    let d = gtk::AlertDialog::builder().message(text).detail(detail).buttons(["Cancel", yes]).cancel_button(0).default_button(1).modal(true).build();
-    d.choose(Some(&ui.win), gio::Cancellable::NONE, move |r| {
-        if r == Ok(1) {
-            then();
-        }
-    });
-}
 
 /// How often what a job has done to files is shown in the playlists: each time is a pass over
 /// every one of them.
@@ -94,20 +43,15 @@ pub(super) fn read_first<T: Send + 'static>(ui: &Rc<Ui>, what: &str, read: impl 
         let got = match rx.try_recv() {
             Err(TryRecvError::Empty) if !cancel.load(Ordering::Relaxed) => {
                 if waiting.is_none() && started.elapsed() > Duration::from_millis(300) {
-                    let win = window(&ui, &what, 320, 0);
+                    let win = window(&ui.win, &what, 320, 0);
                     let root = padded(10);
-                    let (bbox, b) = button_row(&["Cancel"]);
-                    b[0].remove_css_class("suggested-action");
+                    let (bbox, [stop]) = button_row(["Cancel"]);
+                    stop.remove_css_class("suggested-action");
                     root.append(&label(&format!("{what}…")));
                     root.append(&bbox);
                     win.set_child(Some(&root));
-                    let w = win.clone();
-                    b[0].connect_clicked(move |_| w.close());
-                    let c = cancel.clone();
-                    win.connect_close_request(move |_| {
-                        c.store(true, Ordering::Relaxed);
-                        glib::Propagation::Proceed
-                    });
+                    closes(&stop, &win);
+                    cancels(&win, &cancel);
                     win.present();
                     waiting = Some(win);
                 }
@@ -133,7 +77,8 @@ pub(super) fn each<T, R>(items: &[T], cancel: &AtomicBool, f: impl FnMut(&T) -> 
     items.iter().take_while(|_| !cancel.load(Ordering::Relaxed)).map(f).collect()
 }
 
-fn selected(ui: &Ui) -> Vec<Track> {
+/// Copies of the selected tracks.
+pub(super) fn selected(ui: &Ui) -> Vec<Track> {
     ui.selected().iter().map(|t| (**t).clone()).collect()
 }
 
@@ -150,78 +95,90 @@ pub(super) fn taggable(ui: &Ui) -> Vec<Track> {
     selected(ui).into_iter().filter(|t| tags::taggable(t) && seen.insert((t.path.clone(), t.subtrack))).collect()
 }
 
+/// Change these fields of a track's tags.
+fn write(t: &Track, changes: &Fields) -> anyhow::Result<()> {
+    tags::write_t(t, &tags::read_t(t)?, changes)
+}
+
 /// Run `work` on each file in the background with a progress window, then read the files
 /// back so the playlist shows what changed. The window stays open with a summary: for each
 /// file what changed (tags, pictures, size...), then the files left as they were.
-pub(super) fn batch(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize, &Track) -> anyhow::Result<()> + Send + 'static) {
+pub(super) fn batch(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize, &Track) -> anyhow::Result<()> + Send + Sync + 'static) {
     batch_noted(ui, title, tracks, move |i, t| work(i, t).map(|_| None));
 }
 
+/// Most files that a batch works on at once: on a share most of the time is waiting.
+const AT_ONCE: usize = 4;
+
 /// `batch`, where the work may also say what it did to a file (lines put ahead of the changes
 /// seen in the file).
-pub(super) fn batch_noted(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize, &Track) -> anyhow::Result<Option<String>> + Send + 'static) {
+pub(super) fn batch_noted(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize, &Track) -> anyhow::Result<Option<String>> + Send + Sync + 'static) {
     use super::changes::{self, Snapshot};
     if tracks.is_empty() {
         return message(ui, "None of the selected files can be changed this way (disc images, cue sheets and some formats can't).");
     }
     let n = tracks.len();
-    let win = window(ui, title, 760, 160);
+    let win = window(&ui.win, title, 760, 160);
     let root = padded(8);
     let status = label(&format!("{title}: 0 of {n}"));
     let bar = gtk::ProgressBar::new();
-    let (scroll, log) = text_view();
-    log.set_wrap_mode(gtk::WrapMode::None);
+    let (scroll, log) = text_view(gtk::WrapMode::None, 120);
     scroll.set_visible(false);
-    let (bbox, b) = button_row(&["Cancel"]);
+    let (bbox, [stop]) = button_row(["Cancel"]);
     root.append(&status);
     root.append(&bar);
     root.append(&scroll);
     root.append(&bbox);
     win.set_child(Some(&root));
     win.present();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let finished = Rc::new(Cell::new(false));
-    {
-        let (cancel, finished, w) = (cancel.clone(), finished.clone(), win.clone());
-        b[0].connect_clicked(move |_| {
-            if finished.get() {
-                w.close();
-            } else {
-                cancel.store(true, Ordering::Relaxed);
-            }
-        });
-    }
-    {
-        let cancel = cancel.clone();
-        win.connect_close_request(move |_| {
-            cancel.store(true, Ordering::Relaxed);
-            glib::Propagation::Proceed
-        });
-    }
+    let (cancel, finished) = stops(&stop, &win);
     let (tx, rx) = channel();
-    let list = tracks.clone();
-    let c = cancel.clone();
-    std::thread::spawn(move || {
-        for (i, t) in list.iter().enumerate() {
-            if c.load(Ordering::Relaxed) {
-                break;
-            }
-            let before = Snapshot::take(t);
-            let r = work(i, t).map(|note| {
-                let after = Snapshot::take(t);
-                let mut lines: Vec<String> = note.iter().flat_map(|n| n.lines().map(str::to_string)).collect();
-                lines.extend(changes::describe(&before, &after));
-                let art = before.folder_picture_changed(&after).then(|| crate::art::folder_of(&t.path));
-                (lines, art, crate::decode::probe_every(&t.path).unwrap_or_default())
-            });
-            let _ = tx.send((i, r.map_err(|e| format!("{e:#}"))));
+    let job = ui.begin_job(&cancel);
+    // The tracks of one file one after another, several files at once.
+    let mut files: Vec<Vec<usize>> = Vec::new();
+    let mut of: HashMap<&str, usize> = HashMap::new();
+    for (i, t) in tracks.iter().enumerate() {
+        let f = *of.entry(t.path.as_str()).or_insert(files.len());
+        if f == files.len() {
+            files.push(Vec::new());
         }
-    });
+        files[f].push(i);
+    }
+    let threads = crate::readers::start(tracks.iter().map(|t| t.path.as_str())).min(AT_ONCE).min(files.len());
+    let shared = Arc::new((tracks.clone(), files, AtomicUsize::new(0), work));
+    for _ in 0..threads {
+        let (shared, tx, c) = (shared.clone(), tx.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let (list, files, next, work) = &*shared;
+            while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                for &i in file {
+                    if c.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let t = &list[i];
+                    let before = Snapshot::take(t);
+                    // A fault with one file is told as an error of that file, and the others go on.
+                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(i, t)));
+                    let r = done.unwrap_or_else(|e| Err(anyhow::anyhow!("barfoo failed ({})", crate::errlog::panic_text(&*e)))).map(|note| {
+                        let after = Snapshot::take(t);
+                        let mut lines: Vec<String> = note.iter().flat_map(|n| n.lines().map(str::to_string)).collect();
+                        lines.extend(changes::describe(&before, &after));
+                        let art = before.folder_picture_changed(&after).then(|| crate::art::folder_of(&t.path));
+                        (lines, art, crate::decode::probe_every(&t.path).ok())
+                    });
+                    let _ = tx.send((i, r.map_err(|e| format!("{e:#}"))));
+                }
+            }
+        });
+    }
+    drop(tx);
     let (ui, title) = (ui.clone(), title.to_string());
     let (mut errors, mut changed, mut done) = (0, 0, 0);
     let mut unchanged: Vec<String> = Vec::new();
     let mut last_folder = String::new();
     let (mut fresh_files, mut shown_at) = (HashMap::new(), std::time::Instant::now());
+    // Results that came before those of tracks further up, and the track whose turn it is.
+    let (mut early, mut turn) = (std::collections::BTreeMap::new(), 0);
     let show = {
         let (scroll, win) = (scroll.clone(), win.clone());
         move || {
@@ -232,7 +189,22 @@ pub(super) fn batch_noted(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: im
         }
     };
     glib::timeout_add_local(Duration::from_millis(50), move || loop {
-        let got = rx.try_recv();
+        let _job = &job;
+        let got = match early.remove(&turn) {
+            Some(r) => Ok((turn, r)),
+            None => match rx.try_recv() {
+                Ok((i, r)) if i != turn => {
+                    early.insert(i, r);
+                    continue;
+                }
+                // Stopped: some in between were never done.
+                Err(TryRecvError::Disconnected) => early.pop_first().ok_or(TryRecvError::Disconnected),
+                got => got,
+            },
+        };
+        if let Ok((i, _)) = &got {
+            turn = i + 1;
+        }
         if shown_at.elapsed() >= SHOW_EVERY || matches!(got, Err(TryRecvError::Disconnected)) {
             ui.apply_reprobe(&std::mem::take(&mut fresh_files));
             shown_at = std::time::Instant::now();
@@ -254,7 +226,9 @@ pub(super) fn batch_noted(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: im
                 };
                 match r {
                     Ok((lines, art, fresh)) => {
-                        fresh_files.insert(tracks[i].path.clone(), fresh);
+                        if let Some(fresh) = fresh {
+                            fresh_files.insert(tracks[i].path.clone(), fresh);
+                        }
                         if let Some(dir) = art {
                             ui.art_refresh(&dir);
                         }
@@ -297,7 +271,7 @@ pub(super) fn batch_noted(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: im
                     parts.push(format!("stopped, {} not done", n - done));
                 }
                 status.set_text(&format!("{title}: {}", parts.join(", ")));
-                b[0].set_label("Close");
+                stop.set_label("Close");
                 return glib::ControlFlow::Break;
             }
         }
@@ -313,43 +287,34 @@ pub fn send_to_playlist(ui: &Rc<Ui>) {
         return;
     }
     let lists: Vec<(i64, String)> = ui.db.borrow().playlists().unwrap_or_default();
-    let win = window(ui, "Send to playlist", 420, 0);
+    let win = window(&ui.win, "Send to playlist", 420, 0);
     let root = padded(10);
     let mut names: Vec<String> = lists.iter().map(|(_, n)| n.clone()).collect();
     names.push("New playlist…".into());
-    let pick = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let pick = drop_down(&names);
     let name = gtk::Entry::builder().placeholder_text("Name of the new playlist").visible(lists.is_empty()).build();
-    if lists.is_empty() {
-        pick.set_selected(0);
-    }
     {
         let (name, n) = (name.clone(), lists.len() as u32);
         pick.connect_selected_notify(move |d| name.set_visible(d.selected() == n));
     }
-    let (bbox, b) = button_row(&["Cancel", "Send"]);
-    root.append(&label(&format!("Copy {} track{} to:", tracks.len(), if tracks.len() == 1 { "" } else { "s" })));
+    let (bbox, [cancel, send]) = button_row(["Cancel", "Send"]);
+    root.append(&label(&format!("Copy {} track{} to:", tracks.len(), plural(tracks.len()))));
     root.append(&pick);
     root.append(&name);
     root.append(&bbox);
     win.set_child(Some(&root));
-    {
-        let w = win.clone();
-        b[0].connect_clicked(move |_| w.close());
-    }
+    closes(&cancel, &win);
     {
         let (ui, w) = (ui.clone(), win.clone());
-        b[1].connect_clicked(move |_| {
+        send.connect_clicked(move |_| {
             let i = pick.selected() as usize;
             let id = if i < lists.len() {
                 lists[i].0
             } else {
                 let n = name.text().trim().to_string();
                 let n = if n.is_empty() { format!("Playlist {}", lists.len() + 1) } else { n };
-                match ui.db.borrow().create_playlist(&n) {
-                    Ok(id) => {
-                        ui.add_tab(id, &n);
-                        id
-                    }
+                match ui.add_playlist(&n) {
+                    Ok(id) => id,
                     Err(e) => return message(&ui, &format!("Could not create the playlist: {e:#}")),
                 }
             };
@@ -434,20 +399,26 @@ pub fn delete(ui: &Rc<Ui>) {
         if t.subtrack != 0 || t.path.to_lowercase().ends_with(".cue") {
             skipped += 1;
         } else if seen.insert(t.path.clone()) {
-            // A hybrid WavPack is two files.
-            let along = crate::wavpack::existing_correction(&t.path);
             files.push(t.path);
-            files.extend(along);
         }
     }
     if files.is_empty() {
         return message(ui, "Tracks of cue sheets and disc images are not deleted from here: their file holds the other tracks too.");
     }
-    let win = window(ui, "Confirm file removal", 620, 380);
+    // A hybrid WavPack is two files. Looked for on a thread: on a share that takes a while.
+    read_first(ui, "Looking for the files", move |cancel| {
+        let names: Vec<String> = each(&files, cancel, |f| [Some(f.clone()), crate::wavpack::existing_correction(f)]).into_iter().flatten().flatten().collect();
+        (files, names)
+    }, move |ui, (files, names)| delete_window(ui, files, names, skipped));
+}
+
+fn delete_window(ui: &Rc<Ui>, files: Vec<String>, names: Vec<String>, skipped: usize) {
+    let win = window(&ui.win, "Confirm file removal", 620, 380);
     let root = padded(10);
-    root.append(&label(&format!("Delete {} file{} from disk?", files.len(), if files.len() == 1 { "" } else { "s" })));
-    let (scroll, view) = text_view();
-    view.buffer().set_text(&files.join("\n"));
+    let question = label(&format!("Delete {} file{} from disk?", names.len(), plural(names.len())));
+    root.append(&question);
+    let (scroll, view) = text_view(gtk::WrapMode::WordChar, 120);
+    view.buffer().set_text(&names.join("\n"));
     root.append(&scroll);
     if skipped > 0 {
         let l = label(&format!("{skipped} track{} of cue sheets or disc images left alone.", if skipped == 1 { " is" } else { "s are" }));
@@ -463,42 +434,56 @@ pub fn delete(ui: &Rc<Ui>) {
     root.append(&trash);
     root.append(&now);
     root.append(&prune);
-    let (bbox, b) = button_row(&["Cancel", "Delete"]);
-    b[1].remove_css_class("suggested-action");
-    b[1].add_css_class("destructive-action");
+    let (bbox, [cancel, delete]) = button_row(["Cancel", "Delete"]);
+    delete.remove_css_class("suggested-action");
+    delete.add_css_class("destructive-action");
     root.append(&bbox);
     win.set_child(Some(&root));
-    {
-        let w = win.clone();
-        b[0].connect_clicked(move |_| w.close());
-    }
+    closes(&cancel, &win);
     {
         let (ui, w) = (ui.clone(), win.clone());
-        b[1].connect_clicked(move |_| {
+        delete.connect_clicked(move |b| {
+            b.set_sensitive(false);
+            let cancel = Arc::new(AtomicBool::new(false));
+            cancels(&w, &cancel);
+            let job = ui.begin_job(&cancel);
+            let (ui, w, question) = (ui.clone(), w.clone(), question.clone());
+            let (now, prune) = (now.is_active(), prune.is_active());
+            let (n, mut left) = (files.len(), files.clone().into_iter());
             let mut gone = HashSet::new();
             let mut errors = Vec::new();
-            for f in &files {
-                let r = if now.is_active() {
-                    std::fs::remove_file(f).map_err(|e| e.to_string())
-                } else {
-                    gio::File::for_path(f).trash(gio::Cancellable::NONE).map_err(|e| e.to_string())
-                };
-                match r {
-                    Ok(()) => {
-                        let _ = ui.db.borrow().delete_path(f);
-                        if prune.is_active() {
-                            crate::fileops::remove_empty_folders(Path::new(f));
+            // One file each time the window has nothing else to do.
+            glib::idle_add_local(move || {
+                let _job = &job;
+                if let Some(f) = left.next().filter(|_| !cancel.load(Ordering::Relaxed)) {
+                    let r = crate::fileops::delete(&f, |p| {
+                        if now {
+                            std::fs::remove_file(p).map_err(|e| e.to_string())
+                        } else {
+                            gio::File::for_path(p).trash(gio::Cancellable::NONE).map_err(|e| e.to_string())
                         }
-                        gone.insert(f.clone());
+                    });
+                    match r {
+                        Ok(rest) => {
+                            let _ = ui.db.borrow().delete_path(&f);
+                            if prune {
+                                crate::fileops::remove_empty_folders(Path::new(&f));
+                            }
+                            gone.insert(f);
+                            errors.extend(rest);
+                        }
+                        Err(e) => errors.push(e),
                     }
-                    Err(e) => errors.push(format!("{f}: {e}")),
+                    question.set_text(&format!("Deleting: {} of {n}", n - left.len()));
+                    return glib::ControlFlow::Continue;
                 }
-            }
-            ui.remove_paths(&gone);
-            w.close();
-            if !errors.is_empty() {
-                message(&ui, &format!("Some files could not be deleted:\n\n{}", errors.join("\n")));
-            }
+                ui.remove_paths(&gone);
+                w.close();
+                if !errors.is_empty() {
+                    message(&ui, &format!("Some files could not be deleted:\n\n{}", errors.join("\n")));
+                }
+                glib::ControlFlow::Break
+            });
         });
     }
     win.present();
@@ -514,33 +499,22 @@ pub fn replaygain(ui: &Rc<Ui>, mode: Mode) {
         return;
     }
     let n = tracks.len();
-    let win = window(ui, "ReplayGain scan", 560, 140);
+    let win = window(&ui.win, "ReplayGain scan", 560, 140);
     win.set_modal(false);
     let root = padded(8);
-    let status = label(&format!("Scanning {n} track{}…", if n == 1 { "" } else { "s" }));
+    let status = label(&format!("Scanning {n} track{}…", plural(n)));
     let bar = gtk::ProgressBar::new();
-    let (bbox, b) = button_row(&["Cancel"]);
+    let (bbox, [stop]) = button_row(["Cancel"]);
     root.append(&status);
     root.append(&bar);
     root.append(&bbox);
     win.set_child(Some(&root));
     win.present();
     let cancel = Arc::new(AtomicBool::new(false));
-    {
-        let (c, w) = (cancel.clone(), win.clone());
-        b[0].connect_clicked(move |_| {
-            c.store(true, Ordering::Relaxed);
-            w.close();
-        });
-    }
-    {
-        let cancel = cancel.clone();
-        win.connect_close_request(move |_| {
-            cancel.store(true, Ordering::Relaxed);
-            glib::Propagation::Proceed
-        });
-    }
+    closes(&stop, &win);
+    cancels(&win, &cancel);
     let rx = rg::spawn(tracks.clone(), None, cancel.clone());
+    let job = ui.begin_job(&cancel);
     let mut at = vec![0.0; n];
     let mut finished = false;
     let mut results: Vec<Option<Result<rg::Measure, String>>> = vec![None; n];
@@ -548,14 +522,21 @@ pub fn replaygain(ui: &Rc<Ui>, mode: Mode) {
     let audio: f64 = tracks.iter().map(|t| t.duration).sum();
     let ui = ui.clone();
     glib::timeout_add_local(Duration::from_millis(100), move || {
-        while let Ok(p) = rx.try_recv() {
-            match p {
-                rg::Progress::At(i, f) => at[i] = f,
-                rg::Progress::Done(i, r) => {
+        let _job = &job;
+        loop {
+            match rx.try_recv() {
+                Ok(rg::Progress::At(i, f)) => at[i] = f,
+                Ok(rg::Progress::Done(i, r)) => {
                     at[i] = 1.0;
                     results[i] = Some(r);
                 }
-                rg::Progress::Finished => finished = true,
+                Ok(rg::Progress::Finished) => finished = true,
+                Err(TryRecvError::Empty) => break,
+                // Over, also where a fault ended one of the threads.
+                Err(TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
             }
         }
         if finished {
@@ -579,7 +560,7 @@ pub fn replaygain(ui: &Rc<Ui>, mode: Mode) {
         let f = at.iter().sum::<f64>() / n as f64;
         bar.set_fraction(f);
         let speed = audio * f / started.elapsed().as_secs_f64().max(0.1);
-        status.set_text(&format!("Scanning {n} track{}… {speed:.0}x realtime", if n == 1 { "" } else { "s" }));
+        status.set_text(&format!("Scanning {n} track{}… {speed:.0}x realtime", plural(n)));
         glib::ControlFlow::Continue
     });
 }
@@ -594,13 +575,11 @@ fn show_results(ui: &Rc<Ui>, mode: Mode, tracks: &[Track], fields: &[Fields], re
         .collect();
     let album_of = rg::albums(&keys, &measures);
 
-    let win = window(ui, "ReplayGain scan results", 900, 480);
+    let win = window(&ui.win, "ReplayGain scan results", 900, 480);
     let root = padded(8);
     let grid = gtk::Grid::builder().row_spacing(4).column_spacing(18).build();
     for (c, h) in ["Name", "Track gain", "Track peak", "Album gain", "Album peak"].iter().enumerate() {
-        let l = label(h);
-        l.add_css_class("heading");
-        grid.attach(&l, c as i32, 0, 1, 1);
+        grid.attach(&heading(h), c as i32, 0, 1, 1);
     }
     // track -> fields to write
     let mut writes: Vec<(Track, Fields)> = Vec::new();
@@ -651,28 +630,21 @@ fn show_results(ui: &Rc<Ui>, mode: Mode, tracks: &[Track], fields: &[Fields], re
     }
     root.append(&gtk::ScrolledWindow::builder().child(&grid).vexpand(true).build());
     if not_writable > 0 {
-        let l = label(&format!("{not_writable} track{} can't be tagged (cue sheets over files with tags of their own): shown only.",
-            if not_writable == 1 { "" } else { "s" }));
+        let l = label(&format!("{not_writable} track{} can't be tagged (cue sheets over files with tags of their own): shown only.", plural(not_writable)));
         l.add_css_class("dim-label");
         root.append(&l);
     }
-    let (bbox, b) = button_row(&["Cancel", "Update file tags"]);
-    b[1].set_sensitive(!writes.is_empty());
+    let (bbox, [cancel, update]) = button_row(["Cancel", "Update file tags"]);
+    update.set_sensitive(!writes.is_empty());
     root.append(&bbox);
     win.set_child(Some(&root));
-    {
-        let w = win.clone();
-        b[0].connect_clicked(move |_| w.close());
-    }
+    closes(&cancel, &win);
     {
         let (ui, w) = (ui.clone(), win.clone());
-        b[1].connect_clicked(move |_| {
+        update.connect_clicked(move |_| {
             w.close();
             let (list, changes): (Vec<Track>, Vec<Fields>) = writes.iter().cloned().unzip();
-            batch(&ui, "Writing ReplayGain tags", list, move |i, t| {
-                let cur = tags::read_t(t)?;
-                tags::write_t(t, &cur, &changes[i])
-            });
+            batch(&ui, "Writing ReplayGain tags", list, move |i, t| write(t, &changes[i]));
         });
     }
     win.present();
@@ -693,11 +665,7 @@ pub fn auto_track_number(ui: &Rc<Ui>) {
     let list = taggable(ui);
     let n = list.len();
     batch(ui, "Numbering tracks", list, move |i, t| {
-        let cur = tags::read_t(t)?;
-        let mut f = Fields::new();
-        f.insert("tracknumber".into(), format!("{:02}", i + 1));
-        f.insert("totaltracks".into(), n.to_string());
-        tags::write_t(t, &cur, &f)
+        write(t, &Fields::from([("tracknumber".into(), format!("{:02}", i + 1)), ("totaltracks".into(), n.to_string())]))
     });
 }
 
@@ -707,7 +675,7 @@ fn pattern_dialog(
     title: &'static str,
     first: (&'static str, &'static str),
     second: (&'static str, &'static str),
-    compute: Rc<dyn Fn(&str, &str, &Track, &Fields) -> Option<Fields>>,
+    compute: Rc<dyn Fn(&str, &str, &Fields) -> Option<Fields>>,
 ) {
     let list = taggable(ui);
     if list.is_empty() {
@@ -724,42 +692,42 @@ fn pattern_window(
     title: &'static str,
     first: (&str, &str),
     second: (&str, &str),
-    compute: Rc<dyn Fn(&str, &str, &Track, &Fields) -> Option<Fields>>,
+    compute: Rc<dyn Fn(&str, &str, &Fields) -> Option<Fields>>,
     list: Vec<Track>,
     fields: Rc<Vec<Fields>>,
 ) {
-    let win = window(ui, title, 760, 480);
+    let win = window(&ui.win, title, 760, 480);
     let root = padded(8);
     let grid = gtk::Grid::builder().row_spacing(8).column_spacing(12).build();
     let a = gtk::Entry::builder().text(first.1).hexpand(true).build();
-    let b2 = gtk::Entry::builder().text(second.1).hexpand(true).build();
+    let b = gtk::Entry::builder().text(second.1).hexpand(true).build();
     grid.attach(&label(first.0), 0, 0, 1, 1);
     grid.attach(&a, 1, 0, 1, 1);
     grid.attach(&label(second.0), 0, 1, 1, 1);
-    grid.attach(&b2, 1, 1, 1, 1);
+    grid.attach(&b, 1, 1, 1, 1);
     root.append(&grid);
     root.append(&label("Preview"));
-    let (scroll, view) = text_view();
+    let (scroll, view) = text_view(gtk::WrapMode::WordChar, 120);
     root.append(&scroll);
-    let (bbox, b) = button_row(&["Cancel", "Write tags"]);
+    let (bbox, [cancel, ok]) = button_row(["Cancel", "Write tags"]);
     root.append(&bbox);
     win.set_child(Some(&root));
     let refresh = {
-        let (a, b2, view, list, fields, compute, ok) = (a.clone(), b2.clone(), view.clone(), list.clone(), fields.clone(), compute.clone(), b[1].clone());
+        let (a, b, view, list, fields, compute, ok) = (a.clone(), b.clone(), view.clone(), list.clone(), fields.clone(), compute.clone(), ok.clone());
         Rc::new(move || {
             let mut text = String::new();
             let mut any = false;
             for (i, (t, f)) in list.iter().zip(fields.iter()).enumerate() {
                 if i >= 200 {
                     // Beyond what is shown, only whether there is anything to write.
-                    any |= compute(&a.text(), &b2.text(), t, f).is_some();
+                    any |= compute(&a.text(), &b.text(), f).is_some();
                     if any {
                         break;
                     }
                     continue;
                 }
-                let name = Path::new(&t.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                match compute(&a.text(), &b2.text(), t, f) {
+                let name = file_name(&t.path);
+                match compute(&a.text(), &b.text(), f) {
                     Some(out) => {
                         any = true;
                         let shown: Vec<String> = out.iter().map(|(k, v)| format!("{} = {v}", k.to_uppercase())).collect();
@@ -772,31 +740,25 @@ fn pattern_window(
             view.buffer().set_text(&text);
         })
     };
-    for e in [&a, &b2] {
+    for e in [&a, &b] {
         let r = refresh.clone();
         e.connect_changed(move |_| r());
     }
     refresh();
-    {
-        let w = win.clone();
-        b[0].connect_clicked(move |_| w.close());
-    }
+    closes(&cancel, &win);
     {
         let (ui, w) = (ui.clone(), win.clone());
-        b[1].connect_clicked(move |_| {
+        ok.connect_clicked(move |_| {
             let mut todo = Vec::new();
             let mut changes = Vec::new();
             for (t, f) in list.iter().zip(fields.iter()) {
-                if let Some(out) = compute(&a.text(), &b2.text(), t, f) {
+                if let Some(out) = compute(&a.text(), &b.text(), f) {
                     todo.push(t.clone());
                     changes.push(out);
                 }
             }
             w.close();
-            batch(&ui, title, todo, move |i, t| {
-                let cur = tags::read_t(t)?;
-                tags::write_t(t, &cur, &changes[i])
-            });
+            batch(&ui, title, todo, move |i, t| write(t, &changes[i]));
         });
     }
     win.present();
@@ -808,7 +770,7 @@ pub fn format_from_fields(ui: &Rc<Ui>) {
         "Format from other fields",
         ("Destination field", "title"),
         ("Formatting pattern", "[%artist% - ]%title%"),
-        Rc::new(|field, pattern, _, f| {
+        Rc::new(|field, pattern, f| {
             let field = field.trim().to_lowercase();
             if field.is_empty() || tags::TECHNICAL.contains(&field.as_str()) {
                 return None;
@@ -824,7 +786,7 @@ pub fn fill_values(ui: &Rc<Ui>) {
         "Automatically fill values",
         ("Source", "%filename%"),
         ("Pattern", "%tracknumber% - %title%"),
-        Rc::new(|source, pattern, _, f| parse_fill(pattern, &titlefmt::format(source, f))),
+        Rc::new(|source, pattern, f| parse_fill(pattern, &titlefmt::format(source, f))),
     );
 }
 
@@ -883,13 +845,13 @@ pub fn optimize(ui: &Rc<Ui>, minimize: bool) {
     batch(ui, title, writable(ui), move |_, t| tags::optimize(&t.path, minimize));
 }
 
-/// Utilities > Optimize MP4 layout: the MP4 tidy-up, on the selected files of that format.
-pub fn format_tidy(ui: &Rc<Ui>, ext: &'static [&'static str], title: &'static str) {
-    let list: Vec<Track> = writable(ui).into_iter().filter(|t| ext.contains(&tags::ext(&t.path).as_str())).collect();
+/// Utilities > Optimize MP4 layout: the selected MP4 files at their smallest.
+pub fn optimize_mp4(ui: &Rc<Ui>) {
+    let list: Vec<Track> = writable(ui).into_iter().filter(|t| matches!(tags::ext(&t.path).as_str(), "m4a" | "mp4")).collect();
     if list.is_empty() {
-        return message(ui, &format!("{title}: none of the selected files is {}.", ext.join(" or ").to_uppercase()));
+        return message(ui, "Optimizing MP4 layout: none of the selected files is M4A OR MP4.");
     }
-    batch(ui, title, list, |_, t| tags::optimize(&t.path, true));
+    batch(ui, "Optimizing MP4 layout", list, |_, t| tags::optimize(&t.path, true));
 }
 
 /// Utilities > Rebuild MP3 stream: repair each selected MP3 (see `mp3fix`), listing what was
@@ -914,8 +876,8 @@ fn confirm_remove_pictures(ui: &Rc<Ui>, list: Vec<Track>) {
     }
     let ui2 = ui.clone();
     confirm(
-        ui,
-        &format!("Remove the embedded pictures from {} file{}?", list.len(), if list.len() == 1 { "" } else { "s" }),
+        &ui.win,
+        &format!("Remove the embedded pictures from {} file{}?", list.len(), plural(list.len())),
         "Use with caution: this can't be undone.",
         "Remove pictures",
         move || batch(&ui2, "Removing pictures", list, |_, t| tags::clear_pictures(&t.path)),
@@ -933,8 +895,8 @@ pub fn remove_tags(ui: &Rc<Ui>) {
     }
     let ui2 = ui.clone();
     confirm(
-        ui,
-        &format!("Remove all tags from {} file{}?", list.len(), if list.len() == 1 { "" } else { "s" }),
+        &ui.win,
+        &format!("Remove all tags from {} file{}?", list.len(), plural(list.len())),
         "This will irreversibly erase the metadata of the selected tracks, embedded pictures included. The audio is not touched.",
         "Remove tags",
         move || batch(&ui2, "Removing tags", list, |_, t| tags::remove_all(&t.path)),
@@ -972,7 +934,7 @@ pub fn sanitize(ui: &Rc<Ui>) {
     if list.is_empty() {
         return message(ui, "None of the selected files can be tagged.");
     }
-    let win = window(ui, "Tag sanitizer", 620, 0);
+    let win = window(&ui.win, "Tag sanitizer", 620, 0);
     let root = padded(8);
     root.append(&label("Fields to keep, separated by commas:"));
     let retain = gtk::Entry::builder().text(tags::SANITIZE_RETAIN).hexpand(true).build();
@@ -987,16 +949,13 @@ pub fn sanitize(ui: &Rc<Ui>) {
     root.append(&rg);
     root.append(&year);
     root.append(&disc);
-    let (bbox, b) = button_row(&["Cancel", "Start"]);
+    let (bbox, [cancel, start]) = button_row(["Cancel", "Start"]);
     root.append(&bbox);
     win.set_child(Some(&root));
-    {
-        let w = win.clone();
-        b[0].connect_clicked(move |_| w.close());
-    }
+    closes(&cancel, &win);
     {
         let (ui, w) = (ui.clone(), win.clone());
-        b[1].connect_clicked(move |_| {
+        start.connect_clicked(move |_| {
             let s = tags::Sanitize {
                 retain: retain.text().split(',').map(|f| f.trim().to_lowercase()).filter(|f| !f.is_empty()).collect(),
                 keep_replaygain: rg.is_active(),
@@ -1009,7 +968,10 @@ pub fn sanitize(ui: &Rc<Ui>) {
                 },
             };
             w.close();
-            batch(&ui, "Sanitizing tags", list.clone(), move |_, t| tags::sanitize(&t.path, &s));
+            batch_noted(&ui, "Sanitizing tags", list.clone(), move |_, t| {
+                let saved = tags::sanitize(&t.path, &s)?;
+                Ok(saved.map(|p| format!("saved {} as the folder's picture", p.file_name().unwrap_or_default().to_string_lossy())))
+            });
         });
     }
     win.present();

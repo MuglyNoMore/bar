@@ -136,8 +136,7 @@ pub(super) unsafe fn write<const N: usize>(data: &[u8], state: &mut High, c: &mu
     if len == 0 || at >= limit {
         return at;
     }
-    let [a, b] = state.filters;
-    let pair = |x: i32, y: i32| [x, y, 0, 0];
+    let [a, b] = state.filters.map(|f| f.numbers());
     let start = out.as_mut_ptr();
     let mut w = Work {
         table: state.table,
@@ -145,16 +144,7 @@ pub(super) unsafe fn write<const N: usize>(data: &[u8], state: &mut High, c: &mu
         end: data.as_ptr().add(len * N),
         limit: start.add(limit),
         _to_a_multiple_of_16: 0,
-        filters: [
-            pair(a.f1, b.f1),
-            pair(a.f2, b.f2),
-            pair(a.f3, b.f3),
-            pair(a.f4, b.f4),
-            pair(a.f5, b.f5),
-            pair(a.slope, b.slope),
-            pair(a.factor, b.factor),
-            pair(a.value, b.value),
-        ],
+        filters: std::array::from_fn(|i| [a[i], b[i], 0, 0]),
         ones: [[ONE; 4], [1; 4], [512; 4]],
     };
     let mut to = start.add(at);
@@ -253,9 +243,9 @@ pub(super) unsafe fn write<const N: usize>(data: &[u8], state: &mut High, c: &mu
     }
     (c.low, c.range) = (low as u32, range as u32);
     state.table = w.table;
-    let [f1, f2, f3, f4, f5, slope, factor, value] = w.filters;
-    for (i, g) in state.filters.iter_mut().enumerate() {
-        *g = Filter { f1: f1[i], f2: f2[i], f3: f3[i], f4: f4[i], f5: f5[i], slope: slope[i], factor: factor[i], value: value[i] };
+    // Of one channel the vectors' second lane is worth nothing, and the other's filter stays for the next block of two.
+    for (i, g) in state.filters[..N].iter_mut().enumerate() {
+        *g = Filter::of(w.filters.map(|v| v[i]));
     }
     to.offset_from(start) as usize
 }

@@ -46,6 +46,8 @@ $Rest = @($Rest | Where-Object { $_ })
 $test = $Rest.Count -gt 0 -and $Rest[0] -eq 'test'
 $Rest = @($Rest | Select-Object -Skip ([int]$test))
 if ($test) {
+    # The tests compare with the ffmpeg program and make files with it. Its libraries have the names of barfoo's, which come first.
+    $env:PATH = "$deps\bin;$env:VCPKG_ROOT\barfoo-tests\x64-windows-release\tools\ffmpeg;$env:PATH"
     $cargo = @('test', '--release') + $features + $Rest
 } else {
     # The walrus as the program's icon: made into a resource, which goes to the linker.
@@ -61,7 +63,7 @@ Push-Location $repo
 try { cargo @cargo } finally { Pop-Location }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if (-not $test) {
-    $out = "$repo\target\release"
+    $out = if ($env:CARGO_TARGET_DIR) { "$env:CARGO_TARGET_DIR\release" } else { "$repo\target\release" }
     Copy-Item "$deps\bin\*.dll" $out
     if (-not $DaemonOnly) {
         # GLib starts this for the message bus that keeps barfoo to one running copy.

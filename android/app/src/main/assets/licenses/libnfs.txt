@@ -1,0 +1,4 @@
+libnfs is written by Ronnie Sahlberg and others, and its library is under the GNU Lesser General Public License,
+version 2.1 or any later version. Its text is in ffmpeg.txt.
+
+Source: https://github.com/sahlberg/libnfs

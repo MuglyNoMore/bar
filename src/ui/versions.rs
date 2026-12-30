@@ -1,6 +1,7 @@
 //! Which versions of a disc to add: a disc being added that has its music in several formats or
 //! channel layouts (stereo, 5.1, 7.1...) lists them here to tick.
 
+use super::parts::{self, button_row, closes, padded, plural, window};
 use super::Ui;
 use crate::isoformat::Version;
 use crate::scan::{Answer, Offer};
@@ -26,7 +27,7 @@ fn language(code: &str) -> &str {
 }
 
 fn length(v: &Version) -> String {
-    format!("{} song{}, {}", v.count, if v.count == 1 { "" } else { "s" }, fmt_time(v.seconds))
+    format!("{} song{}, {}", v.count, plural(v.count as usize), fmt_time(v.seconds))
 }
 
 /// "5.1 surround   TrueHD, 24bit, 96kHz".
@@ -56,14 +57,10 @@ pub fn ask(ui: &Ui, offer: Offer) {
     let Offer { path, versions, more, reply } = offer;
     let name = if crate::bluray::is_folder_disc(&path) { crate::bluray::root(&path) } else { path };
     let name = Path::new(&name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
-    let win = gtk::Window::builder().title("Choose versions").transient_for(&ui.win).modal(true).default_width(560).build();
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    for m in [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end] {
-        m(&root, 14);
-    }
+    let win = window(&ui.win, "Choose versions", 560, -1);
+    let root = padded(8);
     let label = |text: &str| {
-        let l = gtk::Label::new(Some(text));
-        l.set_xalign(0.0);
+        let l = parts::label(text);
         l.set_wrap(true);
         l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         l
@@ -107,13 +104,7 @@ pub fn ask(ui: &Ui, offer: Offer) {
     let hint = label("To stop being asked: Settings > ISO Track Loading.");
     hint.add_css_class("dim-label");
     root.append(&hint);
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    buttons.set_halign(gtk::Align::End);
-    let skip = gtk::Button::with_label("Don't add");
-    let add = gtk::Button::with_label("Add");
-    add.add_css_class("suggested-action");
-    buttons.append(&skip);
-    buttons.append(&add);
+    let (buttons, [skip, add]) = button_row(["Don't add", "Add"]);
     root.append(&buttons);
     win.set_child(Some(&root));
     win.set_default_widget(Some(&add));
@@ -139,10 +130,7 @@ pub fn ask(ui: &Ui, offer: Offer) {
             win.close();
         });
     }
-    {
-        let win = win.clone();
-        skip.connect_clicked(move |_| win.close());
-    }
+    closes(&skip, &win);
     win.connect_close_request(move |_| {
         if let Some(r) = reply.borrow_mut().take() {
             let _ = r.send(Answer { chosen: Vec::new(), same: false });

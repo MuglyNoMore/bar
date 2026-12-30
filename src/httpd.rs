@@ -10,24 +10,72 @@ use crate::decode::{Decoder, PcmFormat};
 use crate::profile::{Format, WavSpec};
 use crate::track::Track;
 use anyhow::Result;
-use ffmpeg_next as ff;
+use crate::speakers;
 use std::collections::{HashMap, HashSet};
 use crate::vfs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DLNA_FEATURES: &str = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
 
-/// How long a client may take over each read of its request head (a second in tests).
+/// How long a client may take over its request head (a second in tests).
 const HEAD_TIMEOUT: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(30) };
 
 /// Longest line in a request head, and most header lines; a head beyond them is answered with
 /// 431. The companion app's API (remote.rs) has the same limits.
 pub const MAX_LINE: usize = 8192;
 pub const MAX_HEADERS: usize = 100;
+
+/// Most connections answered at once, by this server and by the companion app's API each. Threads and open files run out
+/// somewhere above that, on small devices first.
+pub const MOST_OPEN: usize = 64;
+
+/// Answer each connection on a thread of its own. Those beyond `most` at once, or for which there is no thread, are closed.
+pub fn accept(listener: TcpListener, most: usize, answer: impl Fn(TcpStream) + Send + Sync + 'static) {
+    struct Open(Arc<AtomicUsize>);
+    impl Drop for Open {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let (answer, count) = (Arc::new(answer), Arc::new(AtomicUsize::new(0)));
+    for conn in listener.incoming() {
+        let Ok(conn) = conn else {
+            // Such as too many open files: that doesn't pass at once.
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        let before = count.fetch_add(1, Ordering::Relaxed);
+        let open = Open(count.clone());
+        if before < most {
+            let answer = answer.clone();
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _open = open;
+                answer(conn);
+            });
+        }
+    }
+}
+
+/// Reads from a connection until a point in time, however little comes at once.
+pub struct Until<'a> {
+    pub conn: &'a TcpStream,
+    pub end: Instant,
+}
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.conn.set_read_timeout(Some(left))?;
+        self.conn.read(buf)
+    }
+}
 
 /// One line of a request head, with its line ending; empty once the connection has closed. None
 /// when the line runs on past `MAX_LINE` bytes.
@@ -207,6 +255,12 @@ pub fn shared() -> Result<Arc<Server>> {
 }
 
 impl Server {
+    /// One that answers nobody.
+    #[cfg(test)]
+    pub fn idle() -> Arc<Self> {
+        Arc::new(Server { port: 0, items: Arc::default(), fetched: Arc::default(), unreadable: Arc::default(), device: Mutex::default(), next_id: AtomicU64::new(1) })
+    }
+
     fn start(port: u16) -> Result<Self> {
         let listener = TcpListener::bind(("0.0.0.0", port)).or_else(|_| TcpListener::bind(("0.0.0.0", 0)))?;
         let port = listener.local_addr()?.port();
@@ -214,12 +268,9 @@ impl Server {
         let (fetched, unreadable): (Ids, Ids) = Default::default();
         let (shared, asked, failed) = (items.clone(), fetched.clone(), unreadable.clone());
         std::thread::Builder::new().name("httpd".into()).spawn(move || {
-            for conn in listener.incoming().flatten() {
-                let (items, asked, failed) = (shared.clone(), asked.clone(), failed.clone());
-                std::thread::spawn(move || {
-                    let _ = serve(conn, &items, &asked, &failed);
-                });
-            }
+            accept(listener, MOST_OPEN, move |conn| {
+                let _ = serve(conn, &shared, &asked, &failed);
+            });
         })?;
         Ok(Server { port, items, fetched, unreadable, device: Mutex::default(), next_id: AtomicU64::new(1) })
     }
@@ -395,7 +446,8 @@ fn as_dsf(track: &Track, last: u32) -> Option<Choice> {
         return Some((Delivery::Dsd51, Some((track.channels as usize, 6))));
     }
     // SACD ISO tracks, DST-compressed DFF files and DSD in WavPack: unpacked to plain DSD, not to PCM.
-    if crate::config::DLNA_NATIVE_DSD && (ext == "iso" || (ext == "dff" && track.codec == "dst") || (track.is_dsd_wavpack() && track.start == 0.0 && track.end == 0.0)) {
+    // Not a part of a file, as a cue sheet names it.
+    if crate::config::DLNA_NATIVE_DSD && (ext == "iso" || (track.start == 0.0 && track.end == 0.0 && ((ext == "dff" && track.codec == "dst") || track.is_dsd_wavpack()))) {
         let dsf = crate::dsdpad::DsfStream::open(&track.path, track.subtrack).ok().flatten()?;
         let last = if ext == "iso" && last > track.subtrack { last } else { track.subtrack };
         return Some((Delivery::Dsf { last }, Some(dsf.channels())));
@@ -434,7 +486,7 @@ fn source_format(track: &Track) -> Result<PcmFormat> {
 
 /// Which source channels go into each channel of the WAV.
 struct WavMix {
-    /// FFmpeg channel ids in the WAV, in its speaker-mask order (empty: not known).
+    /// Speaker IDs in the WAV, in its speaker-mask order (empty: not known).
     ids: Vec<i32>,
     mask: u32,
     /// When each output is one source channel untouched, or silence; otherwise `mix` applies.
@@ -446,12 +498,12 @@ impl WavMix {
     fn new(fmt: &PcmFormat, spec: WavSpec) -> WavMix {
         let ch = fmt.channels as usize;
         // A mask names 18 speakers; a channel without one has the id -1.
-        let known = fmt.chmap.len() == ch && fmt.chmap.iter().all(|c| (0..18).contains(c));
+        let known = fmt.chmap.len() == ch && speakers::wav_mask(&fmt.chmap) != 0;
         let target = crate::convert::LAYOUTS.iter().find(|(_, ids)| spec.channels != fmt.channels && ids.len() == spec.channels as usize);
         if let Some((_, ids)) = target {
-            let source: Vec<i32> = if known { fmt.chmap.clone() } else { (0..ch as i32).collect() };
+            let source = if known { fmt.chmap.clone() } else { vec![-1; ch] };
             let mix = crate::convert::matrix(&source, ids);
-            let mask = ids.iter().map(|c| 1u32 << c).sum();
+            let mask = speakers::wav_mask(ids);
             return WavMix { ids: ids.to_vec(), mask, perm: crate::convert::as_permutation(&mix), mix };
         }
         // WAV wants channels in speaker-mask order; build the permutation from ours.
@@ -460,7 +512,7 @@ impl WavMix {
             order.sort_by_key(|i| fmt.chmap[*i]);
         }
         let ids: Vec<i32> = if known { order.iter().map(|i| fmt.chmap[*i]).collect() } else { Vec::new() };
-        let mask = ids.iter().map(|c| 1u32 << c).sum();
+        let mask = speakers::wav_mask(&ids);
         WavMix { ids, mask, perm: Some(order.into_iter().map(Some).collect()), mix: Vec::new() }
     }
 
@@ -475,7 +527,90 @@ impl WavMix {
             None => self.mix[out].iter().zip(frame).map(|(w, v)| w * *v as f64).sum(),
         }
     }
+
+    /// Append frames of the source as `bits` bits. `exact`: every sample fits in them and goes out as it is; otherwise it is
+    /// reduced, with `dither` for its state.
+    fn write(&self, data: &[i32], source: usize, bits: u8, exact: bool, dither: &mut u64, out: &mut Vec<u8>) {
+        let width = (bits / 8) as usize;
+        match &self.perm {
+            Some(p) if exact && p.len() == source && p.iter().enumerate().all(|(i, s)| *s == Some(i)) => top_bytes(data, width, out),
+            Some(p) if exact => {
+                for f in data.chunks_exact(source) {
+                    for s in p {
+                        out.extend_from_slice(&s.map_or(0, |s| f[s]).to_le_bytes()[4 - width..]);
+                    }
+                }
+            }
+            _ => {
+                for f in data.chunks_exact(source) {
+                    for ch in 0..self.channels() {
+                        out.extend_from_slice(&reduce(self.get(f, ch), bits, dither).to_le_bytes()[4 - width..]);
+                    }
+                }
+            }
+        }
+    }
 }
+
+/// Append the upper 2, 3 or 4 bytes of each sample, the lowest first.
+pub fn top_bytes(data: &[i32], width: usize, out: &mut Vec<u8>) {
+    let from = out.len();
+    out.resize(from + data.len() * width, 0);
+    let out = &mut out[from..];
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: there is AVX2.
+        let done = unsafe {
+            match width {
+                2 => top_bytes_avx2::<2>(data, out),
+                3 => top_bytes_avx2::<3>(data, out),
+                _ => 0,
+            }
+        };
+        return top_bytes_plain(&data[done..], width, &mut out[done * width..]);
+    }
+    top_bytes_plain(data, width, out);
+}
+
+fn top_bytes_plain(data: &[i32], width: usize, out: &mut [u8]) {
+    fn put<const W: usize>(data: &[i32], out: &mut [u8]) {
+        for (o, v) in out.chunks_exact_mut(W).zip(data) {
+            o.copy_from_slice(&v.to_le_bytes()[4 - W..]);
+        }
+    }
+    match width {
+        2 => put::<2>(data, out),
+        3 => put::<3>(data, out),
+        _ => put::<4>(data, out),
+    }
+}
+
+/// Eight samples at a time, as long as a whole vector fits in `out`. Returns how many were done.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn top_bytes_avx2<const W: usize>(data: &[i32], out: &mut [u8]) -> usize {
+    use std::arch::x86_64::*;
+    let mut pick = [-1i8; 32];
+    for (i, p) in pick.iter_mut().enumerate().filter(|(i, _)| i % 16 < 4 * W) {
+        *p = (i % 16 / W * 4 + 4 - W + i % 16 % W) as i8;
+    }
+    let join = if W == 2 { [0, 1, 4, 5, 2, 3, 6, 7] } else { [0, 1, 2, 4, 5, 6, 3, 7] };
+    // SAFETY: both are 32 bytes.
+    let (pick, join) = unsafe { (_mm256_loadu_si256(pick.as_ptr().cast()), _mm256_loadu_si256(join.as_ptr().cast())) };
+    let n = (data.len() / 8).min(out.len().saturating_sub(32 - 8 * W) / (8 * W));
+    for i in 0..n {
+        // SAFETY: `n` eights are in `data`, and 32 bytes from the last one's place in `out`.
+        unsafe {
+            let v = _mm256_loadu_si256(data.as_ptr().add(8 * i).cast());
+            let v = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v, pick), join);
+            _mm256_storeu_si256(out.as_mut_ptr().add(8 * W * i).cast(), v);
+        }
+    }
+    8 * n
+}
+
+/// Bytes of a WAV made and sent at a time, or some more: some decoders give out less than a kilobyte at once.
+const WAV_AT_ONCE: usize = 1 << 15;
 
 /// A left-justified sample cut to its top `bits` bits with TPDF dither.
 fn reduce(v: f64, bits: u8, state: &mut u64) -> i32 {
@@ -491,61 +626,56 @@ fn reduce(v: f64, bits: u8, state: &mut u64) -> i32 {
     ((x as i64) << (32 - bits)) as i32
 }
 
-/// "2.0", "5.1", "7.1"...: FFmpeg's name for the channel layout, or a channel count.
-fn layout_name(fmt: &crate::decode::PcmFormat) -> String {
-    let ch = fmt.channels as usize;
-    if fmt.chmap.len() == ch {
-        let mask: u64 = fmt.chmap.iter().map(|c| 1u64 << (*c).clamp(0, 63)).sum();
-        unsafe {
-            let mut layout: ff::ffi::AVChannelLayout = std::mem::zeroed();
-            if ff::ffi::av_channel_layout_from_mask(&mut layout, mask) == 0 {
-                let mut buf = [0 as std::ffi::c_char; 64];
-                let n = ff::ffi::av_channel_layout_describe(&layout, buf.as_mut_ptr(), buf.len());
-                ff::ffi::av_channel_layout_uninit(&mut layout);
-                if n > 0 {
-                    let name = std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
-                    // FFmpeg's bare channel lists ("FL+FR+...") say less than a count does.
-                    if !name.contains('+') && !name.contains("channels") {
-                        return match name.as_str() {
-                            "mono" => "1.0".into(),
-                            "stereo" => "2.0".into(),
-                            "quad" => "4.0 (quad)".into(),
-                            _ => name,
-                        };
-                    }
-                }
-            }
+/// Show the channel count when the speakers are unknown or ambiguous.
+fn layout_name(fmt: &PcmFormat) -> String {
+    if fmt.chmap.len() == fmt.channels as usize {
+        if let Some(name) = speakers::name(&fmt.chmap) {
+            return name.into();
         }
     }
-    format!("{ch} ch")
+    format!("{} ch", fmt.channels)
 }
 
-fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) -> Result<()> {
+const NOT_FOUND: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+fn serve(conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) -> Result<()> {
+    let done = answer(&conn, items, fetched, unreadable);
+    if done.is_ok() {
+        part(&conn);
+    }
+    done
+}
+
+/// Ends an answer so that all of it arrives. A connection that is closed while there is something from the client that nobody has
+/// read, such as its next request, is reset, and what was still under way is lost.
+pub fn part(conn: &TcpStream) {
+    let _ = conn.shutdown(Shutdown::Write);
+    let mut rest = Until { conn, end: Instant::now() + Duration::from_secs(2) };
+    while matches!(rest.read(&mut [0; 1024]), Ok(1..)) {}
+}
+
+/// `conn` is never cloned: on Windows programs that barfoo starts inherit a clone, and hold the connection until they end.
+fn answer(mut conn: &TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) -> Result<()> {
     // A client that sends nothing, or stops part-way through its request, is let go. Writes
     // have no timeout: a renderer pauses by not reading, for as long as it likes. When one has
     // gone, nothing answers TCP's retransmissions or window probes any more, and the system
     // ends the connection (Linux after net.ipv4.tcp_retries2, 16 to 18 minutes by default),
     // which ends the write and this thread.
-    conn.set_read_timeout(Some(HEAD_TIMEOUT))?;
-    let mut reader = BufReader::new(conn.try_clone()?);
-    let Some(line) = head_line(&mut reader)? else { return too_large(&mut conn) };
+    let mut reader = BufReader::new(Until { conn, end: Instant::now() + HEAD_TIMEOUT });
+    let Some(line) = head_line(&mut reader)? else { return too_large(conn) };
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
-    let mut range: Option<(u64, Option<u64>)> = None;
+    let mut range: Range = None;
     for n in 0.. {
-        let Some(line) = head_line(&mut reader)? else { return too_large(&mut conn) };
+        let Some(line) = head_line(&mut reader)? else { return too_large(conn) };
         if line.trim().is_empty() {
             break;
         }
         if n == MAX_HEADERS {
-            return too_large(&mut conn);
+            return too_large(conn);
         }
         if let Some(v) = line.to_ascii_lowercase().strip_prefix("range:") {
-            if let Some((a, b)) = v.trim().strip_prefix("bytes=").and_then(|r| r.split_once('-')) {
-                if let Ok(a) = a.trim().parse() {
-                    range = Some((a, b.trim().parse().ok()));
-                }
-            }
+            range = asked_range(v);
         }
     }
     let id = item_id(&target);
@@ -557,7 +687,7 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
         .unwrap_or(0.0);
     let track = id.and_then(|id| items.lock().unwrap().get(&id).cloned());
     let (Some((track, delivery)), true) = (track, method == "GET" || method == "HEAD") else {
-        conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        conn.write_all(NOT_FOUND)?;
         return Ok(());
     };
     let head = method == "HEAD";
@@ -570,42 +700,30 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
         if let Some(id) = id {
             unreadable.lock().unwrap().insert(id);
         }
+        let mut conn = conn;
+        let _ = conn.write_all(NOT_FOUND);
         e
     };
     match delivery {
         Delivery::Dsd51 => {
             let mut dsd = crate::dsdpad::Dsd51::open(&track.path).map_err(failed)?.ok_or_else(|| failed(anyhow::anyhow!("not 3.0, 4.0 or 5.0 DSD64")))?;
-            let len = dsd.len();
-            let Some((start, end)) = span(range, len) else { return unsatisfiable(&mut conn, len) };
-            respond(&mut conn, "audio/dsd", range.is_some(), start, end, len)?;
-            if !head && end > start {
-                let mut out = std::io::BufWriter::with_capacity(1 << 16, &mut conn);
-                dsd.write_range(start, end, &mut out)?;
-                out.flush()?;
-            }
+            send_made(conn, "audio/dsd", dsd.len(), range, head, |start, end, out| dsd.write_range(start, end, out))?;
         }
         Delivery::Dsf { last } => {
             let mut dsd = crate::dsdpad::DsfStream::open_span(&track.path, track.subtrack, last)
                 .map_err(failed)?
                 .ok_or_else(|| failed(anyhow::anyhow!("not a native DSD source")))?;
             dsd.spread(crate::spread::threads());
-            let len = dsd.len();
-            let Some((start, end)) = span(range, len) else { return unsatisfiable(&mut conn, len) };
-            respond(&mut conn, "audio/dsd", range.is_some(), start, end, len)?;
-            if !head && end > start {
-                let mut out = std::io::BufWriter::with_capacity(1 << 16, &mut conn);
-                dsd.write_range(start, end, &mut out)?;
-                out.flush()?;
-            }
+            send_made(conn, "audio/dsd", dsd.len(), range, head, |start, end, out| dsd.write_range(start, end, out))?;
         }
         Delivery::Original(mime) => {
             let mut file = File::open(&track.path).map_err(|e| failed(e.into()))?;
             let len = file.len().map_err(|e| failed(e.into()))?;
-            let Some((start, end)) = span(range, len) else { return unsatisfiable(&mut conn, len) };
-            respond(&mut conn, mime, range.is_some(), start, end, len)?;
+            let Some((start, end)) = span(range, len) else { return unsatisfiable(conn, len) };
+            respond(conn, mime, range.is_some(), start, end, len)?;
             if !head && end > start {
                 file.seek(SeekFrom::Start(start))?;
-                std::io::copy(&mut file.take(end - start), &mut conn)?;
+                send_file(&mut file, end - start, &mut conn)?;
             }
         }
         Delivery::Encoded(kind) => {
@@ -613,7 +731,7 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
             let h = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n", kind.mime());
             conn.write_all(h.as_bytes())?;
             if !head {
-                let mut out = std::io::BufWriter::with_capacity(1 << 16, &mut conn);
+                let mut out = BufWriter::with_capacity(1 << 16, conn);
                 crate::convert::stream(&track, start, kind, &mut out)?;
                 out.flush()?;
             }
@@ -632,13 +750,13 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
             let mut dither = 0x9e37_79b9_7f4a_7c15u64;
             let width = (bits / 8) as usize;
             let frame = ch * width;
-            // The duration comes from the file, and can be far beyond any real one.
-            let frames = (track.duration * fmt.rate as f64).round() as u64;
+            // The playlist's may be from before the file was changed. Either comes from a file, and can be far beyond any real one.
+            let frames = dec.frames().unwrap_or_else(|| (track.duration * fmt.rate as f64).round() as u64);
             let data_len = frames.saturating_mul(frame as u64);
             let header = wav_header(fmt.rate, ch as u16, bits as u16, mix.mask, data_len);
             let len = (header.len() as u64).saturating_add(data_len);
-            let Some((start, end)) = span(range, len) else { return unsatisfiable(&mut conn, len) };
-            respond(&mut conn, "audio/wav", range.is_some(), start, end, len)?;
+            let Some((start, end)) = span(range, len) else { return unsatisfiable(conn, len) };
+            respond(conn, "audio/wav", range.is_some(), start, end, len)?;
             if head || end <= start {
                 return Ok(());
             }
@@ -658,10 +776,12 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
             // Seeks land on or before the target; drop decoded frames up to the exact one.
             let mut target = Some(data_start / frame as u64);
             let mut buf = Vec::new();
+            let mut over = Ok(false);
             while left > 0 {
                 buf.clear();
-                match dec.next()? {
-                    Some(chunk) => {
+                while buf.len() < WAV_AT_ONCE && matches!(over, Ok(false)) {
+                    let next = dec.next();
+                    if let Ok(Some(chunk)) = &next {
                         let mut drop = 0;
                         if let Some(t) = target {
                             let at = (chunk.pos * fmt.rate as f64).round() as u64;
@@ -670,15 +790,14 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
                                 target = None;
                             }
                         }
-                        for f in chunk.data.chunks_exact(in_ch).skip(drop) {
-                            for out in 0..ch {
-                                let v = mix.get(f, out);
-                                let v = if exact { v as i32 } else { reduce(v, bits, &mut dither) };
-                                buf.extend_from_slice(&v.to_le_bytes()[4 - width..]);
-                            }
-                        }
+                        mix.write(&chunk.data[drop * in_ch..], in_ch, bits, exact, &mut dither, &mut buf);
                     }
-                    None => buf.resize(left.min(65536) as usize, 0), // pad to the promised length
+                    over = next.map(|c| c.is_none());
+                }
+                if buf.is_empty() {
+                    over?;
+                    buf.resize(left.min(65536) as usize, 0); // pad to the promised length
+                    over = Ok(true);
                 }
                 let skip = discard.min(buf.len());
                 discard -= skip;
@@ -691,18 +810,65 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
     Ok(())
 }
 
+/// Send the next `left` bytes of a file, in larger pieces than `std::io::copy` does: from a network drive a read of 8 KB takes about
+/// as long as one of 64, and 1 MB at a time comes several times as fast as that. The first are smaller: players often ask for a
+/// little and close the connection.
+fn send_file(file: &mut impl Read, mut left: u64, conn: &mut impl Write) -> std::io::Result<()> {
+    let (mut buf, mut step) = (Vec::new(), 1 << 16);
+    while left > 0 {
+        let most = left.min(step) as usize;
+        if buf.len() < most {
+            buf.resize(most, 0);
+        }
+        match file.read(&mut buf[..most]) {
+            Ok(0) => break,
+            Ok(n) => {
+                conn.write_all(&buf[..n])?;
+                left -= n as u64;
+                step = (2 * step).min(1 << 20);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// First and last byte of what a client asked for: without the last one up to the end, without the first the last so many.
+type Range = Option<(Option<u64>, Option<u64>)>;
+
+/// The value of a Range header. None for one that isn't understood, or that asks for several: the whole body is the answer then.
+fn asked_range(value: &str) -> Range {
+    let (a, b) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
+    let number = |s: &str| if s.trim().is_empty() { Some(None) } else { s.trim().parse().ok().map(Some) };
+    Some((number(a)?, number(b)?)).filter(|r| *r != (None, None))
+}
+
 /// Byte span [start, end) for an optional Range header over a body of `len` bytes. None when
 /// the range starts at or past the end of the body, or ends before it starts.
-fn span(range: Option<(u64, Option<u64>)>, len: u64) -> Option<(u64, u64)> {
+fn span(range: Range, len: u64) -> Option<(u64, u64)> {
     match range {
-        Some((a, b)) if a >= len || b.is_some_and(|b| b < a) => None,
-        Some((a, b)) => Some((a, b.map_or(len, |b| b.saturating_add(1)).min(len))),
+        Some((Some(a), b)) if a >= len || b.is_some_and(|b| b < a) => None,
+        Some((Some(a), b)) => Some((a, b.map_or(len, |b| b.saturating_add(1)).min(len))),
+        Some((None, last)) => Some((len.saturating_sub(last.unwrap_or(0)), len)).filter(|s| s.0 < len),
         None => Some((0, len)),
     }
 }
 
+/// Answers with something of `len` bytes that is made as it goes out: `write` gives any range of it.
+fn send_made(conn: &TcpStream, mime: &str, len: u64, range: Range, head: bool, write: impl FnOnce(u64, u64, &mut BufWriter<&TcpStream>) -> Result<()>) -> Result<()> {
+    let Some((start, end)) = span(range, len) else { return unsatisfiable(conn, len) };
+    respond(conn, mime, range.is_some(), start, end, len)?;
+    if !head && end > start {
+        let mut out = BufWriter::with_capacity(1 << 16, conn);
+        write(start, end, &mut out)?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
 /// The answer to a Range that `span` can't satisfy.
-fn unsatisfiable(conn: &mut TcpStream, len: u64) -> Result<()> {
+fn unsatisfiable(mut conn: &TcpStream, len: u64) -> Result<()> {
     let h = format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{len}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     conn.write_all(h.as_bytes())?;
     Ok(())
@@ -710,12 +876,12 @@ fn unsatisfiable(conn: &mut TcpStream, len: u64) -> Result<()> {
 
 /// The answer to a request head with a line longer than `MAX_LINE`, or more than `MAX_HEADERS`
 /// header lines.
-fn too_large(conn: &mut TcpStream) -> Result<()> {
+fn too_large(mut conn: &TcpStream) -> Result<()> {
     conn.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
     Ok(())
 }
 
-fn respond(conn: &mut TcpStream, mime: &str, partial: bool, start: u64, end: u64, len: u64) -> Result<()> {
+fn respond(mut conn: &TcpStream, mime: &str, partial: bool, start: u64, end: u64, len: u64) -> Result<()> {
     let status = if partial { "206 Partial Content" } else { "200 OK" };
     let mut h = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n\
@@ -767,6 +933,19 @@ mod tests {
     }
 
     #[test]
+    fn layout_names_and_unknown_speakers() {
+        assert_eq!(layout_name(&pcm(24, &[2, 0, 1])), "3.0");
+        assert_eq!(layout_name(&pcm(24, &[0, 1, 4, 5])), "4.0 (quad)");
+        assert_eq!(layout_name(&pcm(24, &[0, 1, 2, 3, 9, 10])), "5.1(side)");
+        for ids in [[-1, -1], [1, 1], [63, 63], [2, 64]] {
+            let f = pcm(24, &ids);
+            assert_eq!(layout_name(&f), "2 ch");
+            let m = WavMix::new(&f, WavSpec { max_rate: 48000, bits: 24, channels: 2 });
+            assert_eq!((m.mask, m.perm), (0, Some(vec![Some(0), Some(1)])));
+        }
+    }
+
+    #[test]
     fn wav_channels() {
         let spec = |channels| WavSpec { max_rate: 192_000, bits: 24, channels };
         // Centre first (as AAC has it) goes out in WAV order, untouched.
@@ -796,16 +975,16 @@ mod tests {
     #[test]
     fn spans() {
         assert_eq!(span(None, 1000), Some((0, 1000)));
-        assert_eq!(span(Some((0, None)), 1000), Some((0, 1000)));
-        assert_eq!(span(Some((10, Some(19))), 1000), Some((10, 20)));
-        assert_eq!(span(Some((999, Some(999))), 1000), Some((999, 1000)));
-        assert_eq!(span(Some((990, Some(5000))), 1000), Some((990, 1000)));
-        assert_eq!(span(Some((0, Some(u64::MAX))), 1000), Some((0, 1000)));
+        assert_eq!(span(Some((Some(0), None)), 1000), Some((0, 1000)));
+        assert_eq!(span(Some((Some(10), Some(19))), 1000), Some((10, 20)));
+        assert_eq!(span(Some((Some(999), Some(999))), 1000), Some((999, 1000)));
+        assert_eq!(span(Some((Some(990), Some(5000))), 1000), Some((990, 1000)));
+        assert_eq!(span(Some((Some(0), Some(u64::MAX))), 1000), Some((0, 1000)));
         // Reversed, or starting at or past the end.
-        assert_eq!(span(Some((500, Some(100))), 1000), None);
-        assert_eq!(span(Some((1000, None)), 1000), None);
-        assert_eq!(span(Some((5000, Some(6000))), 1000), None);
-        assert_eq!(span(Some((0, None)), 0), None);
+        assert_eq!(span(Some((Some(500), Some(100))), 1000), None);
+        assert_eq!(span(Some((Some(1000), None)), 1000), None);
+        assert_eq!(span(Some((Some(5000), Some(6000))), 1000), None);
+        assert_eq!(span(Some((Some(0), None)), 0), None);
     }
 
     /// `serve` answering `request` over a socket on 127.0.0.1: what came back, and whether
@@ -824,6 +1003,141 @@ mod tests {
         let mut reply = Vec::new();
         let _ = client.read_to_end(&mut reply);
         (String::from_utf8_lossy(&reply).into_owned(), finished.recv_timeout(Duration::from_secs(5)).is_ok())
+    }
+
+    /// All of an answer arrives though the client goes on asking on the same connection.
+    #[test]
+    fn what_a_client_still_says_cuts_nothing_off() {
+        let bytes = vec![7u8; 3 << 20];
+        let (items, path) = published("chatty", &bytes);
+        for _ in 0..20 {
+            let (_, body) = bytes_of(&items, &b"GET /t/1.flac HTTP/1.1\r\n\r\n".repeat(1000));
+            assert!(body == bytes, "{} bytes", body.len());
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn ranges_as_they_are_asked_for() {
+        assert_eq!(asked_range(" bytes=10-19\r\n"), Some((Some(10), Some(19))));
+        assert_eq!(asked_range("bytes=10 - "), Some((Some(10), None)));
+        assert_eq!(asked_range("bytes=-500"), Some((None, Some(500))));
+        for other in ["bytes=-", "bytes=0-1,5-9", "bytes=a-9", "bytes=5-b", "items=1-2", "bytes=99999999999999999999-", ""] {
+            assert_eq!(asked_range(other), None, "{other}");
+        }
+        // The last bytes.
+        assert_eq!(span(asked_range("bytes=-10"), 1000), Some((990, 1000)));
+        assert_eq!(span(asked_range("bytes=-5000"), 1000), Some((0, 1000)));
+        assert_eq!(span(asked_range("bytes=-0"), 1000), None);
+        assert_eq!(span(asked_range("bytes=-5"), 0), None);
+    }
+
+    /// The WAV is as long as the file is, whatever the playlist says, and a range of it is that part of the whole.
+    #[test]
+    fn wav_has_the_files_length() {
+        let path = std::env::temp_dir().join(format!("barfoo-httpd-length-{}.flac", std::process::id()));
+        let samples: Vec<i32> = (0..2 * 30_011).map(|i| (i * 7919 % 60_000 - 30_000) << 16).collect();
+        crate::testing::flac(&path, &samples, 44_100, 2, 16);
+        let sound: Vec<u8> = samples.iter().flat_map(|v| ((v >> 16) as i16).to_le_bytes()).collect();
+        let all = |duration, start, end| {
+            let track = Arc::new(Track { path: path.to_string_lossy().into_owned(), duration, start, end, ..Default::default() });
+            let items = Items::default();
+            items.lock().unwrap().insert(1, (track, Delivery::Wav(UNTESTED_WAV)));
+            move |range: &str| {
+                let (head, body) = bytes_of(&items, format!("GET /t/1.wav HTTP/1.1\r\n{range}\r\n").as_bytes());
+                assert!(head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())), "{head}");
+                body
+            }
+        };
+        for duration in [30_011.0 / 44_100.0, 0.3, 2.0, 0.0] {
+            let get = all(duration, 0.0, 0.0);
+            let whole = get("");
+            assert!(whole.ends_with(&sound) && whole.len() < sound.len() + 100, "{duration}: {} bytes", whole.len());
+            for at in [1, 43, 44, 47, 70_001, whole.len() - 1] {
+                assert!(get(&format!("Range: bytes={at}-\r\n")) == whole[at..], "from {at}");
+            }
+        }
+        let part = all(0.2, 0.1, 0.3)("");
+        assert!(part.ends_with(&sound[4_410 * 4..13_230 * 4]) && part.len() < 8_820 * 4 + 100);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A WAV has as many frames as the decoder gives: of tracks that don't begin and end with a whole sample, of a DSF and a WAV that were
+    /// cut off, and of files that don't say how long they are, whatever the playlist has.
+    #[test]
+    fn wav_lasts_as_long_as_the_sound() {
+        use crate::dsdfile::made;
+        let flac = crate::testing::Temp(crate::testing::path("part.flac"));
+        crate::testing::flac(flac.path(), &vec![1 << 16; 2 * 90_000], 44_100, 2, 16);
+        let sound = made::blocks(&made::noise(2 * 4096 * 80), 2);
+        let mut cut = made::dsf(2, 2, 4096 * 80 * 8, &sound);
+        cut.truncate(cut.len() - 2 * 4096 * 30);
+        let cut = crate::testing::Temp::new("cut.dsf", &cut);
+        let mut files = vec![(flac, 0.0, 0.0), (cut, 0.0, 0.0)];
+        // Three seconds of twenty.
+        let mut cut = wav_header(44_100, 2, 16, 0, 20 * 4 * 44_100);
+        cut.extend((0..6 * 44_100).flat_map(|i| ((i * 7919 % 60_000 - 30_000) as i16).to_le_bytes()));
+        let cut = crate::testing::Temp::new("cut.wav", &cut);
+        assert_eq!(Decoder::open(cut.path(), 0).unwrap().frames(), Some(3 * 44_100));
+        files.push((cut, 0.0, 0.0));
+        // Half of a FLAC and of a WavPack file, whose beginnings speak of all of it.
+        let sound: Vec<i32> = (0..2 * 200_000).map(|i| (i * 7919 % 60_000 - 30_000) << 16).collect();
+        let whole = crate::testing::Temp(crate::testing::path("half.flac"));
+        crate::testing::flac(whole.path(), &sound, 44_100, 2, 16);
+        let half = crate::testing::path("half.wv");
+        let mut e = crate::wavpack::Encoder::new(std::fs::File::create(&half).unwrap(), &[0, 1], 3, 16, 44_100, 0).unwrap();
+        e.write(&sound).unwrap();
+        e.finish().unwrap();
+        for file in [whole, crate::testing::Temp(half)] {
+            let bytes = std::fs::read(file.path()).unwrap();
+            std::fs::write(file.path(), &bytes[..bytes.len() / 2]).unwrap();
+            let there = Decoder::open(file.path(), 0).unwrap().frames().unwrap();
+            assert!((80_000..110_000).contains(&there), "{there} frames in {}", file.path());
+            // The same where it is resampled for a renderer.
+            let fewer = Decoder::open_limited(file.path(), 0, Some(22_050)).unwrap();
+            assert_eq!((fewer.fmt.rate, fewer.frames().unwrap().abs_diff(there / 2) < 2), (22_050, true), "{}", file.path());
+            files.push((file, 0.0, 0.0));
+        }
+        // Loud and quiet by turns, so that a part of it says little of the rest.
+        let noise = "anoisesrc=d=75:r=44100:seed=1,volume='if(lt(mod(t,17),11),0.5,0.002)':eval=frame,aformat=channel_layouts=stereo";
+        for (name, how) in [("a.aac", &["-c:a", "aac", "-q:a", "2"][..]), ("a.mp3", &["-c:a", "libmp3lame", "-q:a", "0", "-write_xing", "0", "-id3v2_version", "0"]), ("a.ac3", &["-c:a", "ac3", "-b:a", "320k"])] {
+            let file = crate::testing::Temp(crate::testing::path(name));
+            crate::testing::ffmpeg(&[&["-f", "lavfi", "-i", noise], how, &[file.path()]].concat());
+            assert!(crate::vfs::size(file.path()) > 1 << 20, "{name}");
+            files.push((file, 0.0, 0.0));
+        }
+        let part = |at: f64| at / 44_100.0;
+        let mut tracks: Vec<(&str, f64, f64)> = files.iter().map(|(f, start, end)| (f.path(), *start, *end)).collect();
+        tracks.extend([(100.5, 20_001.4), (100.4, 20_001.5), (0.0, 77.5), (50_000.7, 90_000.0)].map(|(from, to)| (files[0].0.path(), part(from), part(to))));
+        for (path, start, end) in tracks {
+            let mut dec = Decoder::open_limited(path, 0, Some(crate::config::DLNA_MAX_RATE)).unwrap();
+            dec.set_range(start, end).unwrap();
+            let mut frames = 0;
+            while let Some(c) = dec.next().unwrap() {
+                frames += c.data.len() / dec.fmt.channels as usize;
+            }
+            let bytes = frames * dec.fmt.channels as usize * if dec.fmt.bits > 16 { 3 } else { 2 };
+            let track = Track { path: path.into(), duration: 7.7, start, end, ..Default::default() };
+            let items = Items::default();
+            items.lock().unwrap().insert(1, (Arc::new(track), Delivery::Wav(UNTESTED_WAV)));
+            let (_, body) = bytes_of(&items, b"GET /t/1.wav HTTP/1.1\r\n\r\n");
+            assert_eq!(body.len() - 44, bytes, "{path} from {start} to {end}: {frames} frames of {} bits", dec.fmt.bits);
+        }
+    }
+
+    /// The head and the body of an answer.
+    fn bytes_of(items: &Items, request: &[u8]) -> (String, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (conn, items) = (listener.accept().unwrap().0, items.clone());
+        std::thread::spawn(move || serve(conn, &items, &Ids::default(), &Ids::default()));
+        client.write_all(request).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        let end = reply.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let body = reply.split_off(end);
+        (String::from_utf8(reply).unwrap(), body)
     }
 
     /// A temporary file published as track 1, sent as it is.
@@ -877,6 +1191,134 @@ mod tests {
         assert!(reply.starts_with("HTTP/1.1 404 ") && finished, "{reply}");
     }
 
+    /// The WAV has the source's samples, whatever goes into which channel, by the vectors as by the plain loops.
+    #[test]
+    fn samples_go_out_as_they_are() {
+        let mut n = 1u32;
+        let data: Vec<i32> = std::iter::repeat_with(|| { n = n.wrapping_mul(0x9e37_79b9).wrapping_add(0x7f4a_7c15); n as i32 }).take(6 * 41).collect();
+        for width in 2..=4 {
+            for len in (0..60).chain([data.len()]) {
+                let (mut fast, mut plain) = (vec![7u8; 5], vec![0; len * width]);
+                top_bytes(&data[..len], width, &mut fast);
+                top_bytes_plain(&data[..len], width, &mut plain);
+                assert_eq!(fast[..5], [7; 5]);
+                assert!(fast[5..] == plain, "{len} samples of {width} bytes");
+                assert!(plain.chunks(width).zip(&data).all(|(b, v)| *b == v.to_le_bytes()[4 - width..]));
+            }
+        }
+        // As the exact way by way of f64 has it, for each kind of mix.
+        for (ids, channels) in [(vec![0, 1, 2, 3, 4, 5], 0), (vec![2, 0, 1, 4, 5, 3], 0), (vec![0, 1, 2, 4, 5], 6), (vec![0, 1], 2), (vec![0, 1, 2, 3, 4, 5], 2)] {
+            for bits in [16, 24] {
+                let mix = WavMix::new(&pcm(bits, &ids), WavSpec { max_rate: 192_000, bits, channels });
+                let exact = mix.perm.is_some();
+                let (mut out, mut want, mut a, mut b) = (Vec::new(), Vec::new(), 1, 1);
+                let data: Vec<i32> = data[..ids.len() * 41].iter().map(|v| v >> (32 - bits) << (32 - bits)).collect();
+                mix.write(&data, ids.len(), bits, exact, &mut a, &mut out);
+                for f in data.chunks_exact(ids.len()) {
+                    for ch in 0..mix.channels() {
+                        let v = if exact { mix.get(f, ch) as i32 } else { reduce(mix.get(f, ch), bits, &mut b) };
+                        want.extend_from_slice(&v.to_le_bytes()[4 - bits as usize / 8..]);
+                    }
+                }
+                assert!(out == want && a == b, "{ids:?} at {bits} bits");
+            }
+        }
+    }
+
+    /// A file goes out whole, or the part asked for, however much a read gives.
+    #[test]
+    fn files_go_out_whole() {
+        struct Pieces<'a>(&'a [u8], usize);
+        impl Read for Pieces<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                if self.1 % 5 == 0 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let most = buf.len().min(if self.1 % 3 == 0 { 777 } else { usize::MAX });
+                self.0.read(&mut buf[..most])
+            }
+        }
+        let data: Vec<u8> = (0..5_000_000u32).map(|i| (i ^ i >> 9) as u8).collect();
+        for left in [0, 1, 65_536, 65_537, 4_999_999, 5_000_000, 6_000_000] {
+            let mut out = Vec::new();
+            send_file(&mut Pieces(&data, 0), left as u64, &mut out).unwrap();
+            assert!(out == data[..left.min(data.len())], "{left}");
+        }
+    }
+
+    /// Connections over the bound are closed at once; once others have gone, new ones are answered.
+    #[test]
+    fn no_more_connections_than_the_bound() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || accept(listener, 4, |conn| drop(serve(conn, &Items::default(), &Ids::default(), &Ids::default()))));
+        let connect = || {
+            let c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            c
+        };
+        let closed = |mut c: &TcpStream| !matches!(c.read(&mut [0]), Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+        let mut open: Vec<TcpStream> = (0..4).map(|_| connect()).collect();
+        // They are taken in the order they come in.
+        for _ in 0..3 {
+            assert!(closed(&connect()));
+        }
+        assert!(!closed(&open[0]));
+        open.clear();
+        let answered = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            let (mut c, mut reply) = (connect(), String::new());
+            let _ = c.write_all(b"GET /t/1.flac HTTP/1.1\r\n\r\n");
+            let _ = c.read_to_string(&mut reply);
+            reply.starts_with("HTTP/1.1 404 ")
+        });
+        assert!(answered);
+    }
+
+    /// A byte now and then doesn't keep a connection open.
+    #[test]
+    fn a_slow_request_head_ends_at_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let conn = listener.accept().unwrap().0;
+        let server = std::thread::spawn(move || {
+            let begun = Instant::now();
+            let _ = serve(conn, &Items::default(), &Ids::default(), &Ids::default());
+            begun.elapsed()
+        });
+        for _ in 0..40 {
+            if server.is_finished() {
+                break;
+            }
+            let _ = client.write_all(b"X");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let took = server.join().unwrap();
+        assert!(took >= HEAD_TIMEOUT.mul_f32(0.9) && took < HEAD_TIMEOUT * 2, "{took:?}");
+    }
+
+    /// A program that is started during an answer and runs on doesn't keep the connection open.
+    #[test]
+    fn programs_dont_hold_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let conn = listener.accept().unwrap().0;
+        std::thread::spawn(move || serve(conn, &Items::default(), &Ids::default(), &Ids::default()));
+        client.write_all(b"GET /t/1.flac HTTP/1.1\r\n").unwrap();
+        // By then it waits for the rest.
+        std::thread::sleep(Duration::from_millis(200));
+        let mut program = crate::config::tool("ffmpeg").args(["-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", "anullsrc=d=30", "-f", "null", "-"]).spawn().unwrap();
+        client.write_all(b"\r\n").unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reply = String::new();
+        let read = client.read_to_string(&mut reply);
+        let runs = program.try_wait().unwrap().is_none();
+        let _ = program.kill();
+        let _ = program.wait();
+        assert!(read.is_ok() && runs && reply.starts_with("HTTP/1.1 404 "), "{read:?}, {reply}");
+    }
+
     #[test]
     fn a_client_that_stops_sending_is_let_go() {
         for request in [&b""[..], b"GET /t/1.flac HTTP/1.1\r\nHost: x\r\n"] {
@@ -885,10 +1327,20 @@ mod tests {
         }
     }
 
-    /// A duration as long as FFmpeg can give (i64::MAX microseconds) on 7.1 24-bit 192 kHz
-    /// is a WAV of more bytes than a u64 holds.
+    /// The renderer is told, and not just left without an answer.
     #[test]
-    fn a_wav_beyond_u64_bytes_is_cut_to_u64_max() {
+    fn a_track_that_has_gone_is_not_found() {
+        for delivery in [Delivery::Original("audio/flac"), Delivery::Dsd51, Delivery::Dsf { last: 0 }, Delivery::Wav(UNTESTED_WAV)] {
+            let items = Items::default();
+            items.lock().unwrap().insert(1, (Arc::new(Track { path: "/none/a.flac".into(), ..Default::default() }), delivery));
+            let (reply, finished) = exchange(&items, b"GET /t/1.flac HTTP/1.1\r\nRange: bytes=0-\r\n\r\n");
+            assert!(reply.starts_with("HTTP/1.1 404 ") && finished, "{reply}");
+        }
+    }
+
+    /// One said to end after i64::MAX microseconds would, in 7.1 at 24 bits and 192 kHz, be a WAV of more bytes than a u64 holds.
+    #[test]
+    fn a_track_that_goes_on_after_its_file_ends_with_it() {
         let path = std::env::temp_dir().join(format!("barfoo-httpd-long-{}.wav", std::process::id()));
         let (rate, ch, frames) = (192_000u32, 8u32, 100u32);
         let block = ch * 3;
@@ -902,12 +1354,12 @@ mod tests {
         w.extend((frames * block).to_le_bytes());
         w.resize(w.len() + (frames * block) as usize, 0);
         std::fs::write(&path, w).unwrap();
-        let track = Track { path: path.to_string_lossy().into_owned(), duration: i64::MAX as f64 / 1e6, ..Default::default() };
+        let track = Track { path: path.to_string_lossy().into_owned(), end: i64::MAX as f64 / 1e6, ..Default::default() };
         let items = Items::default();
         items.lock().unwrap().insert(1, (Arc::new(track), Delivery::Wav(WavSpec { max_rate: rate, bits: 0, channels: 0 })));
         let (reply, finished) = exchange(&items, b"HEAD /t/1.wav HTTP/1.1\r\n\r\n");
         std::fs::remove_file(&path).unwrap();
-        assert!(reply.starts_with("HTTP/1.1 200 ") && reply.contains(&format!("\r\nContent-Length: {}\r\n", u64::MAX)), "{reply}");
+        assert!(reply.starts_with("HTTP/1.1 200 ") && reply.contains(&format!("\r\nContent-Length: {}\r\n", 68 + frames * block)), "{reply}");
         assert!(finished);
     }
 }

@@ -166,7 +166,7 @@ fn damage_is_silence_and_the_rest_keeps_its_time() {
     file.encode(&samples, &[0, 1], 24, 1);
     let whole = fs::read(&file.0).unwrap();
     assert_eq!(all(&mut file.open()), (samples.clone(), 0));
-    let marks: Vec<_> = (0..whole.len() - 4).filter(|&i| &whole[i..i + 4] == b"wvpk").collect();
+    let marks = marks(&whole);
     let frames = 12_000 * 2;
     // A wrong byte in the audio, the block's length, its number, and its mark.
     for block in [0, 3] {
@@ -200,6 +200,255 @@ fn damage_is_silence_and_the_rest_keeps_its_time() {
     assert!(damage == 1 && got == samples[..4 * frames]);
 }
 
+/// Where the blocks of a file begin.
+fn marks(bytes: &[u8]) -> Vec<usize> {
+    (0..bytes.len() - 4).filter(|&i| &bytes[i..i + 4] == b"wvpk").collect()
+}
+/// Makes the checksum at a lossless block's end that of what is in it.
+fn reseal(block: &mut [u8]) {
+    let end = super::le(&block[4..8]) as usize + 8;
+    let sum = super::sum_words(u32::MAX, &block[..end - 6]);
+    block[end - 4..end].copy_from_slice(&sum.to_le_bytes());
+}
+/// Where a block's field with this number begins, and its length without its header.
+fn field(block: &[u8], id: u8) -> (usize, usize) {
+    let mut at = 32;
+    loop {
+        let (tag, large) = (block[at], block[at] & 128 != 0);
+        let words = super::le(&block[at + 1..][..if large { 3 } else { 1 }]) as usize;
+        if tag & 63 == id {
+            return (at, 2 * words);
+        }
+        at += 2 * words + if large { 4 } else { 2 };
+    }
+}
+
+/// A block of DSD that has no audio in it, or a byte of it, is silence, with any number of threads.
+#[test]
+fn dsd_blocks_without_audio_are_silence() {
+    let file = Fixture::new("wv-dsd-empty");
+    let data = dsd(400_000, 2);
+    for (high, frames) in [(false, 44_100), (true, 22_050)] {
+        encode_dsd(&file, &data, &[0, 1], 352_800, high);
+        let whole = fs::read(&file.0).unwrap();
+        let marks = marks(&whole);
+        for one in [false, true] {
+            let mut bytes = whole.clone();
+            let block = &mut bytes[marks[2]..marks[3]];
+            let (at, len) = field(block, 14);
+            // The bytes are another field's then, one that a decoder may leave alone.
+            if one {
+                block[at] |= 0x40;
+                block[at + 1..at + 4].copy_from_slice(&[1, 0, 0]);
+                block[at + 6] = 0x80 | 0x21;
+                block[at + 7..at + 10].copy_from_slice(&(len as u32 / 2 - 3).to_le_bytes()[..3]);
+            } else {
+                block[at] = 0x80 | 0x21;
+            }
+            reseal(block);
+            fs::write(&file.0, &bytes).unwrap();
+            let mut expected = data.clone();
+            expected[2 * frames * 2..3 * frames * 2].fill(super::DSD_SILENCE);
+            for threads in [1, 2, 4] {
+                let mut d = file.open();
+                d.spread(threads);
+                assert!(all_dsd(&mut d) == expected, "high {high}, {threads} threads");
+                assert_eq!(d.damage(), [2.0 * frames as f64 / 352_800.0]);
+            }
+        }
+    }
+}
+
+/// Where the last block is damaged there is silence to the end, unless the file was cut off there.
+#[test]
+fn a_damaged_end_is_silence() {
+    for channels in [2, 6] {
+        let samples: Vec<_> = (0..100_000 * channels as i32).map(|x| (x.wrapping_mul(7919) & 0xfffff) << 8).collect();
+        let file = Fixture::new("wv-lost-end");
+        file.encode(&samples, &[0, 1, 2, 3, 4, 5][..channels], 24, 1);
+        let whole = fs::read(&file.0).unwrap();
+        let marks = marks(&whole);
+        // The last group's blocks, and the one with the MD5.
+        let group = if channels == 2 { 1 } else { 4 };
+        let (md5, first) = (marks[marks.len() - 1], marks.len() - 1 - group);
+        let start = super::le(&whole[marks[first] + 16..][..4]) as usize;
+        let mut expected = samples.clone();
+        expected[start * channels..].fill(0);
+        let read = |d: &mut Decoder| {
+            let mut got = Vec::new();
+            while d.read().unwrap() {
+                got.append(&mut d.data);
+            }
+            (got, d.damage())
+        };
+        for block in first..first + group {
+            // A wrong byte in the audio, the mark, the block's length and its number. One that makes it too
+            // long looks as if the file was cut, but for what comes after it.
+            let shorter = whole[marks[block] + 4] ^ whole[marks[block] + 4].wrapping_sub(2);
+            for (at, bit, with_md5) in [(900, 1, true), (0, 1, true), (5, 64, true), (4, shorter, true), (17, 1, true), (900, 1, false), (0, 1, false), (4, shorter, false), (17, 1, false)] {
+                let what = format!("{channels} channels, block {block}, byte {at}, MD5 {with_md5}");
+                let mut bytes = whole.clone();
+                bytes[marks[block] + at] ^= bit;
+                bytes.truncate(if with_md5 { bytes.len() } else { md5 });
+                fs::write(&file.0, &bytes).unwrap();
+                let (got, damage) = read(&mut file.open());
+                assert!(got == expected && damage == [start as f64 / 48_000.0], "{what}: {} of {}, {damage:?}", got.len(), samples.len());
+                // (A block whose number is lower than it should be isn't found from beyond its end.)
+                for frame in &[start - 1, start, start + 1000, 99_999][..if at == 17 { 3 } else { 4 }] {
+                    let mut d = file.open();
+                    d.seek(*frame as f64 / 48_000.0).unwrap();
+                    let (got, damage) = read(&mut d);
+                    assert!(got == expected[frame * channels..] && !damage.is_empty(), "{what}, from {frame}: {} frames", got.len() / channels);
+                }
+                // There is nothing beyond the end.
+                let mut d = file.open();
+                d.seek(100_000.0 / 48_000.0).unwrap();
+                assert!(!d.read().unwrap());
+            }
+            // Cut inside a block, between a group's blocks, or before the last group.
+            for cut in [marks[block], marks[block] + 20, marks[block] + 500] {
+                fs::write(&file.0, &whole[..cut]).unwrap();
+                assert!(read(&mut file.open()).0 == samples[..start * channels], "{channels} channels, cut at {cut}");
+            }
+        }
+        // Everything after the third group is zeros, as in downloads that weren't finished.
+        let mut bytes = whole.clone();
+        bytes[marks[3 * group]..].fill(0);
+        fs::write(&file.0, &bytes).unwrap();
+        let (got, damage) = read(&mut file.open());
+        let start = super::le(&whole[marks[3 * group] + 16..][..4]) as usize;
+        assert!(got.len() == samples.len() && got[..start * channels] == samples[..start * channels] && got[start * channels..].iter().all(|&v| v == 0));
+        assert_eq!(damage[0], start as f64 / 48_000.0);
+    }
+}
+
+/// The flag for joint stereo says nothing in a block with one channel.
+#[test]
+fn joint_stereo_of_one_channel() {
+    let one: Vec<_> = (0..40_000i32).map(|x| x.wrapping_mul(1_234_567) >> 18 << 16).collect();
+    let same: Vec<_> = one.iter().flat_map(|&v| [v, v]).collect();
+    let file = Fixture::new("wv-joint");
+    for (samples, layout) in [(&one, &[2][..]), (&same, &[0, 1])] {
+        file.encode(samples, layout, 16, 1);
+        let mut bytes = fs::read(&file.0).unwrap();
+        for at in marks(&bytes) {
+            assert!(layout.len() == 1 || super::le(&bytes[at + 20..][..4]) == 0 || super::le(&bytes[at + 24..][..4]) & super::FALSE_STEREO != 0);
+            bytes[at + 24] |= super::JOINT as u8;
+            reseal(&mut bytes[at..]);
+        }
+        fs::write(&file.0, &bytes).unwrap();
+        let mut d = file.open();
+        let mut got = Vec::new();
+        while d.read().unwrap() {
+            got.append(&mut d.data);
+        }
+        assert!(got == *samples && d.damage().is_empty(), "{} channels", layout.len());
+    }
+}
+
+/// What other programs leave after the last block isn't damage.
+#[test]
+fn bytes_after_the_audio() {
+    let samples: Vec<_> = (0..100_000i32).map(|x| (x.wrapping_mul(7919) & 0xfffff) << 8).collect();
+    let bits = dsd(100_000, 2);
+    let file = Fixture::new("wv-after");
+    // An APEv2 tag with a footer but no header.
+    let mut ape = b"\x05\0\0\0\0\0\0\0Title\0Aname".to_vec();
+    let size = ape.len() as u32 + 32;
+    ape.extend(b"APETAGEX");
+    ape.extend([2000, size, 1, 0, 0, 0].map(u32::to_le_bytes).as_flattened());
+    let tails = [b"LYRICSBEGININD0000200000033LYRICS200".to_vec(), vec![0; 512], vec![0], ape];
+    for dsd in [false, true] {
+        if dsd {
+            encode_dsd(&file, &bits, &[0, 1], 352_800, false);
+        } else {
+            file.encode(&samples, &[0, 1], 24, 1);
+        }
+        let whole = fs::read(&file.0).unwrap();
+        let last = marks(&whole).len() - 2;
+        let last = marks(&whole)[last];
+        for tail in &tails {
+            let read = |bytes: &[u8]| {
+                fs::write(&file.0, [bytes, tail].concat()).unwrap();
+                let mut d = file.open();
+                let good = if dsd { all_dsd(&mut d) == bits } else { all(&mut d).0 == samples };
+                // (`all` takes the notes itself.)
+                let damage = if dsd { d.damage().len() } else { all(&mut file.open()).1 };
+                (good, damage)
+            };
+            assert_eq!(read(&whole), (true, 0), "DSD {dsd}, {} bytes", tail.len());
+            // What is missing is still noted.
+            assert!(read(&whole[..last + 500]).1 > 0);
+            let mut bytes = whole.clone();
+            bytes[last + 700] ^= 1;
+            assert_eq!(read(&bytes), (false, 1));
+        }
+    }
+}
+
+/// `barfoo verify` tells damaged files from those that have no MD5.
+#[test]
+fn damaged_files_fail_verification() {
+    crate::decode::init();
+    let samples: Vec<_> = (0..200_000i32).map(|x| (x.wrapping_mul(7919) & 0xfffff) << 8).collect();
+    let bits = dsd(200_000, 2);
+    let file = Fixture::new("wv-verify");
+    let path = file.0.to_str().unwrap();
+    let verify = |bytes: &[u8]| {
+        fs::write(&file.0, bytes).unwrap();
+        crate::verify(vec![file.0.clone()])
+    };
+    const GOOD: (usize, usize, usize) = (1, 0, 0);
+    const BAD: (usize, usize, usize) = (0, 1, 0);
+    const SKIPPED: (usize, usize, usize) = (0, 0, 1);
+    for dsd in [false, true] {
+        if dsd {
+            encode_dsd(&file, &bits, &[0, 1], 352_800, false);
+        } else {
+            file.encode(&samples, &[0, 1], 24, 1);
+        }
+        let whole = fs::read(&file.0).unwrap();
+        let marks = marks(&whole);
+        let (last, md5) = (marks[marks.len() - 2], marks[marks.len() - 1]);
+        let wrong = |at: usize| {
+            let mut bytes = whole.clone();
+            bytes[at] ^= 1;
+            bytes
+        };
+        assert_eq!(verify(&whole), GOOD);
+        assert_eq!(verify(&[&whole[..], b"LYRICSBEGIN and so on, which is more than a header has"].concat()), GOOD);
+        // In a block in the middle, the last one, and the one with the MD5: the audio, or the mark.
+        for at in [marks[2] + 700, last + 700, last, md5 + 40, 700, 40] {
+            let bytes = wrong(at);
+            assert_eq!(verify(&bytes), BAD, "DSD {dsd}, byte {at}");
+            assert_eq!(super::stored_md5(path).is_err(), at >= md5, "DSD {dsd}, byte {at}");
+        }
+        // All of the audio is there, and what comes after it might be a tag.
+        assert_eq!(verify(&wrong(md5)), SKIPPED);
+        for tail in [&b""[..], b"\x05\0\0\0\0\0\0\0Title\0Aname, of a tag that doesn't say so at the start"] {
+            assert_eq!(verify(&[&whole[..md5], tail].concat()), SKIPPED, "DSD {dsd}");
+            assert_eq!(verify(&[&wrong(last + 700)[..md5], tail].concat()), BAD, "DSD {dsd}");
+        }
+        for cut in [whole.len() / 2, last + 500, last, md5 + 20] {
+            assert_eq!(verify(&whole[..cut]), BAD, "DSD {dsd}, cut at {cut}");
+        }
+        assert_eq!(verify(&vec![0; 5000]), BAD);
+        // One that was made without an MD5, and says so.
+        let mut without = whole.clone();
+        let (at, _) = field(&without, 37);
+        without[at + 4] &= !8;
+        reseal(&mut without);
+        without.truncate(md5);
+        for tail in [&b""[..], b"LYRICSBEGIN and so on, which is more than a header has", b"APETAGEX and the rest of an empty tag"] {
+            assert_eq!(verify(&[&without, tail].concat()), SKIPPED);
+        }
+        assert_eq!(verify(&without[..last]), BAD);
+        assert_eq!(verify(&without[..last + 500]), BAD);
+        without[marks[1]] ^= 1;
+        assert_eq!(verify(&without), BAD);
+    }
+}
+
 #[test]
 fn seeking_is_exact_in_a_long_file() {
     let samples: Vec<_> = (0..3_000_000i32).map(|x| x.wrapping_mul(x) & !0xff).collect();
@@ -225,7 +474,7 @@ fn seeking_into_damage() {
     let file = Fixture::new("wv-seek-lost");
     file.encode(&samples, &[0, 1], 24, 1);
     let mut bytes = fs::read(&file.0).unwrap();
-    let marks: Vec<_> = (0..bytes.len() - 4).filter(|&i| &bytes[i..i + 4] == b"wvpk").collect();
+    let marks = marks(&bytes);
     // Three whole blocks, a short one, and the one with the MD5.
     assert_eq!(marks.len(), 5);
     bytes[marks[2] + 900] ^= 1;
@@ -251,14 +500,14 @@ fn native_probe_keeps_source_depth_and_dsd_byte_rate() {
     let path = file.0.to_str().unwrap();
     for bits in [8, 16, 24, 32] {
         file.encode(&vec![0; 3200], &[0, 1], bits, 1);
-        let info = crate::tags::wavpack_info(path, false).unwrap();
+        let info = crate::tags::wavpack_info(path).unwrap();
         assert_eq!((info.fmt.rate, info.fmt.channels, info.fmt.bits), (48000, 2, bits));
         let track = crate::decode::probe_file(path).unwrap().remove(0);
         assert_eq!(track.duration, 0.033333);
         assert!(!track.is_dsd_wavpack());
     }
     encode_dsd(&file, &dsd(70_560, 6), &[0, 1, 2, 3, 4, 5], 705_600, false);
-    let info = crate::tags::wavpack_info(path, false).unwrap();
+    let info = crate::tags::wavpack_info(path).unwrap();
     assert_eq!((info.fmt.rate, info.fmt.channels, info.fmt.bits), (705_600, 6, 8));
     assert!(crate::decode::probe_file(path).unwrap()[0].is_dsd_wavpack());
 }
@@ -296,7 +545,7 @@ fn ape_values_and_front_cover_survive_tag_edits() {
 }
 
 #[test]
-fn legacy_tags_and_unknown_lengths_defer_to_demuxer() {
+fn old_tags_are_read_and_unknown_lengths_defer_to_demuxer() {
     use std::io::Write;
     let file = Fixture::new("wv-legacy");
     let path = file.0.to_str().unwrap();
@@ -305,7 +554,7 @@ fn legacy_tags_and_unknown_lengths_defer_to_demuxer() {
     let mut tag = [0; 128];
     tag[..8].copy_from_slice(b"TAGTitle");
     fs::OpenOptions::new().append(true).open(path).unwrap().write_all(&tag).unwrap();
-    assert!(crate::tags::wavpack_info(path, false).is_none());
+    assert_eq!(crate::tags::wavpack_info(path).unwrap().text(true)[0], ("title".to_string(), "Title".to_string()));
     crate::decode::init();
     assert_eq!(crate::decode::probe_file(path).unwrap()[0].title, "Title");
     // An unknown frame count is legal. Keep the block checksum valid.
@@ -314,8 +563,8 @@ fn legacy_tags_and_unknown_lengths_defer_to_demuxer() {
     let sum = super::sum_words(u32::MAX, &raw[..end - 6]);
     raw[end - 4..end].copy_from_slice(&sum.to_le_bytes());
     fs::write(path, raw).unwrap();
-    assert!(file.open().frames().is_none());
-    assert!(crate::tags::wavpack_info(path, false).is_none());
+    assert_eq!(file.open().frames(), Some(2048));
+    assert!(crate::tags::wavpack_info(path).is_none());
 }
 
 #[test]
@@ -347,7 +596,7 @@ fn the_stored_md5_is_that_of_the_samples() {
     for v in &samples {
         h.update(&v.to_le_bytes()[1..]);
     }
-    let stored = super::stored_md5(file.0.to_str().unwrap()).unwrap();
+    let stored = super::stored_md5(file.0.to_str().unwrap()).unwrap().unwrap();
     assert_eq!((stored.md5, stored.order), (h.finalize(), super::Order::Pcm(24)));
 }
 
@@ -429,6 +678,215 @@ fn checksums_by_eights_match_the_plain_ones() {
     }
 }
 
+/// What `f` gives with the processor's vectors and with the portable code.
+#[cfg(target_arch = "x86_64")]
+fn both_ways<T>(mut f: impl FnMut() -> T) -> [T; 2] {
+    [false, true].map(|plain| {
+        super::x86::PLAIN.set(plain);
+        let result = f();
+        super::x86::PLAIN.set(false);
+        result
+    })
+}
+
+/// Random numbers, the same each time.
+fn numbers(mut x: u32) -> impl FnMut() -> u32 {
+    move || {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        x.rotate_left(13)
+    }
+}
+
+/// All that is done to samples after the predictors, for whole numbers, those with low bits of their own,
+/// floats and lossy ones, among up to six channels.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn last_steps_as_the_plain_ones() {
+    use super::finish::{store, Last};
+    let mut next = numbers(5);
+    let mut kinds = [[0; 2]; 4];
+    for round in 0..6000 {
+        let len = [1, 15, 16, 17, 40, 256, 300][next() as usize % 7];
+        let n = 1 + next() as usize % 2;
+        let twice = n == 1 && next() % 2 == 0;
+        let stride = n.max(1 + twice as usize) + [0, 0, 1, 4][next() as usize % 4];
+        let bytes: Vec<u8> = (0..next() as usize % 4000).map(|_| (next() >> 24) as u8).collect();
+        let size = 1 + next() % 31;
+        // Some rounds with zeros, some with too large ones among them.
+        let (zeros, large) = (next() % 3 == 0, next() % 5 == 0);
+        let samples: Vec<[i32; 2]> = (0..len)
+            .map(|_| {
+                let one = |r: u32, how: u32| match how % 32 {
+                    0 if zeros => 0,
+                    1 if large => 1 << 24,
+                    2 if large => r as i32,
+                    _ => (r as i32) >> (32 - size),
+                };
+                [one(next(), next()), if n == 2 { one(next(), next()) } else { 0 }]
+            })
+            .collect();
+        let new = next() % 3 == 0;
+        // One in four has no extra bits at all.
+        let ext = if next() % 4 == 0 { &[][..] } else { &bytes[..] };
+        let kind = round % 4;
+        let float = [(next() % 64) as u8, [0, 0, 1, 7][next() as usize % 4], [127, 24, 23, 150, 254, 255, 3, 0][next() as usize % 8], 127];
+        let info = [[0, 0, 8, 1 + next() as u8 % 14, next() as u8][next() as usize % 5], 0, 0, 0].map(|x: u8| x & 31);
+        let mut info = info;
+        info[1 + next() as usize % 3] = [0, 0, 4, next() as u8 & 31][next() as usize % 4];
+        let mut fields: [&[u8]; 64] = [&[]; 64];
+        fields[8] = &float;
+        fields[9] = &info;
+        fields[if new { 44 } else { 12 }] = ext;
+        let flags = match kind {
+            0 => next() % 4 | (next() % 8) << 13,
+            1 | 3 => 3 - next() % 2 | super::INT32,
+            _ => 3 | super::FLOAT,
+        };
+        let joint = n == 2 && next() % 2 == 0;
+        let results = both_ways(|| {
+            let mut last = Last::new(flags, kind == 3, &fields).ok()?;
+            let mut out = vec![7; (len - 1) * stride + n.max(1 + twice as usize)];
+            let mut batch = samples.clone();
+            let store = if n == 1 { store::<1> } else { store::<2> };
+            // In two goes, as blocks are.
+            let (first, second) = batch.split_at_mut(len / 32 * 16);
+            let sum = store(first, 9, joint, &mut last, &mut out, stride, twice).ok()?;
+            let sum = store(second, sum, joint, &mut last, &mut out[first.len() * stride..], stride, twice).ok()?;
+            let more = match &last {
+                Last::Low(l) => (l.sum, l.extra.at),
+                Last::Float(f) if f.sent() => (f.sum, f.extra.at),
+                _ => (0, 0),
+            };
+            Some((sum, out, more))
+        });
+        assert!(results[0] == results[1], "round {round}: {len} frames, {n} of {stride} channels, twice {twice}, joint {joint}, flags {flags:x}, {info:?}, {float:?}, new {new}, {} bytes", ext.len());
+        kinds[kind][results[0].is_some() as usize] += 1;
+    }
+    // Enough of each went through.
+    assert!(kinds.iter().all(|k| k[1] > 300), "{kinds:?}");
+}
+
+/// What the encoder does with samples before and besides the predictors.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn samples_encoded_as_by_the_plain_code() {
+    let mut next = numbers(77);
+    for round in 0..3000 {
+        let len = [1, 7, 16, 33, 64, 200, 777][next() as usize % 7];
+        let n = 1 + next() as usize % 2;
+        let size = 1 + next() % 32;
+        let low = next() % 14;
+        let kind = next() % 4;
+        let frames: Vec<[i32; 2]> = (0..len)
+            .map(|_| {
+                let mut one = || {
+                    let x = (next() as i32) >> (32 - size);
+                    let mask = (1i32 << low) - 1;
+                    match kind {
+                        0 => x,
+                        1 => x & !mask,
+                        2 => x | mask,
+                        _ => if x >> low & 1 != 0 { x | mask } else { x & !mask },
+                    }
+                };
+                [one(), if n == 2 { one() } else { 0 }]
+            })
+            .collect();
+        let what = format!("round {round}: {len} frames of {n}, {size} bits, kind {kind} with {low}");
+        let bits = if size > 24 { 32 } else { 24 };
+        let [a, b] = both_ways(|| {
+            let mut data = frames.clone();
+            (super::encode::split(&mut data, n, bits), data)
+        });
+        assert!(a == b, "{what}");
+        let limit = 256 * (next() % 27);
+        let [a, b] = both_ways(|| [super::search::cost(&frames, n, limit), super::search::cost(&frames, n, u32::MAX)]);
+        assert_eq!(a, b, "{what}, limit {limit}");
+        let [a, b] = both_ways(|| {
+            let mut e = super::words::Entropy::default();
+            e.scan(&frames, n);
+            e.medians()
+        });
+        assert_eq!(a, b, "{what}");
+        let pcm = &frames.as_flattened()[next() as usize % 3 % (2 * len)..];
+        for bytes in 1..=4 {
+            let [a, b] = both_ways(|| {
+                let mut raw = Vec::new();
+                super::pcm_bytes(pcm, bytes, &mut raw);
+                raw
+            });
+            assert!(a == b, "{what}, {bytes} bytes");
+            if bytes == 4 {
+                let part = &a[next() as usize % 4..];
+                let [a, b] = both_ways(|| super::sum_words(3, part));
+                assert_eq!(a, b, "{what}");
+            }
+        }
+        let [a, b] = both_ways(|| [super::sum_frames::<1>(5, &frames), super::sum_frames::<2>(5, &frames)]);
+        assert_eq!(a, b, "{what}");
+    }
+}
+
+/// A tone, for which the predictors learn to go on in a straight line, and from the third block on noise at full level now
+/// and then: their residuals are too large there, and all but the first of them are left out.
+#[test]
+fn too_large_residuals_are_made_again_with_fewer_predictors() {
+    const BLOCK: usize = 22050;
+    for (bits, step, quality) in [(16, 0.1, 2), (16, 0.1, 3), (24, 0.05, 2), (24, 0.05, 3)] {
+        let mut next = numbers(3);
+        let most = i32::MAX as f64;
+        let samples: Vec<i32> = (0..6 * BLOCK)
+            .flat_map(|i| {
+                let loud = i >= 2 * BLOCK && i % 300 > 284;
+                let x = if loud { if next() >> 20 & 1 != 0 { most } else { -most } } else { (i as f64 * step).sin() * most * 0.99 };
+                [x, -x * 0.98].map(|x| x as i32 & (!0 << (32 - bits)))
+            })
+            .collect();
+        let file = Fixture::new(&format!("wv-large-{bits}-{quality}"));
+        file.encode(&samples, &[0, 1], bits, quality);
+        let bytes = fs::read(&file.0).unwrap();
+        let mut at = 0;
+        let terms: Vec<usize> = (0..6)
+            .map(|_| {
+                let block = &bytes[at..];
+                at += super::le(&block[4..8]) as usize + 8;
+                field(block, 2).1
+            })
+            .collect();
+        // An odd number takes a byte more.
+        let few = terms.iter().filter(|&&n| n == super::encode::SAFE + 1).count();
+        assert!(terms[0] >= 10 && few >= 2, "{bits} bits, quality {quality}: {terms:?}");
+        let (mut d, mut got) = (file.open(), Vec::new());
+        while d.read().unwrap() {
+            got.append(&mut d.data);
+        }
+        assert!(got == samples && d.damage().is_empty(), "{bits} bits, quality {quality}");
+    }
+}
+
+/// Files of all kinds are the same byte for byte from the vectors and from the portable code.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn files_as_from_the_plain_code() {
+    for (channels, layout) in [(1, &[2][..]), (2, &[0, 1]), (6, &[0, 1, 2, 3, 4, 5])] {
+        for (bits, mask) in [(16, !0xffff), (24, !0xff), (24, !0xfff), (32, !0)] {
+            let samples: Vec<i32> = music(30_000, channels, 32).iter().enumerate().map(|(i, x)| x.wrapping_add((i as i32).wrapping_mul(7919) & 0xffff) & mask).collect();
+            let files = both_ways(|| {
+                let file = Fixture::new(&format!("wv-both-{channels}-{bits}-{mask:x}"));
+                file.encode(&samples, layout, bits, 1);
+                let bytes = fs::read(&file.0).unwrap();
+                let (mut d, mut got) = (file.open(), Vec::new());
+                while d.read().unwrap() {
+                    got.append(&mut d.data);
+                }
+                assert!(got == samples && d.damage().is_empty(), "{channels} channels, {bits} bits, {mask:x}");
+                bytes
+            });
+            assert!(files[0] == files[1], "{channels} channels, {bits} bits, {mask:x}");
+        }
+    }
+}
+
 fn encode_dsd(file: &Fixture, data: &[u8], layout: &[i32], rate: u32, high: bool) {
     let mask = layout.iter().fold(0, |m, &i| m | 1 << i);
     let mut e = super::DsdEncoder::new(File::create(&file.0).unwrap(), layout, mask, rate, high).unwrap();
@@ -475,7 +933,7 @@ fn dsd_comes_back_as_it_was() {
             assert_eq!(d.frames(), Some((data.len() / layout.len()) as u64));
             assert!(all_dsd(&mut d) == *data, "{what}");
             assert!(d.damage().is_empty());
-            let stored = super::stored_md5(file.0.to_str().unwrap()).unwrap();
+            let stored = super::stored_md5(file.0.to_str().unwrap()).unwrap().unwrap();
             let mut h = crate::flac::Md5::new();
             h.update(data);
             assert_eq!((stored.md5, stored.order), (h.finalize(), super::Order::Dff));
@@ -519,7 +977,7 @@ fn damaged_dsd_is_silence_and_the_rest_keeps_its_time() {
     for (high, frames) in [(false, 44_100), (true, 22_050)] {
         encode_dsd(&file, &data, &[0, 1], 352_800, high);
         let whole = fs::read(&file.0).unwrap();
-        let marks: Vec<_> = (0..whole.len() - 4).filter(|&i| &whole[i..i + 4] == b"wvpk").collect();
+        let marks = marks(&whole);
         for (at, bit) in [(900, 1), (60, 8), (5, 64), (0, 1)] {
             let mut bytes = whole.clone();
             bytes[marks[2] + at] ^= bit;
@@ -795,7 +1253,7 @@ fn hybrid_files_come_back() {
             };
             file.hybrid(&samples, layout, bits, quality, kbps, true);
             assert!(read() == (samples.clone(), true), "{bits} bits, quality {quality}");
-            assert!(super::stored_md5(file.0.to_str().unwrap()).is_some());
+            assert!(super::stored_md5(file.0.to_str().unwrap()).unwrap().is_some());
             let both = [file.0.to_str().unwrap(), &file.correction()].map(|f| fs::metadata(f).unwrap().len());
             assert!(both[0] < both[1] * 6 && both[0] < samples.len() as u64 * bits as u64 / 8 / 2);
             // Without its corrections it is about the same.
@@ -808,7 +1266,7 @@ fn hybrid_files_come_back() {
                 assert!(noise * 100.0 < sound, "{bits} bits, quality {quality}: {}", noise / sound);
             };
             about(read());
-            assert!(super::stored_md5(file.0.to_str().unwrap()).is_none());
+            assert!(super::stored_md5(file.0.to_str().unwrap()).unwrap().is_none());
             // And so is a file made without them.
             file.hybrid(&samples, layout, bits, quality, kbps, false);
             about(read());
@@ -850,7 +1308,7 @@ fn damaged_corrections() {
     let file = Fixture::new("wv-hybrid-lost");
     file.hybrid(&samples, &[0, 1], 24, 1, 400, true);
     let whole = fs::read(file.correction()).unwrap();
-    let marks: Vec<_> = (0..whole.len() - 4).filter(|&i| &whole[i..i + 4] == b"wvpk").collect();
+    let marks = marks(&whole);
     let number = |i: usize| super::le(&whole[marks[i] + 16..][..4]) as usize;
     let lost = marks.len() / 2;
     let near = |bytes: Vec<u8>, what: &str| {
@@ -973,7 +1431,7 @@ fn float_bit_patterns_and_seek() {
     d.seek(0.5).unwrap();
     assert!(d.read().unwrap());
     assert_eq!(d.data[0] as u32, values[48000]);
-    let stored = super::stored_md5(file.0.to_str().unwrap()).unwrap();
+    let stored = super::stored_md5(file.0.to_str().unwrap()).unwrap().unwrap();
     assert_eq!(stored.order, super::Order::Float);
     let mut hashing = crate::Hashing::wavpack(file.0.to_str().unwrap(), stored.order).unwrap();
     hashing.fill(bytes.len()).unwrap();

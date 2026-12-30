@@ -3,6 +3,8 @@
 //! Album gain gates the blocks of all the album's tracks together, not an average.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
+mod loudness;
+
 use crate::decode::Decoder;
 use crate::titlefmt::Fields;
 use crate::track::Track;
@@ -46,49 +48,13 @@ pub fn fmt_peak(p: f64) -> String {
     format!("{p:.6}")
 }
 
-/// Biquad in direct form I.
-#[derive(Clone, Copy, Default)]
-struct Biquad {
-    b: [f64; 3],
-    a: [f64; 3],
-    x: [f64; 2],
-    y: [f64; 2],
-}
-
-impl Biquad {
-    fn run(&mut self, x: f64) -> f64 {
-        let y = self.b[0] * x + self.b[1] * self.x[0] + self.b[2] * self.x[1] - self.a[1] * self.y[0] - self.a[2] * self.y[1];
-        self.x = [x, self.x[0]];
-        self.y = [y, self.y[0]];
-        y
-    }
-}
-
-/// The two K-weighting stages for a sample rate (the BS.1770 filters, re-derived for any rate).
-fn k_weighting(rate: f64) -> [Biquad; 2] {
-    let pi = std::f64::consts::PI;
-    let (f0, g, q) = (1681.974450955533, 3.999843853973347, 0.7071752369554196);
-    let k = (pi * f0 / rate).tan();
-    let vh = 10f64.powf(g / 20.0);
-    let vb = vh.powf(0.4996667741545416);
-    let a0 = 1.0 + k / q + k * k;
-    let shelf = Biquad {
-        b: [(vh + vb * k / q + k * k) / a0, 2.0 * (k * k - vh) / a0, (vh - vb * k / q + k * k) / a0],
-        a: [1.0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0],
-        ..Default::default()
-    };
-    let (f0, q) = (38.13547087602444, 0.5003270373238773);
-    let k = (pi * f0 / rate).tan();
-    let a0 = 1.0 + k / q + k * k;
-    let high = Biquad { b: [1.0, -2.0, 1.0], a: [1.0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0], ..Default::default() };
-    [shelf, high]
-}
-
-/// BS.1770 channel weight for an FFmpeg channel id (LFE is left out).
-fn weight(id: i32) -> f64 {
+/// BS.1770 channel weight for an FFmpeg channel id (LFE is left out). Surrounds count more, but not those behind the
+/// listener, which the back ones are where there are `sides` too.
+fn weight(id: i32, sides: bool) -> f64 {
     match id {
         3 => 0.0,
-        4 | 5 | 9 | 10 => 1.41,
+        9 | 10 => 1.41,
+        4 | 5 if !sides => 1.41,
         _ => 1.0,
     }
 }
@@ -97,38 +63,33 @@ fn weight(id: i32) -> f64 {
 const TELL_EVERY: f64 = 0.005;
 
 pub fn measure(t: &Track, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<Measure> {
-    let mut dec = Decoder::open(&t.path, t.subtrack)?;
+    // Half as loud, as lossy sound and floats go above full scale and their peak is to be found there.
+    let mut dec = Decoder::open_for_conversion(&t.path, t.subtrack, crate::config::Resampling::default().precision, Some(0.5))?;
+    let up = if dec.has_gain() { 2.0 } else { 1.0 };
     dec.set_range(t.start, t.end)?;
     let fmt = dec.fmt.clone();
     let ch = fmt.channels as usize;
-    let weights: Vec<f64> = (0..ch).map(|i| fmt.chmap.get(i).map(|&id| weight(id)).unwrap_or(1.0)).collect();
-    let mut filters: Vec<[Biquad; 2]> = vec![k_weighting(fmt.rate as f64); ch];
+    let speakers = crate::speakers::named(&fmt.chmap);
+    let sides = speakers.iter().any(|id| matches!(id, 9 | 10));
+    let weights: Vec<f64> = (0..ch).map(|i| speakers.get(i).map(|&id| weight(id, sides)).unwrap_or(1.0)).collect();
+    let mut loudness = loudness::Loudness::new(fmt.rate, weights);
     let step = (fmt.rate as usize / 10).max(1); // 100 ms
-    let (mut acc, mut in_step) = (0.0f64, 0usize);
+    let mut in_step = 0usize;
     let mut steps: Vec<f64> = Vec::new();
-    let mut peak = 0.0f64;
     let duration = if t.end > t.start { t.end - t.start } else { t.duration }.max(0.001);
     let (mut done, mut told) = (0usize, 0.0);
     while let Some(chunk) = dec.next()? {
         if cancel.load(Ordering::Relaxed) {
             anyhow::bail!("cancelled");
         }
-        for frame in chunk.data.chunks_exact(ch) {
-            let mut sum = 0.0;
-            for (c, &v) in frame.iter().enumerate() {
-                let x = v as f64 / 2147483648.0;
-                peak = peak.max(x.abs());
-                if weights[c] != 0.0 {
-                    let s = filters[c][0].run(x);
-                    let y = filters[c][1].run(s);
-                    sum += weights[c] * y * y;
-                }
-            }
-            acc += sum;
-            in_step += 1;
+        let mut data = &chunk.data[..];
+        while !data.is_empty() {
+            let part;
+            (part, data) = data.split_at(((step - in_step) * ch).min(data.len()));
+            loudness.add(part);
+            in_step += part.len() / ch;
             if in_step == step {
-                steps.push(acc);
-                acc = 0.0;
+                steps.push(loudness.take());
                 in_step = 0;
             }
         }
@@ -140,8 +101,8 @@ pub fn measure(t: &Track, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result
         }
     }
     // Each 400 ms block is four 100 ms steps: 75 % overlap.
-    let blocks = steps.windows(4).map(|w| w.iter().sum::<f64>() / (4 * step) as f64).collect();
-    Ok(Measure { blocks, peak })
+    let blocks = steps.windows(4).map(|w| w.iter().sum::<f64>() / (4 * step) as f64 * up * up).collect();
+    Ok(Measure { blocks, peak: loudness.peak() * up })
 }
 
 /// How the selection is split into albums.
@@ -173,11 +134,18 @@ pub fn album_key(mode: Mode, t: &Track, f: &Fields) -> Option<String> {
 /// (±1 step) don't take it over full scale.
 const HOLD_TO: f64 = 0.998_849;
 
+/// The number in a ReplayGain tag, a gain with its dB in any letters or none, or a peak.
+pub fn number(tag: &str) -> Option<f64> {
+    let tag = tag.trim();
+    let bare = tag.len().checked_sub(2).and_then(|at| tag.get(at..).filter(|unit| unit.eq_ignore_ascii_case("dB")).map(|_| &tag[..at]));
+    bare.unwrap_or(tag).trim().parse().ok()
+}
+
 /// The gain factor a track's ReplayGain tags give: album gain when `album` and it has one,
 /// else track gain; with `hold`, lowered so the peak doesn't clip. None without ReplayGain
 /// tags. The text says what was applied ("album gain -6.20 dB, held to -4.10 dB by the peak").
 pub fn factor(tags: &Fields, album: bool, hold: bool) -> Option<(f64, String)> {
-    let num = |k: &str| tags.get(k).and_then(|v| v.trim().trim_end_matches("dB").trim().parse::<f64>().ok()).filter(|v| v.is_finite());
+    let num = |k: &str| tags.get(k).and_then(|v| number(v)).filter(|v| v.is_finite());
     let (g, p, which) = match (album, num("replaygain_album_gain")) {
         (true, Some(g)) => (g, num("replaygain_album_peak"), "album"),
         _ => (num("replaygain_track_gain")?, num("replaygain_track_peak"), "track"),
@@ -235,9 +203,12 @@ pub fn spawn(tracks: Vec<Track>, threads: Option<usize>, cancel: Arc<AtomicBool>
                 if i >= tracks.len() || cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let r = measure(&tracks[i], &cancel, &|f| {
+                let work = || measure(&tracks[i], &cancel, &|f| {
                     let _ = tx.send(Progress::At(i, f));
                 });
+                // A fault with one track mustn't end the thread, which others wait for.
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                    .unwrap_or_else(|p| Err(anyhow::anyhow!("barfoo failed reading it ({})", crate::errlog::panic_text(&*p))));
                 let _ = tx.send(Progress::Done(i, r.map_err(|e| format!("{e:#}"))));
             }
             if running.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -275,6 +246,25 @@ mod tests {
         let track_only: Fields = tags.iter().filter(|(k, _)| k.contains("track")).map(|(k, v)| (k.clone(), v.clone())).collect();
         assert!(factor(&track_only, true, true).unwrap().1.starts_with("track"));
         assert!(factor(&Fields::new(), false, true).is_none());
+        // The unit in any letters, and a peak in powers of ten.
+        for gain in ["-6.00dB", "-6.00 db", " -6.00 DB ", "-6.00", "-6 Db"] {
+            let mut tags = track_only.clone();
+            tags.insert("replaygain_track_gain".into(), gain.into());
+            tags.insert("replaygain_track_peak".into(), "9.5e-05".into());
+            let (f, note) = factor(&tags, false, true).unwrap();
+            assert!((20.0 * f.log10() + 6.0).abs() < 1e-9 && !note.contains("held"), "{gain}: {note}");
+        }
+        for bad in ["", "dB", "€", "B", "nan", "inf dB", "1 €B"] {
+            assert!(factor(&Fields::from([("replaygain_track_gain".to_string(), bad.to_string())]), false, true).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_surrounds_count_more() {
+        let of = |ids: &[i32]| ids.iter().map(|id| weight(*id, ids.contains(&9))).collect::<Vec<_>>();
+        assert_eq!(of(&[0, 1, 2, 3, 4, 5]), [1.0, 1.0, 1.0, 0.0, 1.41, 1.41]);
+        assert_eq!(of(&[0, 1, 2, 3, 9, 10]), [1.0, 1.0, 1.0, 0.0, 1.41, 1.41]);
+        assert_eq!(of(&[0, 1, 2, 3, 4, 5, 9, 10]), [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.41, 1.41]);
     }
 
     #[test]
@@ -292,23 +282,13 @@ mod tests {
     fn reference_tone() {
         // BS.1770: a full-scale 997 Hz sine in one front channel reads -3.01 LKFS; this one, at
         // half the amplitude, reads 6.02 dB lower.
-        let rate = 48000.0;
-        let mut f = k_weighting(rate);
         let step = 4800;
-        let mut steps = vec![];
-        let (mut acc, mut n) = (0.0, 0);
-        for i in 0..(rate as usize * 5) {
-            let x = 0.5 * (2.0 * std::f64::consts::PI * 997.0 * i as f64 / rate).sin();
-            let s = f[0].run(x);
-            let y = f[1].run(s);
-            acc += y * y;
-            n += 1;
-            if n == step {
-                steps.push(acc);
-                acc = 0.0;
-                n = 0;
-            }
-        }
+        let mut filters = loudness::Loudness::new(48000, vec![1.0]);
+        let tone: Vec<i32> = (0..240_000).map(|i| ((2.0 * std::f64::consts::PI * 997.0 * i as f64 / 48000.0).sin() * (1 << 30) as f64) as i32).collect();
+        let steps: Vec<f64> = tone.chunks(step).map(|part| {
+            filters.add(part);
+            filters.take()
+        }).collect();
         let blocks: Vec<f64> = steps.windows(4).map(|w| w.iter().sum::<f64>() / (4 * step) as f64).collect();
         let l = loudness(&blocks).unwrap();
         // 0.5 amplitude = -6.02 dBFS peak, -9.03 dB mean square; K-weighting adds ~+0.69 at 1 kHz.

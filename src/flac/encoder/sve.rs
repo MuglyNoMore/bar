@@ -48,7 +48,7 @@ pub(super) fn residual(
     let first = at % 2;
     let whole = n.saturating_sub(first) / 8 * 8;
     let mut plain = |from: usize, n: usize| {
-        lpc::compute_residual_from_qlp_coefficients_wide_inline(signal, at + from, n as u32, c, order, shift, &mut out[from..from + n]);
+        lpc::compute_residual_from_qlp_coefficients_wide(signal, at + from, n as u32, c, order, shift, &mut out[from..from + n]);
     };
     if whole == 0 {
         plain(0, n);

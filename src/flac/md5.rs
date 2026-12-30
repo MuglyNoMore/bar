@@ -200,21 +200,48 @@ fn step(f: u32, a: u32, b: u32, m: u32, k: u32, s: u32) -> u32 {
     a.wrapping_add(f).wrapping_add(m).wrapping_add(k).rotate_left(s).wrapping_add(b)
 }
 
+/// One block, with `$before!(n)` before each of its eight groups of steps, for work that goes along with
+/// the hash. `groups` must be in scope. (A macro, so that sums can stay in registers between them.)
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! block_between {
+    ($state:ident, $block:expr, $before:ident) => {
+        let mut words = $state;
+        $before!(0);
+        groups::group_0(&mut words, $block);
+        $before!(1);
+        groups::group_1(&mut words, $block);
+        $before!(2);
+        groups::group_2(&mut words, $block);
+        $before!(3);
+        groups::group_3(&mut words, $block);
+        $before!(4);
+        groups::group_4(&mut words, $block);
+        $before!(5);
+        groups::group_5(&mut words, $block);
+        $before!(6);
+        groups::group_6(&mut words, $block);
+        $before!(7);
+        groups::group_7(&mut words, $block);
+        for (state, word) in $state.iter_mut().zip(words) {
+            *state = state.wrapping_add(word);
+        }
+    };
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) use block_between;
+
+/// Nothing before a group.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! nothing {
+    ($group:literal) => {};
+}
+
 /// One block, on x86-64 and ARM: the eight groups of steps one after the other.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn transform(state: &mut [u32; 4], block: &[u8; 64]) {
-    let mut words = *state;
-    groups::group_0(&mut words, block);
-    groups::group_1(&mut words, block);
-    groups::group_2(&mut words, block);
-    groups::group_3(&mut words, block);
-    groups::group_4(&mut words, block);
-    groups::group_5(&mut words, block);
-    groups::group_6(&mut words, block);
-    groups::group_7(&mut words, block);
-    for (state, word) in state.iter_mut().zip(words) {
-        *state = state.wrapping_add(word);
-    }
+    let mut hash = *state;
+    block_between!(hash, block, nothing);
+    *state = hash;
 }
 
 /// One block, on any other processor.
@@ -538,6 +565,7 @@ pub(crate) mod arm {
 
 #[cfg(test)]
 mod tests {
+    use super::super::made::Rng;
     use super::*;
 
     fn hex(d: [u8; 16]) -> String {
@@ -596,17 +624,11 @@ mod tests {
     /// The same blocks through the plain Rust and through whatever `transform` is here.
     #[test]
     fn the_portable_transform_agrees() {
-        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         let mut one = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
         let mut other = one;
         for _ in 0..200 {
-            let mut block = [0u8; 64];
-            for b in block.iter_mut() {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                *b = x as u8;
-            }
+            let block = std::array::from_fn(|_| rng.next() as u8);
             transform(&mut one, &block);
             transform_portable(&mut other, &block);
             assert_eq!(one, other);
@@ -635,18 +657,7 @@ mod tests {
                     let (blocks, mut state) = deferred.waiting();
                     let taken = taken.min(blocks.len());
                     for block in &blocks[..taken] {
-                        let mut words = state;
-                        groups::group_0(&mut words, block);
-                        groups::group_1(&mut words, block);
-                        groups::group_2(&mut words, block);
-                        groups::group_3(&mut words, block);
-                        groups::group_4(&mut words, block);
-                        groups::group_5(&mut words, block);
-                        groups::group_6(&mut words, block);
-                        groups::group_7(&mut words, block);
-                        for (state, word) in state.iter_mut().zip(words) {
-                            *state = state.wrapping_add(word);
-                        }
+                        block_between!(state, block, nothing);
                     }
                     deferred.taken(taken, state);
                     drop(deferred);

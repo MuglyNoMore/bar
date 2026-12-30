@@ -1,18 +1,26 @@
 //! Blu-ray discs (ISO images, or a folder holding BDMV/), read with libbluray: which playlists
-//! hold the music, their chapters (the songs) and audio streams. The audio itself is demuxed
-//! by FFmpeg, which gets the playlist's stream from barfoo (`Playlist`): its own `bluray:` protocol
-//! can't go to every place. An ISO on an SMB or NFS share (Android) is read block by block through
-//! `bd_open_stream`.
+//! hold the music, their chapters (the songs) and audio streams. The sound is read from the clips'
+//! own files (`stream`), of which libbluray only gives the decrypted bytes. It reads images through
+//! barfoo (`image`), from shares too.
 //!
 //! A barfoo track is one chapter of one audio stream of one playlist; its subtrack number is
 //! `playlist·4000 + stream·100 + chapter` (stream counted from 0 in the playlist's audio
 //! list, chapter from 1).
 
+mod clipinfo;
+mod files;
+mod image;
+pub mod lpcm;
+pub mod stream;
+pub mod units;
+
 use anyhow::{anyhow, bail, Result};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use stream::{Lead, Run, Stream, TICKS, UNIT};
 
 #[repr(C)]
 struct StreamInfo {
@@ -153,52 +161,42 @@ struct Bluray {
 extern "C" {
     fn bd_open(device_path: *const c_char, keyfile_path: *const c_char) -> *mut Bluray;
     fn bd_close(bd: *mut Bluray);
+    fn bd_get_version(major: *mut c_int, minor: *mut c_int, micro: *mut c_int);
     fn bd_get_titles(bd: *mut Bluray, flags: u8, min_title_length: u32) -> u32;
     fn bd_get_title_info(bd: *mut Bluray, title_idx: u32, angle: u32) -> *mut TitleInfo;
     fn bd_get_playlist_info(bd: *mut Bluray, playlist: u32, angle: u32) -> *mut TitleInfo;
     fn bd_free_title_info(info: *mut TitleInfo);
     fn bd_select_playlist(bd: *mut Bluray, playlist: u32) -> c_int;
-    fn bd_seek_time(bd: *mut Bluray, tick: u64) -> i64;
-    fn bd_tell_time(bd: *mut Bluray) -> u64;
     fn bd_get_disc_info(bd: *mut Bluray) -> *const DiscInfo;
     fn bd_get_meta(bd: *mut Bluray) -> *const MetaDl;
     fn bd_set_debug_mask(mask: u32);
     fn bd_open_file_dec(bd: *mut Bluray, path: *const c_char) -> *mut BdFile;
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn bd_init() -> *mut Bluray;
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn bd_open_files(
+        bd: *mut Bluray,
+        handle: *mut c_void,
+        open_dir: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut files::BdDir,
+        open_file: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut BdFile,
+    ) -> c_int;
     fn bd_open_stream(bd: *mut Bluray, handle: *mut c_void, read_blocks: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, c_int) -> c_int) -> c_int;
-    fn bd_read(bd: *mut Bluray, buf: *mut u8, len: c_int) -> c_int;
-    fn bd_seek(bd: *mut Bluray, pos: u64) -> i64;
-    fn bd_tell(bd: *mut Bluray) -> u64;
-    fn bd_get_title_size(bd: *mut Bluray) -> u64;
 }
 
-/// An open disc; closed when dropped. An image on a share is read through the second field,
-/// which libbluray holds a pointer to: it is dropped after the disc is closed.
-struct Handle(*mut Bluray, #[allow(dead_code)] Option<Box<dyn std::any::Any + Send>>);
+/// An image as libbluray's reader has it.
+type Image = Mutex<image::Image<crate::vfs::File>>;
+
+/// What libbluray reads a disc through.
+enum Source {
+    /// Itself, a folder.
+    Folder,
+    Image(Box<Image>),
+    /// An image without UDF.
+    Files(Box<files::Files>),
+}
+
+/// An open disc; closed when dropped. libbluray holds a pointer to what is in the second field, which
+/// is dropped after the disc is closed.
+struct Handle(*mut Bluray, Source);
 unsafe impl Send for Handle {}
-
-/// libbluray's reader for an image on a share: `n` 2048-byte blocks from block `lba`.
-/// Returns the whole blocks read.
-#[cfg(target_os = "android")]
-unsafe extern "C" fn read_blocks(handle: *mut c_void, buf: *mut c_void, lba: c_int, n: c_int) -> c_int {
-    use std::io::{Read, Seek, SeekFrom};
-    let f = unsafe { &mut *(handle as *mut crate::vfs::File) };
-    let want = n.max(0) as usize * 2048;
-    let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, want) };
-    if f.seek(SeekFrom::Start(lba.max(0) as u64 * 2048)).is_err() {
-        return 0;
-    }
-    let mut got = 0;
-    while got < want {
-        match f.read(&mut out[got..]) {
-            Ok(0) | Err(_) => break,
-            Ok(k) => got += k,
-        }
-    }
-    (got / 2048) as c_int
-}
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -208,43 +206,62 @@ impl Drop for Handle {
 
 impl Handle {
     fn open(path: &str) -> Result<Self> {
+        // Before the lock: a share that takes long to answer holds up nobody else.
+        let folder = is_folder_disc(path) || !crate::vfs::is_remote(path) && crate::vfs::is_dir(path);
+        let file = if folder { None } else { Some(crate::vfs::File::open(path)?) };
+        // One at a time: as libbluray opens a disc it reads its names with libxml2 and then shuts that down, locks and
+        // all (`xmlCleanupParser`), which ends the program when another thread is reading names just then. libudfread
+        // sets up a lock at its first use, and another thread may take it before it is ready.
+        static OPENING: Mutex<()> = Mutex::new(());
+        let _alone = OPENING.lock().unwrap_or_else(|e| e.into_inner());
         // libbluray reports on stderr what it can't read (menus, missing timestamps); barfoo
         // doesn't need any of it.
         static QUIET: std::sync::Once = std::sync::Once::new();
         QUIET.call_once(|| unsafe { bd_set_debug_mask(0) });
-        if crate::vfs::is_remote(path) {
-            return Self::open_remote(path);
+        let (mut major, mut minor, mut micro) = (0, 0, 0);
+        unsafe { bd_get_version(&mut major, &mut minor, &mut micro) };
+        // Its structures were smaller before.
+        if (major, minor) < (1, 5) {
+            bail!("Blu-rays need libbluray 1.5 or later, this is {major}.{minor}.{micro}");
         }
-        let root = CString::new(root(path))?;
-        let bd = unsafe { bd_open(root.as_ptr(), std::ptr::null()) };
-        if bd.is_null() {
-            bail!("{path} is not a Blu-ray disc");
-        }
-        Ok(Handle(bd, None))
-    }
-
-    /// An ISO image on a share, read block by block. Blu-ray folders on shares aren't read.
-    fn open_remote(path: &str) -> Result<Self> {
-        if is_folder_disc(path) {
-            bail!("{path}: Blu-ray folders on a share can't be read yet (ISO images can)");
-        }
-        #[cfg(target_os = "android")]
-        {
-            let mut file = Box::new(crate::vfs::File::open(path)?);
-            let image: *mut crate::vfs::File = &mut *file;
-            let bd = unsafe { bd_init() };
-            if bd.is_null() {
-                bail!("out of memory");
+        let Some(file) = file else {
+            if crate::vfs::is_remote(path) {
+                bail!("{path}: Blu-ray folders on a share can't be read yet (ISO images can)");
             }
-            // From here on the handle owns both, and closes the disc before the file goes.
-            let handle = Handle(bd, Some(file));
-            if unsafe { bd_open_stream(bd, image.cast(), read_blocks) } == 0 {
+            let root = CString::new(root(path))?;
+            let bd = unsafe { bd_open(root.as_ptr(), std::ptr::null()) };
+            if bd.is_null() {
                 bail!("{path} is not a Blu-ray disc");
             }
-            Ok(handle)
+            return Ok(Handle(bd, Source::Folder));
+        };
+        let image: Box<Image> = Box::new(Mutex::new(image::Image::new(file)));
+        // The handle owns both, and closes the disc before the file goes.
+        let handle = Handle(Self::begin()?, Source::Image(image));
+        let Source::Image(image) = &handle.1 else { unreachable!() };
+        if unsafe { bd_open_stream(handle.0, &**image as *const Image as *mut c_void, image::read_blocks) } != 0 {
+            return Ok(handle);
         }
-        #[cfg(not(target_os = "android"))]
-        bail!("{path} is on a share barfoo can't read here")
+        let Some(files) = files::Files::open(path) else { bail!("{path} is not a Blu-ray disc") };
+        let handle = Handle(Self::begin()?, Source::Files(Box::new(files)));
+        let Source::Files(files) = &handle.1 else { unreachable!() };
+        if unsafe { bd_open_files(handle.0, &**files as *const files::Files as *mut c_void, files::open_dir, files::open_file) } == 0 {
+            bail!("{path} is not a Blu-ray disc");
+        }
+        Ok(handle)
+    }
+
+    fn begin() -> Result<*mut Bluray> {
+        let bd = unsafe { bd_init() };
+        if bd.is_null() {
+            bail!("out of memory");
+        }
+        Ok(bd)
+    }
+
+    /// Is the disc encrypted, and does libbluray decrypt it?
+    fn decrypts(&self) -> bool {
+        unsafe { bd_get_disc_info(self.0).as_ref() }.is_some_and(|i| i.aacs_handled != 0 || i.bdplus_handled != 0)
     }
 
     fn title(&self, info: *mut TitleInfo) -> Option<Title> {
@@ -253,32 +270,32 @@ impl Handle {
         }
         let t = unsafe { &*info };
         let secs = |ticks: u64| ticks as f64 / 90000.0;
+        let streams = |c: &ClipInfo| -> Vec<Audio> {
+            (0..c.audio_stream_count as usize)
+                .map(|i| unsafe { &*c.audio_streams.add(i) })
+                .map(|s| Audio {
+                    pid: s.pid,
+                    coding: s.coding_type,
+                    format: s.format,
+                    rate: s.rate,
+                    lang: String::from_utf8_lossy(&s.lang).trim_end_matches('\0').to_string(),
+                })
+                .collect()
+        };
         let clips: Vec<Clip> = (0..t.clip_count as usize)
             .map(|i| unsafe { &*t.clips.add(i) })
             .map(|c| Clip {
                 start: secs(c.start_time),
                 in_time: secs(c.in_time),
                 id: unsafe { CStr::from_ptr(c.clip_id.as_ptr()) }.to_string_lossy().chars().take(5).collect(),
+                audio: streams(c),
             })
             .collect();
-        let audio = (t.clip_count > 0)
-            .then(|| unsafe { &*t.clips })
-            .map(|c| {
-                (0..c.audio_stream_count as usize)
-                    .map(|i| unsafe { &*c.audio_streams.add(i) })
-                    .map(|s| Audio {
-                        pid: s.pid,
-                        coding: s.coding_type,
-                        lang: String::from_utf8_lossy(&s.lang).trim_end_matches('\0').to_string(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         let chapters = (0..t.chapter_count as usize)
             .map(|i| unsafe { &*t.chapters.add(i) })
             .map(|c| (secs(c.start), secs(c.duration)))
             .collect();
-        let title = Title { playlist: t.playlist, duration: secs(t.duration), clips, chapters, audio };
+        let title = Title::new(t.playlist, secs(t.duration), clips, chapters);
         unsafe { bd_free_title_info(info) };
         Some(title)
     }
@@ -324,20 +341,23 @@ pub struct Clip {
     pub start: f64,
     pub in_time: f64,
     pub id: String,
+    /// The streams it has, which may be others than those of the clip before.
+    pub audio: Vec<Audio>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Audio {
     pub pid: u16,
-    /// libbluray's coding type: 0x80 LPCM, 0x81 AC-3, 0x82 DTS, 0x83 TrueHD, 0x84 E-AC-3,
-    /// 0x85 DTS-HD HRA, 0x86 DTS-HD MA.
+    /// libbluray's coding type (`units`), and its codes for the layout and the rate.
     pub coding: u8,
+    pub format: u8,
+    pub rate: u8,
     pub lang: String,
 }
 
 impl Audio {
     pub fn lossless(&self) -> bool {
-        matches!(self.coding, 0x80 | 0x83 | 0x86)
+        matches!(self.coding, units::PCM | units::TRUEHD | units::DTS_MA)
     }
 }
 
@@ -348,49 +368,60 @@ pub struct Title {
     pub clips: Vec<Clip>,
     /// (start on the playlist's timeline, length), seconds.
     pub chapters: Vec<(f64, f64)>,
+    /// The streams that are listed: those of the first clip that has any.
     pub audio: Vec<Audio>,
+    /// It is listed for parts of clips that longer playlists leave out. A disc's identity doesn't count it.
+    pub parts: bool,
 }
 
 impl Title {
-    /// Timestamp offset where the playlist is at `secs`: a packet's time minus this is its
-    /// place on the playlist's timeline.
-    pub fn offset_at(&self, secs: f64) -> f64 {
-        let clip = self.clips.iter().rev().find(|c| c.start <= secs + 0.001).or(self.clips.first());
-        clip.map(|c| c.in_time - c.start).unwrap_or(0.0)
+    /// Its sound is that of the first clip that has any: the very first may be a picture without.
+    fn new(playlist: u32, duration: f64, clips: Vec<Clip>, chapters: Vec<(f64, f64)>) -> Self {
+        let audio = clips.iter().map(|c| &c.audio).find(|a| !a.is_empty()).cloned().unwrap_or_default();
+        Title { playlist, duration, clips, chapters, audio, parts: false }
     }
 
-    /// From where on the sound at `secs` was encoded in one go: the start of its clip, or of an
-    /// earlier one whose timestamps go on in it. A clip encoded by itself owes nothing to the one
-    /// before, whose last packet may reach past the junction.
-    pub fn encoded_from(&self, secs: f64) -> f64 {
-        let offset = self.offset_at(secs);
-        let before = self.clips.iter().rev().skip_while(|c| c.start > secs + 0.001);
-        before.take_while(|c| (c.in_time - c.start - offset).abs() < 0.001).last().map_or(0.0, |c| c.start)
+    /// The clip that is played at `secs`.
+    pub fn clip_at(&self, secs: f64) -> usize {
+        self.clips.iter().rposition(|c| c.start <= secs + TICKS).unwrap_or(0)
     }
 
-    /// A packet around `now` has a stamp (in seconds) that doesn't go on where the last one was: the offset of
-    /// the clip that begins there with it.
-    pub fn joined(&self, now: f64, offset: f64, stamp: f64) -> Option<f64> {
-        self.clips.iter().filter(|c| (c.start - now).abs() < 1.0).map(|c| (c.start, c.in_time - c.start)).find(|(start, o)| (o - offset).abs() > 0.001 && (stamp - o - start).abs() < 1.0).map(|c| c.1)
+    /// Where a clip ends on the timeline.
+    pub fn end_of(&self, clip: usize) -> f64 {
+        self.clips.get(clip + 1).map_or(self.duration, |c| c.start)
     }
 
-    /// Songs: the chapters, with a stub of under two seconds at the end folded into the one
-    /// before. A playlist without chapters is one song. At most 99 (the subtrack numbering).
+    /// The parts of clips it plays, in seconds by their own clocks.
+    fn plays(&self) -> impl Iterator<Item = (&str, f64, f64)> {
+        self.clips.iter().enumerate().map(|(i, c)| (c.id.as_str(), c.in_time, c.in_time + self.end_of(i) - c.start))
+    }
+
+    /// Do two clips have the same clock? Then one may have been cut from the other, and nothing be missing between them.
+    pub fn same_times(&self, a: usize, b: usize) -> bool {
+        let ahead = |c: usize| self.clips.get(c).map(|c| c.in_time - c.start);
+        ahead(a).zip(ahead(b)).is_some_and(|(a, b)| (a - b).abs() <= TICKS)
+    }
+
+    /// Which of a clip's streams the listed stream `si` is there. Clips made by themselves may number theirs in another way, or
+    /// have the sound in another coding. None if a clip has no sound.
+    pub fn stream_in(&self, clip: usize, si: usize) -> Option<&Audio> {
+        let (want, has) = (self.audio.get(si)?, &self.clips.get(clip)?.audio);
+        let at = |i: &usize| i.abs_diff(si);
+        let like = |f: &dyn Fn(&Audio) -> bool| (0..has.len()).filter(|i| f(&has[*i])).min_by_key(at);
+        let same = |a: &Audio| (a.coding, a.format, a.rate) == (want.coding, want.format, want.rate);
+        let found = like(&|a| a.pid == want.pid && same(a))
+            .or_else(|| like(&same))
+            .or_else(|| like(&|a| a.pid == want.pid && a.coding == want.coding))
+            .or_else(|| like(&|a| a.pid == want.pid))
+            .or_else(|| (si < has.len()).then_some(si))
+            .or_else(|| like(&|a| a.coding == want.coding))
+            .unwrap_or(0);
+        has.get(found)
+    }
+
+    /// Its songs, as `dvd::songs` makes them of the chapters.
     pub fn songs(&self) -> Vec<(f64, f64)> {
-        let mut out: Vec<(f64, f64)> = self.chapters.iter().copied().filter(|c| c.1 > 0.0).collect();
-        if out.is_empty() {
-            return vec![(0.0, self.duration)];
-        }
-        if out.len() > 1 && out.last().is_some_and(|c| c.1 < 2.0) {
-            let last = out.pop().unwrap();
-            out.last_mut().unwrap().1 += last.1;
-        }
-        if out.len() > 99 {
-            let tail: f64 = out[98..].iter().map(|c| c.1).sum();
-            out.truncate(99);
-            out[98].1 = tail;
-        }
-        out
+        crate::dvd::songs(&self.chapters, self.duration)
     }
 }
 
@@ -429,7 +460,7 @@ pub fn is_bluray(path: &str) -> bool {
     if let Some(&known) = KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).get(path) {
         return known;
     }
-    let yes = Handle::open(path).is_ok();
+    let yes = Lease::take(path).is_ok();
     // An image that can't be reached now (its share isn't mounted, say) may be one after all.
     if !yes && crate::vfs::File::open(path).is_err() {
         return false;
@@ -442,7 +473,8 @@ pub fn is_bluray(path: &str) -> bool {
 const MIN_TITLE_SECS: u32 = 60;
 
 pub fn open_disc(path: &str) -> Result<Disc> {
-    let bd = Handle::open(path)?;
+    let mut lease = Lease::take(path)?;
+    let bd = lease.handle();
     // Every playlist: libbluray's own filter drops a copy of a playlist that has the chapter
     // marks (music discs often mark songs only in a second playlist of the same clip).
     let n = unsafe { bd_get_titles(bd.0, 0, MIN_TITLE_SECS) };
@@ -461,23 +493,46 @@ pub fn open_disc(path: &str) -> Result<Disc> {
             .then(b.chapters.len().cmp(&a.chapters.len()))
             .then(a.playlist.cmp(&b.playlist))
     });
-    // The longest playlist, then any other that plays clips not already covered (a second
-    // album, a bonus concert); a song-by-song playlist of the same clips adds nothing.
-    let mut seen = std::collections::HashSet::new();
+    let name = bd.name();
+    lease.bad = n == 0;
+    Ok(Disc { name, titles: worth_listing(all) })
+}
+
+/// Of playlists in their order the first, then any other that plays clips not already covered (a second album, a bonus concert)
+/// or other parts of them (a clip that holds several); a song-by-song playlist of the same clips adds nothing.
+fn worth_listing(all: Vec<Title>) -> Vec<Title> {
+    let mut seen: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
     let mut titles = Vec::new();
-    for t in all {
-        if t.clips.iter().any(|c| !seen.contains(&c.id)) {
-            seen.extend(t.clips.iter().map(|c| c.id.clone()));
-            titles.push(t);
+    for mut t in all {
+        let parts = t.plays().all(|p| seen.contains_key(p.0));
+        t.parts = parts;
+        if t.parts && t.plays().map(|(id, from, to)| uncovered(&seen[id], from, to)).sum::<f64>() < f64::from(MIN_TITLE_SECS) {
+            continue;
         }
+        for (id, from, to) in t.plays() {
+            let parts = seen.entry(id.to_string()).or_default();
+            parts.push((from, to));
+            parts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        titles.push(t);
     }
-    Ok(Disc { name: bd.name(), titles })
+    titles
+}
+
+/// How much from one time to another isn't in `parts`, which are in order.
+fn uncovered(parts: &[(f64, f64)], mut from: f64, to: f64) -> f64 {
+    let mut out = 0.0;
+    for &(a, b) in parts {
+        out += (a.min(to) - from).max(0.0);
+        from = from.max(b);
+    }
+    out + (to - from).max(0.0)
 }
 
 /// Why an encrypted disc can't be played. libbluray uses libaacs by itself when it is
 /// installed (barfoo doesn't come with it) and says how that went.
 pub fn encryption(path: &str) -> String {
-    let info = Handle::open(path).ok().and_then(|bd| unsafe { bd_get_disc_info(bd.0).as_ref() }.map(|i| {
+    let info = Lease::take(path).ok().and_then(|bd| unsafe { bd_get_disc_info(bd.handle().0).as_ref() }.map(|i| {
         let aacs = (i.libaacs_detected != 0, i.aacs_handled != 0, i.aacs_error_code);
         (aacs, i.bdplus_detected != 0 && i.bdplus_handled == 0)
     }));
@@ -506,8 +561,8 @@ fn encryption_reason((found, handled, code): (bool, bool, c_int), bdplus: bool) 
 
 /// Files from the disc (relative to its root, e.g. "BDMV/PLAYLIST/00000.mpls").
 pub fn read_files(path: &str, names: &[String]) -> Result<Vec<Vec<u8>>> {
-    let bd = Handle::open(path)?;
-    names.iter().map(|n| bd.read_file(n).ok_or_else(|| anyhow!("{n} missing on {path}"))).collect()
+    let bd = Lease::take(path)?;
+    names.iter().map(|n| bd.handle().read_file(n).ok_or_else(|| anyhow!("{n} missing on {path}"))).collect()
 }
 
 pub fn subtrack(playlist: u32, stream: usize, chapter: usize) -> u32 {
@@ -519,386 +574,270 @@ pub fn locate(subtrack: u32) -> (u32, usize, usize) {
     (subtrack / 4000, (subtrack % 4000 / 100) as usize, (subtrack % 100) as usize)
 }
 
-/// A gap between an entry point and the place asked for that is read through, bytes.
-const NEAR: u64 = 16 << 20;
-/// What discs are encrypted in, and what libbluray reads at once: 32 packets of 192 bytes.
-const UNIT: usize = 6144;
+/// Which disc it is: its path, size and time.
+type Key = (String, Option<(u64, Option<std::time::SystemTime>)>);
 
-/// A clip's open file, decrypted, and where in the playlist's stream its first byte would be: a clip
-/// may begin some packets into it.
-struct ClipFile(*mut BdFile, i64);
+/// Discs that nobody reads now. Opening one takes up to two seconds on a share, and the next song is on the same one.
+struct Idle {
+    discs: Vec<(Key, Instant, Handle)>,
+    /// `close_idle` runs.
+    watched: bool,
+}
+static IDLE: Mutex<Idle> = Mutex::new(Idle { discs: Vec::new(), watched: false });
+/// How long they stay open, and how many.
+const STAYS: Duration = Duration::from_secs(20);
+const IDLERS: usize = 4;
+
+/// An open disc, for one reader at a time.
+struct Lease {
+    key: Key,
+    handle: Option<Handle>,
+    /// Something couldn't be read: the share may be gone, and the image is to be opened again.
+    bad: bool,
+}
+
+impl Lease {
+    fn take(path: &str) -> Result<Self> {
+        let key = (path.to_string(), crate::vfs::stamp(path));
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let found = idle.discs.iter().rposition(|i| i.0 == key).map(|i| idle.discs.remove(i).2);
+        drop(idle);
+        let handle = match found {
+            Some(h) => h,
+            None => Handle::open(path)?,
+        };
+        Ok(Lease { key, handle: Some(handle), bad: false })
+    }
+
+    fn handle(&self) -> &Handle {
+        self.handle.as_ref().expect("there until it is dropped")
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take().filter(|_| !self.bad) else { return };
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        idle.discs.push((self.key.clone(), Instant::now(), handle));
+        let old = (idle.discs.len() > IDLERS).then(|| idle.discs.remove(0));
+        if !idle.watched {
+            // Without a thread they stay until another comes.
+            idle.watched = std::thread::Builder::new().name("discs".into()).spawn(close_idle).is_ok();
+        }
+        drop(idle);
+        drop(old);
+    }
+}
+
+/// Closes discs that weren't asked for again, until none is left.
+fn close_idle() {
+    loop {
+        std::thread::sleep(STAYS / 4);
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let (stay, go) = std::mem::take(&mut idle.discs).into_iter().partition(|i| i.1.elapsed() < STAYS);
+        idle.discs = stay;
+        let done = idle.discs.is_empty();
+        idle.watched = !done;
+        drop(idle);
+        drop::<Vec<_>>(go);
+        if done {
+            return;
+        }
+    }
+}
+
+/// A disc whose clips are read.
+struct Reading {
+    disc: Lease,
+    /// libbluray decrypts it, 32 packets at a time.
+    units: bool,
+}
+/// Files are opened one after the other.
+struct Shared(Mutex<Reading>);
+
+struct ClipFile {
+    file: *mut BdFile,
+    size: u64,
+    units: bool,
+    /// Closed after the file.
+    disc: Arc<Shared>,
+}
+// SAFETY: a file has one owner, and an image that several read from has a lock.
 unsafe impl Send for ClipFile {}
 
 impl Drop for ClipFile {
     fn drop(&mut self) {
-        unsafe { ((*self.0).close)(self.0) }
+        unsafe { ((*self.file).close)(self.file) }
     }
 }
 
-impl ClipFile {
-    fn open(bd: &Handle, id: &str) -> Option<Self> {
-        let name = CString::new(format!("BDMV/STREAM/{id}.m2ts")).ok()?;
-        let f = unsafe { bd_open_file_dec(bd.0, name.as_ptr()) };
-        // Only made for a file that is open: dropping it closes the file.
-        (!f.is_null()).then(|| ClipFile(f, 0))
+impl stream::ClipFile for ClipFile {
+    fn size(&self) -> u64 {
+        self.size
     }
 
-    fn seek(&mut self, to: u64) -> bool {
-        unsafe { ((*self.0).seek)(self.0, to as i64, libc::SEEK_SET) >= 0 && ((*self.0).tell)(self.0) == to as i64 }
-    }
-
-    fn read(&mut self, unit: &mut [u8; UNIT]) -> bool {
-        unsafe { ((*self.0).read)(self.0, unit.as_mut_ptr(), UNIT as i64) == UNIT as i64 }
-    }
-}
-
-/// One playlist of a disc: its transport stream, byte for byte, for FFmpeg and `Seeker`.
-///
-/// libbluray only goes to the entry points for the picture. Where that is a still, a clip may have
-/// one at its start and no other: what is far behind an entry point is read from the clip's file.
-struct Playlist {
-    /// The clip whose file was opened last; none if it can't be used. Before `bd`, as it is to be closed first.
-    file: Option<(usize, Option<ClipFile>)>,
-    bd: Handle,
-    /// Where each clip begins in the stream and where it ends, and its name.
-    clips: Vec<(u64, u64, String)>,
-    /// The place of the next byte, if it comes from that file, and what was read already.
-    direct: Option<u64>,
-    unit: Box<[u8; UNIT]>,
-    left: usize,
-}
-
-impl Playlist {
-    fn open(path: &str, playlist: u32) -> Result<Self> {
-        let bd = Handle::open(path)?;
-        // libbluray wants the title list read before a playlist is picked.
-        unsafe { bd_get_titles(bd.0, 0, 0) };
-        if unsafe { bd_select_playlist(bd.0, playlist) } == 0 {
-            bail!("playlist {playlist:05} can't be selected");
+    fn read(&mut self, at: u64, to: &mut [u8]) -> usize {
+        let f = self.file;
+        if unsafe { ((*f).tell)(f) } != at as i64 && unsafe { ((*f).seek)(f, at as i64, libc::SEEK_SET) } < 0 {
+            return 0;
         }
-        let mut clips = Vec::new();
-        let info = unsafe { bd_get_playlist_info(bd.0, playlist, 0) };
-        if !info.is_null() {
-            let mut at = 0;
-            for i in 0..unsafe { (*info).clip_count } as usize {
-                let c = unsafe { &*(*info).clips.add(i) };
-                let end = at + c.pkt_count as u64 * 192;
-                clips.push((at, end, unsafe { CStr::from_ptr(c.clip_id.as_ptr()) }.to_string_lossy().chars().take(5).collect()));
-                at = end;
-            }
-            unsafe { bd_free_title_info(info) };
-        }
-        Ok(Playlist { bd, clips, file: None, direct: None, unit: Box::new([0; UNIT]), left: 0 })
-    }
-
-    fn at(&self) -> u64 {
-        self.direct.unwrap_or_else(|| unsafe { bd_tell(self.bd.0) })
-    }
-
-    /// To `pos`, or an entry point (a unit) somewhat before it: says where. Below 0: failed.
-    fn go(&mut self, pos: u64) -> i64 {
-        self.direct = None;
-        self.left = 0;
-        let entry = unsafe { bd_seek(self.bd.0, pos) };
-        if entry < 0 || pos <= entry as u64 + NEAR {
-            return entry;
-        }
-        let Some(i) = self.clips.iter().position(|c| (c.0..c.1).contains(&pos)) else { return entry };
-        if self.file.as_ref().is_none_or(|f| f.0 != i) {
-            self.file = Some((i, self.clip_file(i)));
-            // The comparison moved it.
-            if unsafe { bd_seek(self.bd.0, pos) } != entry {
-                return -1;
-            }
-        }
-        let Some((_, Some(f))) = &mut self.file else { return entry };
-        let to = (pos as i64 - f.1) / UNIT as i64 * UNIT as i64;
-        if !f.seek(to as u64) {
-            return entry;
-        }
-        self.direct = Some((f.1 + to) as u64);
-        f.1 + to
-    }
-
-    /// The file of a clip, if it can be told which place in it is which in the playlist's stream.
-    fn clip_file(&self, clip: usize) -> Option<ClipFile> {
-        let (first, _, id) = &self.clips[clip];
-        let mut f = ClipFile::open(&self.bd, id)?;
-        let (mut a, mut b) = ([0; UNIT], [0; UNIT]);
-        let bd = self.bd.0;
-        let same = f.read(&mut a) && unsafe { bd_seek(bd, *first) == *first as i64 && bd_read(bd, b.as_mut_ptr(), UNIT as c_int) == UNIT as c_int };
-        // libbluray goes back over the tables and the clock before a clip's first packet, so this is the file's beginning.
-        f.1 = unsafe { bd_tell(bd) } as i64 - UNIT as i64;
-        (same && a == b).then_some(f)
-    }
-
-    fn take(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let failed = || std::io::Error::other("Blu-ray read failed");
-        if let (Some(at), Some((clip, Some(f)))) = (self.direct, &mut self.file) {
-            let end = self.clips[*clip].1;
-            if at < end {
-                if self.left == 0 {
-                    if !f.read(&mut self.unit) {
-                        return Err(failed());
-                    }
-                    self.left = UNIT;
-                }
-                let n = buf.len().min(self.left).min((end - at) as usize);
-                let from = UNIT - self.left;
-                buf[..n].copy_from_slice(&self.unit[from..from + n]);
-                self.left -= n;
-                self.direct = Some(at + n as u64);
-                return Ok(n);
-            }
-            if *clip + 1 == self.clips.len() {
-                return Ok(0);
-            }
-            // The next clip, from its beginning.
-            self.direct = None;
-            self.left = 0;
-            if unsafe { bd_seek(self.bd.0, end) } != end as i64 {
-                return Err(failed());
-            }
-        }
-        let n = unsafe { bd_read(self.bd.0, buf.as_mut_ptr(), buf.len().min(c_int::MAX as usize) as c_int) };
-        if n < 0 { Err(failed()) } else { Ok(n as usize) }
-    }
-
-    /// The next clock reference, in seconds, if there is one in the next 2 MB.
-    fn clock(&mut self) -> Option<f64> {
-        let mut unit = [0; UNIT];
-        for _ in 0..(2 << 20) / UNIT {
-            let mut got = 0;
-            while got < UNIT {
-                match self.take(&mut unit[got..]) {
-                    Ok(n) if n > 0 => got += n,
-                    _ => return None,
-                }
-            }
-            if let Some(t) = unit.as_chunks::<192>().0.iter().find_map(clock_of) {
-                return Some(t);
-            }
-        }
-        None
-    }
-}
-
-/// The clock reference (PCR) in a packet of a disc's stream, in seconds.
-fn clock_of(packet: &[u8; 192]) -> Option<f64> {
-    let ts = &packet[4..];
-    let has = ts[0] == 0x47 && ts[3] & 0x20 != 0 && ts[4] >= 7 && ts[5] & 0x10 != 0;
-    has.then(|| (u64::from(u32::from_be_bytes([ts[6], ts[7], ts[8], ts[9]])) << 1 | u64::from(ts[10] >> 7)) as f64 / 90000.0)
-}
-
-impl std::io::Read for Playlist {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.take(buf)
-    }
-}
-
-impl std::io::Seek for Playlist {
-    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-        let pos = match to {
-            std::io::SeekFrom::Start(p) => p as i64,
-            std::io::SeekFrom::Current(0) => return Ok(self.at()),
-            std::io::SeekFrom::Current(d) => self.at() as i64 + d,
-            std::io::SeekFrom::End(d) => unsafe { bd_get_title_size(self.bd.0) as i64 + d },
-        };
-        if pos < 0 {
-            return Err(std::io::Error::other("seek before the start"));
-        }
-        u64::try_from(self.go(pos as u64)).map_err(|_| std::io::Error::other("Blu-ray seek failed"))
-    }
-}
-
-/// Byte positions for times on a playlist, for seeking FFmpeg's demuxer, which reads the same
-/// playlist: from libbluray's entry points, or by the stream's clock where those are far apart.
-pub struct Seeker {
-    list: Playlist,
-    pub title: Title,
-}
-
-impl Seeker {
-    pub fn new(path: &str, playlist: u32) -> Result<Self> {
-        let list = Playlist::open(path, playlist)?;
-        let title = list.bd.title(unsafe { bd_get_playlist_info(list.bd.0, playlist, 0) }).ok_or_else(|| anyhow!("playlist {playlist:05} missing"))?;
-        Ok(Seeker { list, title })
-    }
-
-    /// The byte position to read from for `secs` (at or before it), and the timestamp offset there.
-    pub fn locate(&mut self, secs: f64) -> Result<(i64, f64)> {
-        let secs = secs.max(0.0);
-        self.list.direct = None;
-        let pos = unsafe { bd_seek_time(self.list.bd.0, (secs * 90000.0).round() as u64) };
-        if pos < 0 {
-            bail!("seek failed");
-        }
-        let at = unsafe { bd_tell_time(self.list.bd.0) } as f64 / 90000.0;
-        let offset = self.title.offset_at(at);
-        // Sound comes up to a second before its time.
-        let near = if secs - at > 5.0 { self.closer(pos as u64, at, secs - 1.0, offset) } else { None };
-        Ok((near.unwrap_or(pos as u64) as i64, offset))
-    }
-
-    /// The last place found, after the entry point at `pos` (time `at`), where the stream's clock isn't past `secs` yet.
-    fn closer(&mut self, pos: u64, at: f64, secs: f64, offset: f64) -> Option<u64> {
-        let i = self.list.clips.iter().position(|c| (c.0..c.1).contains(&pos))?;
-        let end = self.title.clips.get(i + 1).map_or(self.title.duration, |c| c.start);
-        let (mut low, mut high) = ((pos, at), (self.list.clips[i].1, end));
-        for step in 0..32 {
-            if secs - low.1 < 1.0 || high.0 - low.0 < 1 << 20 {
+        let (mut got, most) = (0, if self.units { UNIT } else { to.len() });
+        while got < to.len() {
+            let part = &mut to[got..];
+            let n = unsafe { ((*f).read)(f, part.as_mut_ptr(), part.len().min(most) as i64) };
+            if n <= 0 {
                 break;
             }
-            // By the time that is left, or halfway where that doesn't come close.
-            let part = if step % 3 < 2 { ((secs - 0.3 - low.1) / (high.1 - low.1)).clamp(0.001, 0.999) } else { 0.5 };
-            let to = low.0 + ((high.0 - low.0) as f64 * part) as u64;
-            let found = u64::try_from(self.list.go(to)).ok()?;
-            if found + (UNIT as u64) <= to {
-                // Near the entry point, or the clip's file can't be used.
-                break;
-            }
-            let t = self.list.clock()? - offset;
-            // A clock that jumps can't be searched by.
-            if t < low.1 - 1.0 || t > high.1 + 1.0 {
-                return None;
-            }
-            if t <= secs { low = (found, t) } else { high = (found, t) }
+            got += n as usize;
         }
-        Some(low.0)
-    }
-
-    /// Move an FFmpeg input (opened on this playlist) to `secs`; returns the timestamp offset.
-    pub fn seek(&mut self, ictx: &mut ffmpeg_next::format::context::Input, secs: f64) -> Result<f64> {
-        let (pos, offset) = self.locate(secs)?;
-        unsafe {
-            let ctx = ictx.as_mut_ptr();
-            if ffmpeg_next::ffi::avio_seek((*ctx).pb, pos, libc::SEEK_SET) < 0 {
-                bail!("seek failed");
+        if got < to.len() && at + (got as u64) < self.size {
+            if let Ok(mut reading) = self.disc.0.lock() {
+                reading.disc.bad = true;
             }
-            ffmpeg_next::ffi::avformat_flush(ctx);
         }
-        Ok(offset)
+        got.min(to.len())
     }
 }
 
-fn options() -> ffmpeg_next::Dictionary<'static> {
-    let mut opts = ffmpeg_next::Dictionary::new();
-    // A clip whose times are lower than the first one's isn't one whose clock has run over.
-    opts.set("correct_ts_overflow", "0");
-    opts
-}
+/// What the clips of a disc are read from.
+struct Clips(Arc<Shared>);
 
-/// FFmpeg input on one playlist of a disc (all its streams).
-pub fn ffmpeg_input(path: &str, playlist: u32) -> Result<ffmpeg_next::format::context::Input> {
-    let io = ffmpeg_next::format::context::StreamIo::from_read_seek(Playlist::open(path, playlist)?).map_err(|e| anyhow!("open {path}: {e}"))?;
-    ffmpeg_next::format::input_from_stream(io, None, Some(options())).map_err(|e| anyhow!("open {path}: {e}"))
-}
-
-/// FFmpeg input on one playlist, and the stream carrying one of its audio streams (by PID;
-/// a TrueHD stream's AC-3 core shares the PID and is passed over). Other streams are skipped.
-pub fn open_input(path: &str, playlist: u32, pid: u16) -> Result<(ffmpeg_next::format::context::Input, usize)> {
-    let mut ictx = ffmpeg_input(path, playlist)?;
-    let idx = ictx
-        .streams()
-        .filter(|s| s.id() == pid as i32 && s.parameters().medium() == ffmpeg_next::media::Type::Audio)
-        .max_by_key(|s| s.parameters().id() != ffmpeg_next::codec::Id::AC3)
-        .map(|s| s.index())
-        .ok_or_else(|| anyhow!("audio stream {pid:#x} missing on {path}"))?;
-    for i in 0..ictx.nb_streams() as usize {
-        if i != idx {
-            unsafe { (**(*ictx.as_mut_ptr()).streams.add(i)).discard = ffmpeg_next::ffi::AVDiscard::AVDISCARD_ALL };
+impl stream::Clips for Clips {
+    fn file(&self, id: &str) -> Option<Box<dyn stream::ClipFile>> {
+        // libbluray only knows it as one to decrypt with its own separators.
+        let sep = std::path::MAIN_SEPARATOR;
+        let name = CString::new(format!("BDMV{sep}STREAM{sep}{id}.m2ts")).ok()?;
+        let reading = self.0 .0.lock().ok()?;
+        let file = unsafe { bd_open_file_dec(reading.disc.handle().0, name.as_ptr()) };
+        if file.is_null() {
+            return None;
         }
+        let mut f = ClipFile { file, size: 0, units: reading.units, disc: self.0.clone() };
+        f.size = unsafe { ((*file).seek)(file, 0, libc::SEEK_END).max(((*file).tell)(file)) }.max(0) as u64;
+        Some(Box::new(f))
     }
-    Ok((ictx, idx))
+
+    fn info(&self, id: &str) -> Option<Vec<u8>> {
+        let reading = self.0 .0.lock().ok()?;
+        // Or its copy.
+        let mut read = ["BDMV", "BDMV/BACKUP"].into_iter().filter_map(|at| reading.disc.handle().read_file(&format!("{at}/CLIPINF/{id}.clpi")));
+        read.find(|d| d.starts_with(b"HDMV"))
+    }
+}
+
+/// One audio stream of a playlist. `lead`: how much earlier than what is wanted it begins.
+pub fn open_stream(path: &str, playlist: u32, si: usize, lead: Lead) -> Result<Run> {
+    let mut disc = Lease::take(path)?;
+    let bd = disc.handle();
+    let Some(title) = bd.title(unsafe { bd_get_playlist_info(bd.0, playlist, 0) }) else {
+        disc.bad = true;
+        bail!("playlist {playlist:05} missing");
+    };
+    if title.audio.get(si).is_none() {
+        bail!("audio stream {si} missing");
+    }
+    let units = bd.decrypts();
+    if units && unsafe { bd_select_playlist(bd.0, playlist) } == 0 {
+        bail!("playlist {playlist:05} can't be selected");
+    }
+    let clips = Clips(Arc::new(Shared(Mutex::new(Reading { disc, units }))));
+    Ok(Run::new(Stream::new(Arc::new(clips), Arc::new(title), si, lead)))
 }
 
 #[cfg(test)]
+mod opening;
+
+#[cfg(test)]
 mod tests {
-    use super::{encryption_reason, Clip, Title};
+    use super::*;
+
+    /// A clip with streams (PID, coding, layout, rate).
+    fn clip(start: f64, in_time: f64, audio: &[(u16, u8, u8, u8)]) -> Clip {
+        let audio = audio.iter().map(|a| Audio { pid: a.0, coding: a.1, format: a.2, rate: a.3, lang: String::new() }).collect();
+        Clip { start, in_time, id: String::new(), audio }
+    }
+
+    fn title(clips: Vec<Clip>, duration: f64) -> Title {
+        Title::new(0, duration, clips, vec![])
+    }
+
+    /// What a playlist adds to those before it: another clip, or another part of one.
+    #[test]
+    fn playlists_that_add_something() {
+        let made = |playlist, parts: &[(&str, f64, f64)]| {
+            let (mut start, mut clips) = (0.0, Vec::new());
+            for (id, from, to) in parts {
+                clips.push(Clip { id: id.to_string(), ..clip(start, *from, &[]) });
+                start += to - from;
+            }
+            Title { playlist, ..title(clips, start) }
+        };
+        let all = vec![
+            made(1, &[("a", 600.0, 2400.0), ("b", 0.0, 100.0)]),
+            // Its second half, a song of the first, one that is there but for 50 s, and the rest of it.
+            made(2, &[("a", 2400.0, 4000.0)]),
+            made(3, &[("a", 700.0, 900.0)]),
+            made(4, &[("a", 3900.0, 4050.0)]),
+            made(5, &[("a", 500.0, 640.0), ("a", 3990.0, 4200.0)]),
+            // A clip that nothing else has, though it is short.
+            made(6, &[("a", 600.0, 700.0), ("c", 0.0, 1.0)]),
+        ];
+        assert_eq!(worth_listing(all).iter().map(|t| (t.playlist, t.parts)).collect::<Vec<_>>(), [(1, false), (2, true), (5, true), (6, false)]);
+        let parts = [(10.0, 20.0), (15.0, 18.0), (30.0, 40.0)];
+        for (from, to, left) in [(0.0, 50.0, 30.0), (12.0, 17.0, 0.0), (19.0, 31.0, 10.0), (0.0, 5.0, 5.0), (45.0, 50.0, 5.0), (35.0, 45.0, 5.0)] {
+            assert_eq!(uncovered(&parts, from, to), left, "{from} {to}");
+        }
+    }
 
     #[test]
-    fn clips_encoded_by_themselves() {
-        let clip = |start, in_time| Clip { start, in_time, id: String::new() };
+    fn clips_with_one_clock() {
         // The third goes on where the second ends, the others begin anew.
-        let clips = vec![clip(0.0, 600.0), clip(100.0, 600.0), clip(150.0, 650.0), clip(300.0, 600.0)];
-        let t = Title { playlist: 0, duration: 400.0, clips, chapters: vec![], audio: vec![] };
-        let from = [(0.0, 0.0), (99.0, 0.0), (100.0, 100.0), (149.0, 100.0), (150.0, 100.0), (299.0, 100.0), (300.0, 300.0), (399.0, 300.0)];
-        for (secs, start) in from {
-            assert_eq!(t.encoded_from(secs), start, "{secs}");
+        let t = title(vec![clip(0.0, 600.0, &[]), clip(100.0, 600.0, &[]), clip(150.0, 650.0, &[]), clip(300.0, 600.0, &[])], 400.0);
+        assert_eq!([(0, 1), (1, 2), (2, 3), (0, 3)].map(|(a, b)| t.same_times(a, b)), [false, true, false, false]);
+        for (secs, clip) in [(0.0, 0), (99.9, 0), (99.99999, 1), (100.0, 1), (299.0, 2), (300.0, 3), (900.0, 3)] {
+            assert_eq!(t.clip_at(secs), clip, "{secs}");
         }
+        assert_eq!([0, 1, 2, 3].map(|c| t.end_of(c)), [100.0, 150.0, 300.0, 400.0]);
     }
 
+    /// Each clip has streams of its own: by PID alone some songs would be silent or in another version.
     #[test]
-    fn clocks_in_packets() {
-        let mut p = [0; 192];
-        p[4] = 0x47;
-        (p[7], p[8], p[9]) = (0x30, 7, 0x10);
-        // 33 bits in units of 1/90000 s.
-        let t = 0x1_2345_6789u64;
-        p[10..14].copy_from_slice(&((t >> 1) as u32).to_be_bytes());
-        p[14] = (t as u8) << 7;
-        assert_eq!(super::clock_of(&p), Some(t as f64 / 90000.0));
-        p[9] = 0;
-        assert_eq!(super::clock_of(&p), None);
-        (p[7], p[9]) = (0x10, 0x10);
-        assert_eq!(super::clock_of(&p), None);
+    fn a_clips_own_streams() {
+        let pids = |t: &Title, clip: usize| -> Vec<Option<(u16, u8)>> { (0..t.audio.len()).map(|si| t.stream_in(clip, si).map(|a| (a.pid, a.coding))).collect() };
+        // The second clip has only what is the second stream in the first.
+        let t = title(vec![clip(0.0, 600.0, &[(0x1100, 0x86, 6, 4), (0x1101, 0x80, 3, 4)]), clip(9.0, 600.0, &[(0x1100, 0x80, 3, 4)])], 18.0);
+        assert_eq!(pids(&t, 1), [Some((0x1100, 0x80)), Some((0x1100, 0x80))]);
+        // The same PID with stereo PCM instead of TrueHD.
+        let t = title(vec![
+            clip(0.0, 600.0, &[(0x1100, 0x83, 6, 4), (0x1101, 0x86, 6, 4), (0x1102, 0x80, 3, 4)]),
+            clip(9.0, 600.0, &[(0x1100, 0x80, 3, 1)]),
+        ], 18.0);
+        assert_eq!(pids(&t, 0), [Some((0x1100, 0x83)), Some((0x1101, 0x86)), Some((0x1102, 0x80))]);
+        assert_eq!(pids(&t, 1), [Some((0x1100, 0x80)); 3]);
+        // In another order: what it is counts before its number.
+        let t = title(vec![
+            clip(0.0, 600.0, &[(0x1100, 0x83, 12, 4), (0x1101, 0x80, 3, 4), (0x1102, 0x81, 6, 1)]),
+            clip(9.0, 600.0, &[(0x1100, 0x80, 3, 4), (0x1101, 0x81, 6, 1), (0x1102, 0x83, 12, 4)]),
+        ], 18.0);
+        assert_eq!(pids(&t, 1), [Some((0x1102, 0x83)), Some((0x1100, 0x80)), Some((0x1101, 0x81))]);
+        // The same stream in another layout is still that one. A picture before the music, and a clip without sound, list nothing.
+        let t = title(vec![clip(0.0, 600.0, &[]), clip(9.0, 600.0, &[(0x1100, 0x86, 6, 4), (0x1101, 0x86, 3, 4)]), clip(18.0, 600.0, &[(0x1100, 0x86, 3, 1), (0x1101, 0x86, 3, 1)])], 27.0);
+        assert_eq!((pids(&t, 0), pids(&t, 2)), (vec![None, None], vec![Some((0x1100, 0x86)), Some((0x1101, 0x86))]));
     }
 
-    /// What is read from a clip's file is what libbluray gives, across the junction to the next clip too.
-    /// `BARFOO_BD=<disc>:<playlist>`, one whose clips have few entry points.
+    /// The next song finds the disc open, unless it couldn't be read any more.
     #[test]
-    #[ignore]
-    fn clip_files_as_libbluray() {
-        let disc = std::env::var("BARFOO_BD").unwrap();
-        let (path, playlist) = disc.rsplit_once(':').unwrap();
-        let playlist = playlist.parse().unwrap();
-        let (mut a, mut b) = (super::Playlist::open(path, playlist).unwrap(), super::Playlist::open(path, playlist).unwrap());
-        let mut tried = 0;
-        for (first, end, id) in a.clips.clone() {
-            if end - first > 700 << 20 {
-                continue;
-            }
-            let from = a.go(end - (2 << 20)) as u64;
-            if a.direct.is_none() {
-                continue;
-            }
-            assert_eq!(b.go(first), first as i64);
-            let (mut x, mut y) = (vec![0; 1 << 20], vec![0; 1 << 20]);
-            let fill = |l: &mut super::Playlist, v: &mut Vec<u8>, most: u64| {
-                let (mut got, most) = (0, most.min(1 << 20) as usize);
-                while got < most {
-                    match l.take(&mut v[got..most]).unwrap() {
-                        0 => break,
-                        n => got += n,
-                    }
-                }
-                got as u64
-            };
-            // Its position isn't exact before the first byte is read.
-            fill(&mut b, &mut y, 1 << 20);
-            while b.at() < from {
-                let most = from - b.at();
-                fill(&mut b, &mut y, most);
-            }
-            // To the end of the clip.
-            for part in 0..3 {
-                let most = end - a.at();
-                let (n, m) = (fill(&mut a, &mut x, most), fill(&mut b, &mut y, most));
-                assert_eq!((n, a.at()), (m, b.at()), "{id}, {part}");
-                assert!(x[..n as usize] == y[..m as usize], "{id}, {part}");
-            }
-            assert_eq!(a.at(), end, "{id}");
-            // Into the next, before whose first packet some tables may come.
-            let (n, m) = (fill(&mut a, &mut x, 1 << 20), fill(&mut b, &mut y, 1 << 20));
-            assert_eq!(n, m, "{id}");
-            if n > 0 {
-                let lead = (end + n - a.at()) as usize;
-                assert!(lead < super::UNIT && x[lead..n as usize] == y[..n as usize - lead], "{id}, the next, {lead}");
-            }
-            tried += 1;
-        }
-        assert!(tried > 0);
-        println!("{tried} clips");
+    fn discs_stay_open() {
+        // libbluray takes no disc for one that is closed.
+        let lease = |bad| Lease { key: ("a disc that isn't there.iso".into(), None), handle: Some(Handle(std::ptr::null_mut(), Source::Folder)), bad };
+        drop(lease(false));
+        let again = Lease::take("a disc that isn't there.iso").unwrap();
+        assert!(Lease::take("a disc that isn't there.iso").is_err(), "it has a reader");
+        drop(again);
+        let mut again = Lease::take("a disc that isn't there.iso").unwrap();
+        again.bad = true;
+        drop(again);
+        assert!(Lease::take("a disc that isn't there.iso").is_err());
     }
 
     #[test]

@@ -15,6 +15,22 @@ data class Player(val name: String, val host: String, val port: Int) {
     val base: String get() = "http://${if (host.contains(':')) "[$host]" else host}:$port/api"
 }
 
+/**
+ * The player at an address typed by hand, with a port after it or without. IPv6 has colons of its own: a port
+ * then needs brackets before it, as in `[2001:db8::5]:8974`.
+ */
+fun playerAt(address: String): Player {
+    val text = address.trim()
+    val end = if (text.startsWith("[")) text.indexOf(']') else -1
+    val number = text.substringAfterLast(':', "").toIntOrNull()
+    val (host, port) = when {
+        end > 0 -> text.substring(1, end) to text.substring(end + 1).removePrefix(":").toIntOrNull()
+        number != null && text.count { it == ':' } == 1 -> text.substringBefore(':') to number
+        else -> text to null
+    }
+    return Player(host, host, port ?: DEFAULT_PORT)
+}
+
 data class Track(
     val id: Long, val title: String, val artist: String, val album: String, val number: String,
     val year: String, val duration: Double, val codec: String, val rate: Int, val bits: Int,
@@ -211,7 +227,8 @@ class Api(private val player: Player) {
     fun stopTest() = post("test/stop")
 
     fun play(playlist: Long, index: Int) = post("play", "playlist" to playlist, "index" to index)
-    fun pause() = post("pause")
+    /** Pause or play on, as [on] says, however often it is asked for. An older barfoo does the one that it isn't doing. */
+    fun pause(on: Boolean) = post("pause", "paused" to on)
     fun stop() = post("stop")
     fun next() = post("next")
     fun prev() = post("prev")

@@ -54,14 +54,16 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "barfoo"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "alsa",
  "anyhow",
- "ffmpeg-next",
+ "crc32fast",
+ "data-encoding",
+ "ffmpeg-sys-next",
+ "flate2",
  "gtk4",
  "libc",
- "libloading",
  "lofty",
  "md-5",
  "mdns-sd",
@@ -244,17 +246,6 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
-
-[[package]]
-name = "ffmpeg-next"
-version = "9.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "041fc1d1e9e6f62e03f52d8a2b1cc138d799defbaf7a9d69ddde78c97fb06e97"
-dependencies = [
- "bitflags",
- "ffmpeg-sys-next",
- "libc",
-]
 
 [[package]]
 name = "ffmpeg-sys-next"

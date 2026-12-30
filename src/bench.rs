@@ -9,7 +9,7 @@ use std::time::Instant;
 pub const USAGE: &str = "bench [names...] [--seconds n] [--core n] [--plain]";
 
 /// What makes each codec take its portable code.
-const PLAIN: [&str; 5] = ["BARFOO_DST", "BARFOO_WAVPACK", "BARFOO_MLP", "BARFOO_DTS", "BARFOO_RENDER"];
+const PLAIN: [&str; 12] = ["BARFOO_DST", "BARFOO_WAVPACK", "BARFOO_MLP", "BARFOO_DTS", "BARFOO_RENDER", "BARFOO_SOXR", "BARFOO_DSD", "BARFOO_ALAC", "BARFOO_TTA", "BARFOO_APE", "BARFOO_TAK", "BARFOO_WMAL"];
 /// Set for the process that times the portable code. FLAC's is chosen by the caller.
 const PLAIN_ONLY: &str = "BARFOO_BENCH_PLAIN";
 
@@ -172,10 +172,17 @@ impl Bench {
     fn all(&self) {
         flac(self);
         wavpack(self);
+        alac(self);
+        tta(self);
+        ape(self);
+        tak(self);
+        wmal(self);
         dsd(self);
+        dsd_to_pcm(self);
         dst(self);
         mlp(self);
         dts(self);
+        soxr(self);
     }
 
     /// Time `run`, which does `seconds` of music, and print it, if its name is wanted.
@@ -352,6 +359,131 @@ fn wavpack(b: &Bench) {
     }
 }
 
+const PACKETS: [(u32, usize, u32); 3] = [(16, 2, 44_100), (24, 2, 96_000), (24, 6, 48_000)];
+
+/// What a container says of a stream, and its packets.
+type Packets = (crate::demux::Params, Vec<Vec<u8>>);
+
+fn params(codec: crate::demux::Codec, bits: u32, channels: usize, rate: u32, extra: Vec<u8>) -> crate::demux::Params {
+    crate::demux::Params { codec: Some(codec), rate, channels: channels as u16, bits: bits as u8, extra, ..Default::default() }
+}
+
+/// One of the codecs that all have the same shape: packet by packet, and as many together as it takes at once, where it does.
+fn packets(b: &Bench, name: &str, secs: f64, make: impl FnOnce() -> Packets) {
+    let names = [name.to_string(), format!("{name}, together")];
+    if !names.iter().any(|n| b.wanted(n)) {
+        return;
+    }
+    let (params, packets) = make();
+    let packets: Vec<&[u8]> = packets.iter().map(|p| &p[..]).collect();
+    let mut d = crate::demux::decoder(&params).unwrap();
+    let (mut out, mut done, at_once) = (Vec::new(), Vec::new(), d.at_once());
+    let mut frames = 0;
+    b.time(&names[0], secs, || {
+        d.reset();
+        frames = 0;
+        for p in &packets {
+            out.clear();
+            frames += d.decode(p, &mut out).unwrap();
+        }
+        frames += d.finish(&mut out).unwrap();
+    });
+    assert!(!b.wanted(&names[0]) || (frames as f64 / f64::from(params.rate) - secs).abs() < 1e-3, "{name}");
+    if at_once > 1 {
+        b.time(&names[1], secs, || {
+            for p in packets.chunks(at_once) {
+                out.clear();
+                d.decode_many(p, &mut out, &mut done);
+                done.drain(..).for_each(|n| assert!(n.is_ok()));
+            }
+        });
+    }
+}
+
+fn alac(b: &Bench) {
+    use crate::alac::made;
+    for (bits, channels, rate) in PACKETS {
+        packets(b, &format!("alac {bits}/{} {channels} ch", rate / 1000), 10.0, || {
+            let samples = music(rate as usize * 10, channels, bits, rate);
+            let (config, all) = made::stream(&made::Shape::usual(8, bits), bits, channels, rate, &samples);
+            (params(crate::demux::Codec::Alac, bits, channels, rate, config), all)
+        });
+    }
+}
+
+fn tta(b: &Bench) {
+    for (bits, channels, rate) in PACKETS {
+        // Eight frames.
+        let rows = rate as usize * 256 / 245 * 8;
+        packets(b, &format!("tta {bits}/{} {channels} ch", rate / 1000), rows as f64 / rate as f64, || {
+            let (head, all) = crate::tta::made::stream(bits, channels, rate, &music(rows, channels, bits, rate));
+            (params(crate::demux::Codec::Tta, bits, channels, rate, head), all)
+        });
+    }
+}
+
+fn ape(b: &Bench) {
+    use crate::ape::made;
+    // As many frames as are decoded together.
+    const FRAMES: usize = 1 << 15;
+    for (name, version, level, bits, rate) in [
+        ("ape fast 2.0 16/44", 3990, 1000, 16, 44_100),
+        ("ape normal 2.0 16/44", 3990, 2000, 16, 44_100),
+        ("ape normal 2.0 24/96", 3990, 2000, 24, 96_000),
+        ("ape high 2.0 16/44", 3990, 3000, 16, 44_100),
+        ("ape extra high 2.0 16/44", 3990, 4000, 16, 44_100),
+        ("ape insane 2.0 16/44", 3990, 5000, 16, 44_100),
+        ("ape 3.97 high 2.0 16/44", 3970, 3000, 16, 44_100),
+    ] {
+        packets(b, name, FRAMES as f64 * 8.0 / rate as f64, || {
+            let plan = made::Plan { version, level, depth: bits, channels: 2, wide: false };
+            let samples: Vec<i32> = music(FRAMES * 8, 2, bits, rate).into_iter().map(|v| v >> (32 - bits)).collect();
+            let all = samples.chunks(FRAMES * 2).map(|s| made::packet(plan, 0, s)).collect();
+            (params(crate::demux::Codec::Ape, bits, 2, rate, plan.config().to_vec()), all)
+        });
+    }
+}
+
+fn tak(b: &Bench) {
+    use crate::tak::made::*;
+    for (name, bits, rate, channels, taps) in [
+        ("tak 2.0 16/44, 12 taps", 16, 44_100, 2, 12),
+        ("tak 2.0 16/44, 32 taps", 16, 44_100, 2, 32),
+        ("tak 2.0 16/44, 80 taps", 16, 44_100, 2, 80),
+        ("tak 2.0 16/44, 160 taps", 16, 44_100, 2, 160),
+        ("tak 2.0 16/44, 256 taps", 16, 44_100, 2, 256),
+        ("tak 2.0 24/96, 32 taps", 24, 96_000, 2, 32),
+        ("tak 2.0 24/96, 160 taps", 24, 96_000, 2, 160),
+        ("tak 5.1 24/48, 32 taps", 24, 48_000, 6, 32),
+    ] {
+        packets(b, name, 5.0, || {
+            let s = encode(&music(rate as usize * 5, channels, bits, rate), channels, bits, rate, Way { taps, parts: 2 });
+            (params(crate::demux::Codec::Tak, bits, channels, rate, s.config), s.frames)
+        });
+    }
+}
+
+/// With the predictors that Windows' encoder uses at its fastest and at its slowest.
+fn wmal(b: &Bench) {
+    use crate::wmal::made;
+    type Line = (&'static str, u32, usize, u32, &'static [(usize, u32)], bool);
+    let lines: [Line; 5] = [
+        ("wma lossless 2.0 16/44.1", 44_100, 2, 16, &[(16, 12)], false),
+        ("wma lossless 2.0 16/44.1 slowest", 44_100, 2, 16, &[(64, 12), (16, 11)], true),
+        ("wma lossless 2.0 24/96", 96_000, 2, 24, &[(8, 12)], false),
+        ("wma lossless 2.0 24/96 slowest", 96_000, 2, 24, &[(16, 12), (8, 11)], true),
+        ("wma lossless 5.1 24/96", 96_000, 6, 24, &[(8, 12)], false),
+    ];
+    for (name, rate, channels, bits, predictors, joint) in lines {
+        packets(b, name, 3.0, || {
+            let shape = made::Shape { rate, channels, bits, mask: [3, 0x3f][(channels == 6) as usize], flags: 0x1a1, block: 12288 };
+            let all = made::as_windows(&music(3 * rate as usize, channels, bits, rate), shape.clone(), predictors, joint);
+            let config = params(crate::demux::Codec::WmaLossless, bits, channels, rate, shape.extra());
+            (crate::demux::Params { block: shape.block as u32, ..config }, all.into_iter().map(|p| p.data).collect())
+        });
+    }
+}
+
 fn dsd(b: &Bench) {
     // `BARFOO_WAVPACK` leaves DSD alone.
     if b.plain {
@@ -386,6 +518,52 @@ fn dsd(b: &Bench) {
     }
 }
 
+/// `music` as DSD64 from a second-order modulator, `ch` channels in turn: the noise is that of a real one, which counts
+/// where samples are rounded.
+fn modulated(seconds: usize, ch: usize) -> Vec<u8> {
+    const ONE: i64 = 1 << 31;
+    let mut state = vec![[0i64; 2]; ch];
+    music(352_800 * seconds, ch, 24, 352_800)
+        .chunks_exact(ch)
+        .flat_map(|frame| {
+            frame.iter().zip(&mut state).map(|(&v, [a, b])| {
+                (0..8).fold(0, |byte, _| {
+                    let bit = *b >= 0;
+                    let out = if bit { ONE } else { -ONE };
+                    *a += v as i64 - out;
+                    *b += *a - out / 2;
+                    byte << 1 | bit as u8
+                })
+            }).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn dsd_to_pcm(b: &Bench) {
+    use crate::dsdpcm::{DsdPcm, Layout};
+    let secs = 2;
+    for channels in [2, 6] {
+        let name = |khz: &str| format!("dsd64 {channels} ch to pcm {khz}");
+        let lines = [(352_800, name("352.8")), (176_400, name("176.4, 28 bits"))];
+        if !lines.iter().any(|(_, name)| b.wanted(name)) {
+            continue;
+        }
+        // As a disc has it: 75 frames a second.
+        let bytes = modulated(secs, channels);
+        for (rate, name) in lines {
+            let mut d = DsdPcm::new(Layout::PLAIN, channels, 352_800, rate, 1.0, true, 28).unwrap();
+            b.time(&name, secs as f64, || {
+                d.reset().unwrap();
+                for frame in bytes.chunks(4704 * channels) {
+                    d.packets.push(frame.to_vec());
+                    d.convert().unwrap();
+                }
+                d.rest().unwrap();
+            });
+        }
+    }
+}
+
 fn dst(b: &Bench) {
     use crate::dst::{made::frames, DstDecoder, DstFrames};
     for channels in [2, 6] {
@@ -407,7 +585,6 @@ fn dst(b: &Bench) {
 
 fn mlp(b: &Bench) {
     use crate::mlp::{made::*, Decoder};
-    use ffmpeg_next::ChannelLayout;
     let decode = |name: &str, units: &[Vec<u8>], objects: bool| {
         let mut out = Vec::new();
         let mut run = || {
@@ -424,16 +601,16 @@ fn mlp(b: &Bench) {
             run();
         });
     };
-    for (name, truehd, rate, layout, wide) in [
-        ("mlp encoded 2.0 16/44", false, 44_100, ChannelLayout::STEREO, false),
-        ("mlp encoded 5.1 24/96", false, 96_000, ChannelLayout::_5POINT1_BACK, true),
-        ("truehd encoded 5.1 24/48", true, 48_000, ChannelLayout::_5POINT1, true),
+    let truehd = |eight, substreams| Kind { truehd: true, six: 0xf, eight, substreams, ..MLP };
+    for (name, kind, rate_code, assignment, channels, bits) in [
+        ("mlp encoded 2.0 16/44", Kind { substreams: 1, ..MLP }, 8, 1, 2, 16),
+        ("mlp encoded 5.1 24/96", Kind { substreams: 2, ..MLP }, 1, 12, 6, 24),
+        ("truehd encoded 5.1 24/48", truehd(0xf, 2), 0, 0, 6, 24),
+        ("truehd encoded 7.1 24/48", truehd(0x4f, 3), 0, 0, 8, 24),
     ] {
         if b.wanted(name) {
-            match encoded(truehd, rate, layout, wide, rate as usize * 5) {
-                Some((units, _)) => decode(name, &units, false),
-                None => println!("{name}: FFmpeg can't"),
-            }
+            let rate = if rate_code == 8 { 44_100 } else { 48_000 << rate_code };
+            decode(name, &encoded(kind, assignment, rate_code, bits, &music(rate * 5, channels, bits, rate as u32)), false);
         }
     }
     for (name, rate_code, assignment) in [("mlp disc-like 2.0 48", 0, 1), ("mlp disc-like 5.1 96", 1, 12)] {
@@ -491,6 +668,32 @@ fn dts(b: &Bench) {
         b.time(name, secs, || {
             run();
         });
+    }
+}
+
+/// Changes of rate alone, in packets as a decoder gives. One channel of 352.8 kHz is the DSD path's.
+fn soxr(b: &Bench) {
+    use crate::soxr::Stream;
+    let secs = 2;
+    for (from, to) in [(96_000, 48_000), (96_000, 44_100), (44_100, 96_000), (48_000, 44_100), (192_000, 96_000), (352_800, 176_400), (352_800, 44_100)] {
+        let khz = |rate: u32| f64::from(rate) / 1000.;
+        for channels in [1, 2] {
+            let lines = [20, 28, 32].map(|bits| (bits, format!("soxr {} to {}, {channels} ch, {bits} bits", khz(from), khz(to))));
+            if !lines.iter().any(|(_, name)| b.wanted(name)) {
+                continue;
+            }
+            let samples: Vec<f32> = music(from as usize * secs, channels, 24, from).iter().map(|x| *x as f32 / 2147483648.).collect();
+            for (bits, name) in lines {
+                let mut s = Stream::float(channels, from, to, bits).unwrap();
+                b.time(&name, secs as f64, || {
+                    s.reset().unwrap();
+                    for packet in samples.chunks(4096 * channels) {
+                        s.run(Some(packet)).unwrap();
+                    }
+                    s.run(None).unwrap();
+                });
+            }
+        }
     }
 }
 

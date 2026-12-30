@@ -186,6 +186,8 @@ impl Conn {
 pub struct File {
     conn: Option<Conn>,
     key: String,
+    /// The pool's as it was taken.
+    era: u32,
     fh: *mut c_void,
     size: u64,
     broken: bool,
@@ -197,6 +199,7 @@ impl File {
         let (server, export, inner) = split(path)?;
         let key = format!("//{server}{export}");
         let p = CString::new(inner)?;
+        let era = POOL.era();
         POOL.with_owned(&key, || Conn::open(&server, &export), |conn| {
             let mut fh = std::ptr::null_mut();
             let r = unsafe { nfs_open(conn.0, p.as_ptr(), libc::O_RDONLY, &mut fh) };
@@ -211,7 +214,7 @@ impl File {
                 unsafe { nfs_close(conn.0, fh) };
                 return Err((conn, e));
             }
-            Ok(File { conn: Some(conn), key: key.clone(), fh, size: st.size, broken: false })
+            Ok(File { conn: Some(conn), key: key.clone(), era, fh, size: st.size, broken: false })
         })
     }
 
@@ -247,7 +250,7 @@ impl Drop for File {
     fn drop(&mut self) {
         let Some(conn) = self.conn.take() else { return };
         if !self.broken && unsafe { nfs_close(conn.0, self.fh) } == 0 {
-            POOL.give(&self.key, conn);
+            POOL.give(&self.key, conn, self.era);
         }
     }
 }

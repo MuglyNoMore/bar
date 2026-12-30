@@ -19,12 +19,14 @@ pub(crate) enum Core {
 
 /// Whether the thread is on one of the small cores that run instructions in the order given: some
 /// arrangements that keep a larger core busy only hold those up.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub(crate) fn in_order() -> bool {
     matches!(core(), Core::A55 | Core::A510)
 }
 
 /// The kind of core the thread is on. Threads move between cores, so this is to be asked again now
 /// and then; the kernel answers, in about a microsecond.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub(crate) fn core() -> Core {
     #[cfg(test)]
     if let Some(core) = TAKEN_FOR.get() {

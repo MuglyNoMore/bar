@@ -16,6 +16,9 @@
 //! compiler vectorises them.
 
 use super::frame::Assignment;
+#[cfg(target_arch = "x86_64")]
+use super::super::pack;
+use std::mem::MaybeUninit;
 
 /// The range check on many samples at once. A sample fits in `bits` bits exactly when adding
 /// half the range to it gives a number below 2^bits, so the sum of sample and bias has no bit
@@ -46,7 +49,8 @@ impl RangeCheck {
     }
 }
 
-/// Left and right from the two coded channels of a stereo frame with 32-bit arithmetic.
+/// Left and right from the two coded channels of a stereo frame with 32-bit arithmetic, which is enough where both have 32 bits:
+/// what goes over on the way cancels out.
 #[inline(always)]
 fn undo_narrow(assignment: Assignment, a: i32, b: i32) -> (i32, i32) {
     match assignment {
@@ -54,13 +58,13 @@ fn undo_narrow(assignment: Assignment, a: i32, b: i32) -> (i32, i32) {
         Assignment::LeftSide => (a, a.wrapping_sub(b)),
         Assignment::RightSide => (a.wrapping_add(b), b),
         Assignment::MidSide => {
-            let mid = ((a as u32) << 1) as i32 | (b & 1);
-            (mid.wrapping_add(b) >> 1, mid.wrapping_sub(b) >> 1)
+            let right = a.wrapping_sub(b >> 1);
+            (right.wrapping_add(b), right)
         }
     }
 }
 
-/// The same when the side channel has 33 bits: `other` is the channel that is not the side.
+/// The same when the side channel needs 33 bits: `other` is the channel that is not the side.
 #[inline(always)]
 fn undo_wide(assignment: Assignment, other: i32, side: i64) -> (i32, i32) {
     let other = i64::from(other);
@@ -77,7 +81,7 @@ fn undo_wide(assignment: Assignment, other: i32, side: i64) -> (i32, i32) {
 
 /// Undoes the stereo decorrelation of a frame in place and checks every sample against the
 /// frame's sample size. `planes` holds the channels one after another, `blocksize` samples
-/// each; `wide` holds the side channel when it has 33 bits. Returns false if a sample is out of
+/// each; `wide` holds the side channel when it needs 33 bits. Returns false if a sample is out of
 /// range (libFLAC then drops the frame).
 pub(super) fn finish_planar(
     planes: &mut [i32],
@@ -85,7 +89,29 @@ pub(super) fn finish_planar(
     assignment: Assignment,
     wide: Option<&[i64]>,
     bits: u32,
+    portable: bool,
 ) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !portable && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: `planar_pass_avx2` is ordinary safe code compiled with AVX2 enabled, and the
+            // check just made says that this processor has it.
+            return unsafe { planar_pass_avx2(planes, blocksize, assignment, wide, bits) };
+        }
+    }
+    let _ = portable;
+    planar_pass(planes, blocksize, assignment, wide, bits)
+}
+
+/// [`planar_pass`] compiled for processors with AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn planar_pass_avx2(planes: &mut [i32], blocksize: usize, assignment: Assignment, wide: Option<&[i64]>, bits: u32) -> bool {
+    planar_pass(planes, blocksize, assignment, wide, bits)
+}
+
+#[inline(always)]
+fn planar_pass(planes: &mut [i32], blocksize: usize, assignment: Assignment, wide: Option<&[i64]>, bits: u32) -> bool {
     if assignment != Assignment::Independent {
         let Some((first, second)) = planes.split_at_mut_checked(blocksize) else { return false };
         let Some(second) = second.get_mut(..blocksize) else { return false };
@@ -135,56 +161,95 @@ pub(super) fn finish_stereo_interleaved(
 ) -> bool {
     let start = out.len();
     let count = first.len().min(second.len());
-    out.resize(start + 2 * count, 0);
-    let pairs = &mut out[start..];
+    out.reserve(2 * count);
+    let pairs = &mut out.spare_capacity_mut()[..2 * count];
+    let check = RangeCheck::new(bits);
     // (The label has no use where there is only one copy of the pass.)
     #[allow(unused_labels)]
-    let fits = 'pass: {
+    let marks = 'pass: {
         #[cfg(target_arch = "x86_64")]
         {
             if !portable && std::is_x86_feature_detected!("avx2") {
-                // SAFETY: `stereo_pass_avx2` is ordinary safe code compiled with AVX2 enabled,
-                // and the check just made says that this processor has it.
-                break 'pass unsafe { stereo_pass_avx2(pairs, first, second, assignment, bits, shift) };
+                // SAFETY: the check just made says that this processor has AVX2.
+                break 'pass unsafe { stereo_pass_avx2(pairs, first, second, assignment, check, shift) };
             }
         }
         let _ = portable;
-        stereo_pass(pairs, first, second, assignment, bits, shift)
+        stereo_pass(pairs, first, second, assignment, check, shift)
     };
-    if !fits {
-        out.truncate(start);
+    let fits = check.fits(marks);
+    if fits {
+        // SAFETY: the pass has written every place of `pairs`, which there is room for.
+        unsafe { out.set_len(start + 2 * count) };
     }
     fits
 }
 
-/// The pass of [`finish_stereo_interleaved`] compiled for processors with AVX2: the same
-/// source, eight samples at a time instead of four.
+/// [`stereo_pass`] for eight samples of each channel at a time.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 fn stereo_pass_avx2(
-    pairs: &mut [i32],
+    pairs: &mut [MaybeUninit<i32>],
     first: &[i32],
     second: &[i32],
     assignment: Assignment,
-    bits: u32,
+    check: RangeCheck,
     shift: u32,
-) -> bool {
-    stereo_pass(pairs, first, second, assignment, bits, shift)
+) -> u32 {
+    use std::arch::x86_64::*;
+    let count = first.len().min(second.len());
+    assert!(pairs.len() >= 2 * count);
+    let whole = count / 8 * 8;
+    let (bias, by) = (_mm256_set1_epi32(check.bias), _mm_cvtsi32_si128((shift & 31) as i32));
+    let mut marks = _mm256_setzero_si256();
+    // One loop per assignment, as in `stereo_pass`.
+    macro_rules! pass {
+        (|$a:ident, $b:ident| $undo:expr) => {
+            for at in (0..whole).step_by(8) {
+                // SAFETY: the eight samples from `at` on are within both channels, and their sixteen places within `pairs`.
+                unsafe {
+                    let $a = _mm256_loadu_si256(first.as_ptr().add(at).cast());
+                    let $b = _mm256_loadu_si256(second.as_ptr().add(at).cast());
+                    let (left, right) = $undo;
+                    marks = _mm256_or_si256(marks, _mm256_or_si256(_mm256_add_epi32(left, bias), _mm256_add_epi32(right, bias)));
+                    let (left, right) = (_mm256_sll_epi32(left, by), _mm256_sll_epi32(right, by));
+                    let (low, high) = (_mm256_unpacklo_epi32(left, right), _mm256_unpackhi_epi32(left, right));
+                    let to = pairs.as_mut_ptr().add(2 * at);
+                    _mm256_storeu_si256(to.cast(), _mm256_permute2x128_si256::<0x20>(low, high));
+                    _mm256_storeu_si256(to.add(8).cast(), _mm256_permute2x128_si256::<0x31>(low, high));
+                }
+            }
+        };
+    }
+    match assignment {
+        Assignment::Independent => pass!(|a, b| (a, b)),
+        Assignment::LeftSide => pass!(|a, b| (a, _mm256_sub_epi32(a, b))),
+        Assignment::RightSide => pass!(|a, b| (_mm256_add_epi32(a, b), b)),
+        Assignment::MidSide => pass!(|a, b| {
+            let right = _mm256_sub_epi32(a, _mm256_srai_epi32::<1>(b));
+            (_mm256_add_epi32(right, b), right)
+        }),
+    }
+    let half = _mm_or_si128(_mm256_castsi256_si128(marks), _mm256_extracti128_si256::<1>(marks));
+    let quarter = _mm_cvtsi128_si64(_mm_or_si128(half, _mm_unpackhi_epi64(half, half))) as u64;
+    let rest = stereo_pass(&mut pairs[2 * whole..], &first[whole..], &second[whole..], assignment, check, shift);
+    quarter as u32 | (quarter >> 32) as u32 | rest
 }
 
+/// The pass of [`finish_stereo_interleaved`]. Gives the marks of all samples.
 #[inline(always)]
 fn stereo_pass(
-    pairs: &mut [i32],
+    pairs: &mut [MaybeUninit<i32>],
     first: &[i32],
     second: &[i32],
     assignment: Assignment,
-    bits: u32,
+    check: RangeCheck,
     shift: u32,
-) -> bool {
+) -> u32 {
     #[inline(always)]
     fn pass(
         assignment: Assignment,
-        pairs: &mut [i32],
+        pairs: &mut [MaybeUninit<i32>],
         first: &[i32],
         second: &[i32],
         check: RangeCheck,
@@ -194,26 +259,24 @@ fn stereo_pass(
         for ((pair, &a), &b) in pairs.chunks_exact_mut(2).zip(first).zip(second) {
             let (left, right) = undo_narrow(assignment, a, b);
             marks |= check.mark(left) | check.mark(right);
-            pair[0] = left << shift;
-            pair[1] = right << shift;
+            pair[0].write(left << shift);
+            pair[1].write(right << shift);
         }
         marks
     }
     let shift = shift & 31;
-    let check = RangeCheck::new(bits);
     // One loop per assignment, so that each is a straight vectorisable pass.
-    let marks = match assignment {
+    match assignment {
         Assignment::Independent => pass(Assignment::Independent, pairs, first, second, check, shift),
         Assignment::LeftSide => pass(Assignment::LeftSide, pairs, first, second, check, shift),
         Assignment::RightSide => pass(Assignment::RightSide, pairs, first, second, check, shift),
         Assignment::MidSide => pass(Assignment::MidSide, pairs, first, second, check, shift),
-    };
-    check.fits(marks)
+    }
 }
 
 /// Appends channels that are already final to `out` as interleaved samples, each shifted left
 /// by `shift`. Every plane has the same length.
-pub(super) fn interleave(out: &mut Vec<i32>, planes: &[&[i32]], shift: u32) {
+pub(crate) fn interleave(out: &mut Vec<i32>, planes: &[&[i32]], shift: u32) {
     let shift = shift & 31;
     let start = out.len();
     match planes {
@@ -230,16 +293,18 @@ pub(super) fn interleave(out: &mut Vec<i32>, planes: &[&[i32]], shift: u32) {
         _ => {
             let channels = planes.len();
             let count = planes.iter().map(|p| p.len()).min().unwrap_or(0);
+            #[cfg(target_arch = "x86_64")]
+            if channels <= 8 && std::is_x86_feature_detected!("avx2") {
+                out.reserve(channels * count);
+                // SAFETY: the processor has AVX2. As many rows as `by_eights` says are written.
+                unsafe {
+                    let whole = by_eights(&mut out.spare_capacity_mut()[..channels * count], planes, count, shift);
+                    out.set_len(start + channels * whole);
+                    out.extend((whole..count).flat_map(|i| planes.iter().map(move |plane| plane[i] << shift)));
+                }
+                return;
+            }
             out.resize(start + channels * count, 0);
-            #[cfg(target_arch = "x86_64")]
-            let whole = if channels <= 8 && std::is_x86_feature_detected!("avx2") {
-                // SAFETY: the processor has AVX2.
-                unsafe { by_eights(&mut out[start..], planes, count, shift) }
-            } else {
-                0
-            };
-            #[cfg(target_arch = "x86_64")]
-            let (planes, start) = (&planes.iter().map(|p| &p[whole..count]).collect::<Vec<_>>()[..], start + channels * whole);
             #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
             let (planes, start) = (&by_pairs(&mut out[start..], planes, count, shift)[..], start + channels * (count / 4 * 4));
             for (channel, plane) in planes.iter().enumerate() {
@@ -256,7 +321,7 @@ pub(super) fn interleave(out: &mut Vec<i32>, planes: &[&[i32]], shift: u32) {
 /// all of a row's eight places are written, the next row then going over those that are no channel's.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn by_eights(out: &mut [i32], planes: &[&[i32]], count: usize, shift: u32) -> usize {
+fn by_eights(out: &mut [MaybeUninit<i32>], planes: &[&[i32]], count: usize, shift: u32) -> usize {
     use std::arch::x86_64::*;
     let n = planes.len();
     assert!((1..=8).contains(&n) && out.len() >= n * count && planes.iter().all(|p| p.len() >= count));
@@ -357,8 +422,26 @@ pub(super) fn pack_for_md5(packed: &mut Vec<u8>, planes: &[&[i32]], bytes_per_sa
         }
     }
     let count = planes.iter().map(|p| p.len()).min().unwrap_or(0);
+    let len = count * planes.len() * bytes_per_sample;
+    #[cfg(target_arch = "x86_64")]
+    if planes.len() <= 8 && planes.iter().all(|p| p.len() == count) {
+        // More than there is, as the vectors need it.
+        if packed.len() < len + 16 {
+            packed.resize(len + 16, 0);
+        }
+        let (done, frame) = (pack::frames(planes, bytes_per_sample, packed), planes.len() * bytes_per_sample);
+        if done > 0 {
+            for (bytes, i) in packed[done * frame..len].chunks_exact_mut(frame).zip(done..) {
+                for (bytes, plane) in bytes.chunks_exact_mut(bytes_per_sample).zip(planes) {
+                    bytes.copy_from_slice(&plane[i].to_le_bytes()[..bytes_per_sample]);
+                }
+            }
+            packed.truncate(len);
+            return;
+        }
+    }
     packed.clear();
-    packed.resize(count * planes.len() * bytes_per_sample, 0);
+    packed.resize(len, 0);
     match bytes_per_sample {
         1 => pack::<1>(packed, planes),
         2 => pack::<2>(packed, planes),
@@ -367,37 +450,10 @@ pub(super) fn pack_for_md5(packed: &mut Vec<u8>, planes: &[&[i32]], bytes_per_sa
     }
 }
 
-/// The same from samples that are already interleaved, and shifted left by `shift`.
-pub(super) fn pack_interleaved_for_md5(packed: &mut Vec<u8>, samples: &[i32], bytes_per_sample: usize, shift: u32) {
-    #[inline(always)]
-    fn pack<const B: usize>(packed: &mut [u8], samples: &[i32], shift: u32) {
-        for (bytes, &s) in packed.chunks_exact_mut(B).zip(samples) {
-            bytes.copy_from_slice(&(s >> shift).to_le_bytes()[..B]);
-        }
-    }
-    let shift = shift & 31;
-    packed.clear();
-    packed.resize(samples.len() * bytes_per_sample, 0);
-    match bytes_per_sample {
-        1 => pack::<1>(packed, samples, shift),
-        2 => pack::<2>(packed, samples, shift),
-        3 => pack::<3>(packed, samples, shift),
-        _ => pack::<4>(packed, samples, shift),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::super::made::Lcg;
     use super::*;
-
-    struct Lcg(u64);
-
-    impl Lcg {
-        fn signed(&mut self, bits: u32) -> i64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (self.0 as i64) >> (64 - bits)
-        }
-    }
 
     /// Codes a stereo pair the way an encoder does.
     fn code(assignment: Assignment, left: i64, right: i64) -> (i64, i64) {
@@ -434,8 +490,8 @@ mod tests {
         for bits in [4u32, 8, 16, 24, 31, 32] {
             for assignment in ALL {
                 let n = 257;
-                let mut left: Vec<i64> = (0..n).map(|_| rng.signed(bits)).collect();
-                let mut right: Vec<i64> = (0..n).map(|_| rng.signed(bits)).collect();
+                let mut left: Vec<i64> = (0..n).map(|_| rng.signed(bits).into()).collect();
+                let mut right: Vec<i64> = (0..n).map(|_| rng.signed(bits).into()).collect();
                 // The extremes in every combination.
                 let (lo, hi) = (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1);
                 left[..4].copy_from_slice(&[lo, lo, hi, hi]);
@@ -445,10 +501,16 @@ mod tests {
                 let want_left: Vec<i32> = left.iter().map(|&v| v as i32).collect();
                 let want_right: Vec<i32> = right.iter().map(|&v| v as i32).collect();
 
-                // The side channel of 32-bit audio needs 33 bits and travels in the wide buffer.
+                // The side channel of 32-bit audio needs 33 bits here, and travels in the wide buffer.
                 let side_first = assignment == Assignment::RightSide;
                 let needs_wide = bits == 32 && assignment != Assignment::Independent;
                 let wide: Vec<i64> = coded.iter().map(|&(a, b)| if side_first { a } else { b }).collect();
+                // Where it does with 32 the usual ways are right as well.
+                for (&(a, b), (&l, &r)) in coded.iter().zip(left.iter().zip(&right)) {
+                    if a == i64::from(a as i32) && b == i64::from(b as i32) {
+                        assert_eq!(undo_narrow(assignment, a as i32, b as i32), (l as i32, r as i32), "{assignment:?} {bits}");
+                    }
+                }
                 let mut planes: Vec<i32> =
                     coded.iter().map(|c| c.0 as i32).chain(coded.iter().map(|c| c.1 as i32)).collect();
                 if needs_wide {
@@ -467,9 +529,40 @@ mod tests {
                     }
                 }
 
-                assert!(finish_planar(&mut planes, n, assignment, needs_wide.then_some(&wide[..]), bits));
-                assert_eq!(&planes[..n], &want_left[..], "{assignment:?}, {bits} bits");
-                assert_eq!(&planes[n..], &want_right[..], "{assignment:?}, {bits} bits");
+                for portable in [true, false] {
+                    let mut planes = planes.clone();
+                    assert!(finish_planar(&mut planes, n, assignment, needs_wide.then_some(&wide[..]), bits, portable));
+                    assert_eq!(&planes[..n], &want_left[..], "{assignment:?}, {bits} bits, portable {portable}");
+                    assert_eq!(&planes[n..], &want_right[..], "{assignment:?}, {bits} bits, portable {portable}");
+                }
+            }
+        }
+    }
+
+    /// Every length up to where vectors end with some samples left, one that is out of range at every place in turn.
+    #[test]
+    fn stereo_vectors_as_the_plain_pass() {
+        let mut rng = Lcg(6);
+        for count in 0..36usize {
+            for assignment in ALL {
+                for (bits, shift) in [(16, 16), (20, 12), (24, 8), (24, 0), (32, 0)] {
+                    // Of a few bits less, so that what comes of them fits, whichever way they are coded.
+                    let mut planes: Vec<i32> = (0..2 * count).map(|_| rng.signed(bits - 3) as i32).collect();
+                    for at in 0..=2 * count {
+                        if at > 0 {
+                            planes[at - 1] = if at % 2 == 0 { i32::MIN } else { i32::MAX } >> (32 - bits - u32::from(bits < 32));
+                        }
+                        let run = |portable: bool| {
+                            let mut out = vec![5];
+                            let fits = finish_stereo_interleaved(&mut out, &planes[..count], &planes[count..], assignment, bits, shift, portable);
+                            (fits, out)
+                        };
+                        assert_eq!(run(false), run(true), "{count} samples, {assignment:?}, {bits} bits, place {at}");
+                        if at > 0 {
+                            planes[at - 1] = rng.signed(bits - 3) as i32;
+                        }
+                    }
+                }
             }
         }
     }
@@ -481,7 +574,9 @@ mod tests {
             for (value, fits) in [(limit - 1, true), (-limit, true), (limit, false), (-limit - 1, false)] {
                 let mut planes = vec![0i32; 64];
                 planes[37] = value;
-                assert_eq!(finish_planar(&mut planes, 32, Assignment::Independent, None, bits), fits);
+                for portable in [true, false] {
+                    assert_eq!(finish_planar(&mut planes, 32, Assignment::Independent, None, bits, portable), fits);
+                }
                 let mut out = vec![1];
                 let ok = finish_stereo_interleaved(
                     &mut out,
@@ -497,8 +592,10 @@ mod tests {
             }
         }
         // Left-side whose difference overflows the sample size.
-        let mut planes = vec![100, -30000, 0, 30000];
-        assert!(!finish_planar(&mut planes, 2, Assignment::LeftSide, None, 16));
+        for portable in [true, false] {
+            let mut planes = vec![100, -30000, 0, 30000];
+            assert!(!finish_planar(&mut planes, 2, Assignment::LeftSide, None, 16, portable));
+        }
     }
 
     #[test]
@@ -527,16 +624,6 @@ mod tests {
                     }
                 }
                 assert_eq!(packed, want, "{bytes} bytes, {} channels", planes.len());
-            }
-            // Interleaved input, as delivered left-justified.
-            for shift in [0, 8, 13] {
-                let samples: Vec<i32> = a.iter().chain(&b).map(|&s| s << shift).collect();
-                let mut want = Vec::new();
-                for s in a.iter().chain(&b) {
-                    want.extend_from_slice(&s.to_le_bytes()[..bytes]);
-                }
-                pack_interleaved_for_md5(&mut packed, &samples, bytes, shift);
-                assert_eq!(packed, want, "{bytes} bytes, shift {shift}");
             }
         }
     }

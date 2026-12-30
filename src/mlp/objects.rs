@@ -108,7 +108,8 @@ pub fn payloads(d: &[u8]) -> Vec<(usize, Vec<u8>)> {
             bits.skip(if aligned { 2 } else { 0 } + if aligned || offset.is_some() { 7 } else { 0 });
         }
         let size = variable(&mut bits, 8, 4) as usize;
-        if size * 8 > bits.left() {
+        // Not `size * 8`, which 32 bits may not hold.
+        if size > bits.left() / 8 {
             break;
         }
         if id == 11 {
@@ -398,42 +399,12 @@ impl Objects {
     /// Read a block's residuals into the rows, and the bits that go past the matrices.
     fn residuals(&mut self, bits: &mut Bits, rows: &mut [[i32; ROW]]) -> Result<()> {
         let (min, max) = (self.base.min, self.base.max);
-        #[derive(Clone, Copy)]
-        struct Reading {
-            table: &'static bits::Table,
-            low: u32,
-            add: i32,
-            quantiser: u32,
-            refill: bool,
-        }
-        let mut readings = [Reading { table: bits::table(0), low: 0, add: 0, quantiser: 0, refill: false }; ROW];
-        let bypass = self.bypass;
-        // The most bits read since the refill that begins every row.
-        let mut most = bypass;
-        for c in min..=max {
-            let (ch, quantiser) = (&self.channels[c], self.quantiser[c]);
-            let low = ch.lsbs.checked_sub(quantiser).ok_or(Error::Damaged("a residual's size"))?;
-            let middle = match (ch.huffman, low) {
-                (0, 0) => 0,
-                (0, _) => 1 << (low - 1),
-                (kind, _) => ((4i64 << low) >> kind) as i32,
-            };
-            let bits = low + if ch.huffman > 0 { 9 } else { 0 };
-            let refill = most + bits > 56;
-            most = bits + if refill { 0 } else { most };
-            readings[c] = Reading { table: bits::table(ch.huffman), low, add: ch.offset.wrapping_sub(middle), quantiser, refill };
-        }
-        let readings = &readings[min..max + 1];
+        let readings = readings(&self.channels[min..=max], &self.quantiser[min..], self.bypass)?;
         let mut run = bits.run();
         for (row, bypassed) in rows.iter_mut().zip(self.bypassed.iter_mut()) {
             run.refill();
-            *bypassed = run.take_many(bypass);
-            for (to, r) in row[min..max + 1].iter_mut().zip(readings) {
-                if r.refill {
-                    run.refill();
-                }
-                *to = run.residual(r.table, r.low).wrapping_add(r.add) << r.quantiser;
-            }
+            *bypassed = run.take_many(self.bypass);
+            read_row(&mut run, &readings, &mut row[min..=max]);
         }
         bits.go_on_from(&run);
         Ok(())
@@ -531,15 +502,16 @@ impl Objects {
         self.base.draw(unit, dither);
         let mut bit = self.bypass;
         let [noise, high] = &mut *self.extra;
+        let columns: [*const i32; ROW] = std::array::from_fn(|c| fast.columns[c][done..].as_ptr());
+        let step = (65536 / unit as i64) << 2;
         for (n, m) in self.matrices[..self.count].iter().enumerate() {
             bit -= m.bypass;
             let terms = &m.terms;
             if m.dither > 0 {
                 fast::fill(&mut noise[..rows], dither, self.count - n, done, unit);
             }
-            let column = |c: u8| fast.columns[c as usize % ROW][done..].as_ptr();
             let mut wide = fast::WideMatrix {
-                from: std::array::from_fn(|i| if i < terms.count { column(terms.from[i]) } else { noise.as_ptr() }),
+                from: [noise.as_ptr(); WIDE_TERMS],
                 coeffs: [0; WIDE_TERMS],
                 deltas: [0; WIDE_TERMS],
                 terms: terms.count,
@@ -549,12 +521,18 @@ impl Objects {
                 bypassed: fast.bypassed.as_ptr(),
                 bit,
                 bits: (1 << m.bypass) - 1,
-                part: 0,
-                step: (65536 / unit as i64) << 2,
+                part: done as i64 * step,
+                step,
             };
-            wide.part = done as i64 * wide.step;
+            // All of them, as how many there are is hard to foresee. Those past the last are the first column.
+            for (to, c) in wide.from.iter_mut().zip(&terms.from) {
+                *to = columns[*c as usize % ROW];
+            }
+            wide.from[terms.count] = noise.as_ptr();
             wide.coeffs[..ROW].copy_from_slice(&terms.coeffs);
-            wide.deltas[..ROW].copy_from_slice(&terms.deltas);
+            if terms.moving {
+                wide.deltas[..ROW].copy_from_slice(&terms.deltas);
+            }
             if m.dither > 0 {
                 wide.coeffs[terms.count] = 1 << (11 + m.dither);
                 wide.terms += 1;

@@ -2,12 +2,17 @@
 //! packet into a Matroska file. Dolby Atmos and DTS:X stay whole, as nothing is decoded for it.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
-use crate::tags::Mka;
+use crate::bluray::units;
+use crate::demux::{self, frames, Codec, Dts, Input, Packet, Params, Picture, Want};
+use crate::mlp::{self, has_sync};
+use crate::mlpsrc::first_unit;
+use crate::mux::mka::{self, Begin, Writer};
 use crate::track::Track;
-use crate::{bluray, dvda, dvdv, mlp, mlpsrc};
-use anyhow::{anyhow, bail, Context, Result};
-use ffmpeg_next as ff;
-use ff::codec::Id;
+use crate::{bluray, dvda, dvdv};
+use anyhow::{bail, ensure, Context, Result};
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -23,11 +28,6 @@ pub struct Cutter {
     /// The units from the last sync on.
     held: Vec<Vec<u8>>,
     pub done: bool,
-}
-
-/// Has a unit a major sync?
-pub fn has_sync(unit: &[u8]) -> bool {
-    unit.get(4..7) == Some(&[0xf8, 0x72, 0x6f])
 }
 
 impl Cutter {
@@ -66,45 +66,27 @@ impl Cutter {
     }
 }
 
-/// Times of packets that follow each other: by their stamps, but where one can't be right.
-#[derive(Default)]
-struct Clock {
-    now: Option<f64>,
-    step: f64,
-}
-
-impl Clock {
-    /// The time of the next packet, which has this stamp and is this long, as far as they are known.
-    fn at(&mut self, stamp: Option<f64>, length: f64) -> f64 {
-        if self.step <= 0.0 {
-            self.step = length;
-        }
-        let at = match self.now {
-            None => stamp.unwrap_or(0.0),
-            Some(now) => match stamp.map(|s| s - now) {
-                Some(gap) if gap > 0.0 && gap < 0.25 => {
-                    // Not the gap that may be where two clips are joined.
-                    if self.step <= 0.0 || gap < 1.5 * self.step {
-                        self.step = gap;
-                    }
-                    now + gap
-                }
-                _ => now + self.step,
-            },
-        };
-        self.now = Some(at);
-        at
-    }
-}
-
 /// What a copy reports to and is stopped by.
 struct Job<'a> {
     out: &'a Path,
     tags: &'a [(String, String)],
+    pictures: &'a [Picture],
     cancel: &'a AtomicBool,
     /// Gets the seconds done.
     progress: &'a dyn Fn(f64),
 }
+
+/// A packet of a source, and where it begins in seconds, where that is known.
+struct Piece {
+    data: Vec<u8>,
+    at: Option<f64>,
+    /// In seconds, or 0.
+    lasts: f64,
+    /// It is from another clip than the one before.
+    joined: bool,
+}
+
+type Pieces<'a> = &'a mut dyn FnMut() -> Result<Option<Piece>>;
 
 impl Job<'_> {
     fn check(&self) -> Result<()> {
@@ -114,85 +96,243 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// Packets one by one from `next` (data, stamp, length), those of them from `from` to `to`. The packets
-    /// around a border belong to the song that has more of them.
-    fn frames(&self, mut out: Mka, from: f64, to: Option<f64>, next: &mut dyn FnMut() -> Result<Option<(Vec<u8>, Option<f64>, f64)>>) -> Result<()> {
-        let (mut clock, mut first) = (Clock::default(), None);
-        while let Some((data, stamp, length)) = next()? {
-            self.check()?;
-            let at = clock.at(stamp, length);
-            let middle = at + clock.step / 2.0;
-            if middle < from {
-                continue;
-            }
-            if to.is_some_and(|to| middle >= to) {
-                break;
-            }
-            let at = at - *first.get_or_insert(at);
-            out.write(&data, at, clock.step, true)?;
-            (self.progress)(at);
-        }
-        first.context("no audio found")?;
-        out.finish()
+    fn begin(&self, params: &Params, delay: u64) -> Result<Writer<BufWriter<File>>> {
+        let file = File::create(self.out).with_context(|| format!("create {}", self.out.display()))?;
+        Writer::new(BufWriter::with_capacity(1 << 20, file), &Begin { params, delay, tags: self.tags, pictures: self.pictures })
     }
 
-    /// MLP and TrueHD. `open` opens the source at its beginning.
-    fn units(&self, from: f64, to: Option<f64>, open: &dyn Fn() -> Result<mlpsrc::Mlp>) -> Result<String> {
-        let mut source = open()?;
-        // Its format comes with the first unit.
-        if !source.read()? {
-            bail!("no audio found");
+    /// Packets one by one from `next`, those of them from `from` to `to`. The packets around a border belong to the song that has more
+    /// of them. `codec` is what the source calls it.
+    fn frames(&self, codec: Codec, from: f64, to: f64, next: Pieces) -> Result<Params> {
+        let mut out: Option<(Writer<_>, Params, f64)> = None;
+        // Where the last packet ends.
+        let mut end = from;
+        while let Some(p) = next()? {
+            self.check()?;
+            let at = p.at.unwrap_or(end);
+            let middle = at + p.lasts / 2.0;
+            if middle < from {
+                end = at + p.lasts;
+                continue;
+            }
+            if middle >= to {
+                break;
+            }
+            let (writer, params, first) = match &mut out {
+                Some(o) => o,
+                None => {
+                    // One that is damaged doesn't tell what the stream is.
+                    let Some(params) = frames::params(codec, &p.data) else { continue };
+                    let writer = self.begin(&params, 0)?;
+                    out.insert((writer, params, at))
+                }
+            };
+            let rate = f64::from(params.rate);
+            writer.write(&p.data, (at - *first) * rate, (p.lasts * rate).round() as u32, true, 0)?;
+            end = at + p.lasts;
+            (self.progress)(at - *first);
         }
-        let format = source.format().context("no audio found")?;
-        if from > 0.0 {
-            // Early enough for the sync before.
-            source.seek((from - 0.3).max(0.0))?;
-        } else {
-            source = open()?;
-        }
-        let id = if format.truehd { Id::TRUEHD } else { Id::MLP };
-        let mut out = Mka::create(self.out, self.tags, id, format.rate, &format.chmap())?;
-        let (mut cutter, mut written) = (Cutter::new(from, to), 0u64);
-        let unit = format.unit() as f64 / format.rate as f64;
-        let mut put = |units: Vec<Vec<u8>>| -> Result<()> {
+        let (writer, params, first) = out.context("no audio found")?;
+        writer.finish((end - first) * f64::from(params.rate), None)?;
+        Ok(params)
+    }
+
+    /// MLP and TrueHD, unit by unit.
+    fn units(&self, from: f64, to: Option<f64>, next: Pieces) -> Result<String> {
+        // Nothing lies before the first song: what comes first is its.
+        let mut cutter = Cutter::new(if from > 0.0 { from } else { f64::NEG_INFINITY }, to);
+        // Only this tells a unit whose sound is that of the one before once more, as there may be where clips were joined.
+        let (mut decoder, mut sound) = (mlp::Decoder::new(), Vec::new());
+        let mut out: Option<(Writer<_>, Params, u32)> = None;
+        let (mut written, mut atmos) = (0u64, false);
+        let (mut now, mut waits) = (0.0, false);
+        let mut put = |units: Vec<Vec<u8>>, atmos: &mut bool| -> Result<()> {
             for u in units {
-                let at = written as f64 * unit;
-                out.write(&u, at, unit, has_sync(&u))?;
+                let (writer, params, each) = match &mut out {
+                    Some(o) => o,
+                    None => {
+                        let params = frames::params(Codec::TrueHd, &u).context("no audio found")?;
+                        let each = 40 * (params.rate / 44_100);
+                        out.insert((self.begin(&params, 0)?, params, each))
+                    }
+                };
+                let sync = has_sync(&u);
+                if sync {
+                    *atmos |= mlp::has_atmos(&u) == Some(true);
+                    ensure!(frames::params(Codec::TrueHd, &u).is_none_or(|p| p.rate == params.rate && p.codec == params.codec), "its format changes in the middle: choose MKA (FLAC in Matroska)");
+                }
+                let samples = written * u64::from(*each);
+                writer.write(&u, samples as f64, *each, sync, 0)?;
                 written += 1;
                 if written % 256 == 0 {
-                    (self.progress)(at);
+                    (self.progress)(samples as f64 / f64::from(params.rate));
                 }
             }
             Ok(())
         };
-        let mut atmos = false;
-        while let Some((data, at, again)) = source.original()? {
+        while let Some(p) = next()? {
             self.check()?;
-            atmos |= mlp::has_atmos(&data) == Some(true);
-            put(cutter.take(data, at, again))?;
+            now = p.at.unwrap_or(now);
+            if p.joined {
+                decoder.joined();
+                waits = true;
+            }
+            sound.clear();
+            let again = matches!(decoder.decode(&p.data, &mut sound), Ok(0)) && decoder.format().is_some();
+            // What doesn't go on from the units before can only be entered at a sync.
+            waits &= !has_sync(&p.data);
+            if !waits {
+                put(cutter.take(p.data, now, again), &mut atmos)?;
+            }
             if cutter.done {
                 break;
             }
+            // A file's units don't say when they are.
+            let lasts = decoder.format().map_or(0.0, |f| f.unit() as f64 / f64::from(f.rate));
+            now += if again { 0.0 } else { lasts };
         }
-        put(cutter.rest())?;
-        if written == 0 {
-            bail!("no audio found");
-        }
-        out.finish()?;
-        Ok(match (format.truehd, atmos) {
-            (true, true) => "original TrueHD with Dolby Atmos",
-            (true, false) => "original TrueHD",
+        put(cutter.rest(), &mut atmos)?;
+        let (writer, params, each) = out.context("no audio found")?;
+        writer.finish((written * u64::from(each)) as f64, None)?;
+        Ok(match (params.codec, atmos) {
+            (Some(Codec::TrueHd), true) => "original TrueHD with Dolby Atmos",
+            (Some(Codec::TrueHd), false) => "original TrueHD",
             _ => "original MLP",
         }
         .into())
+    }
+
+    /// A file's packets, all of them.
+    fn file(&self, mut input: Input) -> Result<String> {
+        let s = input.stream().clone();
+        let mut params = s.params.clone();
+        let codec = params.codec.context("no codec")?;
+        let end = if let demux::Length::Exact(l) = s.length { l } else { i64::MAX };
+        // AAC's frames in ADTS have headers, which Matroska keeps apart.
+        let bare = codec == Codec::Aac && params.extra.is_empty();
+        let mut out: Option<(Writer<_>, i64)> = None;
+        let (mut p, mut next) = (Packet::default(), 0i64);
+        while input.read(&mut p)? {
+            self.check()?;
+            let at = p.time.unwrap_or(next);
+            let mut data = &p.data[..];
+            if bare {
+                let (config, len) = adts(data).context("damaged AAC")?;
+                (params.extra, data) = (config, &data[len..]);
+            }
+            let (writer, first) = match &mut out {
+                Some(o) => o,
+                None => out.insert((self.begin(&params, (-at).max(0) as u64)?, at)),
+            };
+            next = at + i64::from(p.frames);
+            let heard = p.end.unwrap_or(end).min(end);
+            writer.write(data, (at - *first) as f64, p.frames, true, (next - heard).clamp(0, p.frames.into()) as u32)?;
+            (self.progress)(s.seconds(at));
+        }
+        let (writer, first) = out.context("no audio found")?;
+        let last = match s.length {
+            demux::Length::Exact(l) => next.min(l),
+            // The packets of some codecs don't tell how long they are.
+            l if p.frames == 0 => next.max(l.ticks().unwrap_or(0)),
+            _ => next,
+        };
+        writer.finish((last - first) as f64, None)?;
+        Ok(format!("original {}", name(&params)))
+    }
+
+    /// A FLAC file's frames.
+    fn flac(&self, path: &str) -> Result<String> {
+        let mut from = mka::FlacFrames::new(crate::vfs::File::open(path).with_context(|| format!("open {path}"))?)?;
+        let rate = f64::from(from.params.rate);
+        let mut out = self.begin(&from.params, 0)?;
+        let (mut p, mut at) = (Packet::default(), 0u64);
+        while from.read(&mut p)? {
+            self.check()?;
+            out.write(&p.data, at as f64, p.frames, true, 0)?;
+            at += u64::from(p.frames);
+            (self.progress)(at as f64 / rate);
+        }
+        out.finish(at as f64, None)?;
+        Ok("original FLAC".into())
+    }
+}
+
+impl Job<'_> {
+    /// A WavPack file's blocks. Those of all channels for a stretch of time make a packet.
+    fn wavpack(&self, path: &str) -> Result<String> {
+        use std::io::Read;
+        let track = crate::decode::probe_file(path)?.into_iter().next().context("no audio found")?;
+        let params = Params { codec: Some(Codec::WavPack), rate: track.rate, channels: track.channels, bits: track.bits as u8, ..Default::default() };
+        let mut from = std::io::BufReader::with_capacity(1 << 18, crate::vfs::File::open(path).with_context(|| format!("open {path}"))?);
+        let mut out = self.begin(&params, 0)?;
+        let (mut packet, mut frames, mut at, mut head) = (Vec::new(), 0u32, 0u64, [0u8; 32]);
+        loop {
+            self.check()?;
+            // Tags may stand at the end.
+            if from.by_ref().take(32).read_exact(&mut head).is_err() || !head.starts_with(b"wvpk") {
+                break;
+            }
+            let long = |i: usize| u32::from_le_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
+            let (size, samples, flags) = (long(4), long(20), long(24));
+            ensure!((24..1 << 24).contains(&size), "the WavPack file is damaged");
+            if flags & 1 << 31 != 0 {
+                bail!("DSD can't go into Matroska: choose WavPack, which keeps it as DSD");
+            }
+            let start = packet.len();
+            packet.extend_from_slice(&head);
+            ensure!(from.by_ref().take(u64::from(size) - 24).read_to_end(&mut packet)? as u32 == size - 24, "the WavPack file is cut off");
+            if samples == 0 {
+                // It tells something of the file.
+                packet.truncate(start);
+                continue;
+            }
+            frames = frames.max(samples);
+            if flags & 0x1000 != 0 {
+                out.write(&mka::wavpack_block(&packet)?, at as f64, frames, true, 0)?;
+                at += u64::from(frames);
+                (packet, frames) = (Vec::new(), 0);
+                (self.progress)(at as f64 / f64::from(params.rate));
+            }
+        }
+        out.finish(at as f64, None)?;
+        Ok("original WavPack".into())
+    }
+}
+
+/// The configuration in the header of an ADTS frame, and how long the header is.
+fn adts(b: &[u8]) -> Option<(Vec<u8>, usize)> {
+    if b.len() < 7 || b[0] != 0xff || b[1] & 0xf6 != 0xf0 {
+        return None;
+    }
+    let (kind, rate, channels) = (b[2] >> 6, b[2] >> 2 & 15, (b[2] & 1) << 2 | b[3] >> 6);
+    // Without channels the stream says itself which there are.
+    let config = [(kind + 1) << 3 | rate >> 1, (rate & 1) << 7 | channels << 3];
+    (channels > 0 && b[6] & 3 == 0).then(|| (config.to_vec(), if b[1] & 1 == 1 { 7 } else { 9 }))
+}
+
+/// What a stream is called.
+fn name(p: &Params) -> String {
+    match p.codec {
+        Some(Codec::Dts) => match p.dts {
+            Dts::Lossless => "DTS-HD Master Audio",
+            Dts::HighRes => "DTS-HD High Resolution",
+            Dts::Express => "DTS Express",
+            Dts::Core => "DTS",
+        }
+        .into(),
+        Some(Codec::Ac3) => "AC-3".into(),
+        Some(Codec::Eac3) => "E-AC-3".into(),
+        Some(c) => c.name().to_uppercase(),
+        None => String::new(),
     }
 }
 
 const PCM: &str = "this is uncompressed PCM, so there is no original track to copy: choose MKA (FLAC in Matroska), which is lossless too";
 
 /// Copy a track's audio to the file `out`, and say what it is. `tags` have FFmpeg's names.
-pub fn copy(t: &Track, out: &Path, tags: &[(String, String)], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<String> {
-    let job = Job { out, tags, cancel, progress };
+pub fn copy(t: &Track, out: &Path, tags: &[(String, String)], pictures: &[Picture], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<String> {
+    let job = Job { out, tags, pictures, cancel, progress };
+    job.check()?;
     let path = t.path.as_str();
     let disc = path.to_ascii_lowercase().ends_with(".iso") || bluray::is_folder_disc(path);
     if disc && crate::sacd::Image::open(path).is_ok() || crate::dsdfile::Reader::open(path).is_some() {
@@ -201,132 +341,117 @@ pub fn copy(t: &Track, out: &Path, tags: &[(String, String)], cancel: &AtomicBoo
     if let Some((number, si, chapter)) = dvdv::locate(t.subtrack).filter(|_| disc && dvdv::is_dvd_video(path)) {
         let title = dvdv::open_title(path, number)?;
         let coding = title.audio.get(si).context("the audio stream is missing")?.coding;
-        if coding == dvdv::Coding::Lpcm {
-            bail!(PCM);
-        }
+        let Some(codec) = coding.codec() else { bail!(PCM) };
         let songs = title.songs();
         let (from, len) = *songs.get(chapter.wrapping_sub(1)).context("the chapter is missing")?;
         let mut reader = dvdv::Reader::new(path, &title, si)?;
         // Past the end, for the packet that lies across it.
-        reader.until(from + len + 0.1);
+        reader.until(from + len, 0.1);
         reader.jump(from)?;
-        let file = Mka::create(out, tags, coding.decoder(), t.rate, &usual(t.channels))?;
-        job.frames(file, from, Some(from + len), &mut || Ok(reader.next()?.map(|p| (p.data, p.pts.map(|t| t as f64 / 90000.0), 0.0))))?;
-        return Ok(format!("original {}", coding.names().0));
+        // Compressed sound always has 48 kHz there.
+        let params = job.frames(codec, from, from + len, &mut || {
+            let mut p = Packet::default();
+            Ok(reader.read(&mut p)?.then(|| Piece { at: p.time.map(|t| t as f64 / 90_000.0), lasts: f64::from(p.frames) / 48_000.0, joined: false, data: p.data }))
+        })?;
+        return Ok(format!("original {}", name(&params)));
     }
     if bluray::is_bluray(path) {
         return from_bluray(t, &job);
     }
     if disc {
-        let titles = dvda::open_disc(path)?;
+        let disc = dvda::open_disc(path)?;
         let (ts, tn, track) = (t.subtrack / 10000, t.subtrack / 100 % 100, (t.subtrack % 100) as usize);
-        let title = titles.iter().find(|t| t.titleset == ts && t.title == tn).context("the title is missing")?;
-        if !title.mlp {
+        let title = disc.titles.iter().find(|t| t.titleset == ts && t.title == tn).context("the title is missing")?;
+        let track = track.wrapping_sub(1);
+        if !title.tracks.get(track).context("the track is missing")?.format.mlp {
             bail!(PCM);
         }
-        return job.units(0.0, None, &|| mlpsrc::Mlp::disc(path, title, track.wrapping_sub(1)));
+        let mut reader = dvda::Reader::new(path, title, track)?;
+        return job.units(0.0, None, &mut || Ok(reader.next()?.map(|u| piece(u.to_vec()))));
     }
     if t.end > t.start || t.subtrack != 0 {
         bail!("a cue sheet's track can't be cut out exactly without converting: choose MKA (FLAC in Matroska)");
     }
-    let (input, stream) = crate::decode::open_input(path)?;
-    let id = input.stream(stream).unwrap().parameters().id();
-    if matches!(id, Id::MLP | Id::TRUEHD) {
-        drop(input);
-        return job.units(0.0, None, &|| {
-            let (input, stream) = crate::decode::open_input(path)?;
-            let length = crate::decode::length_of(&input);
-            mlpsrc::Mlp::contained(input, stream, length)
-        });
+    match demux::kind(path) {
+        Some(demux::sniff::Kind::Flac) => return job.flac(path),
+        Some(demux::sniff::Kind::WavPack) => return job.wavpack(path),
+        _ => {}
     }
-    if id.name().starts_with("pcm") {
-        bail!(PCM);
+    let mut input = demux::open(path, Want::Audio)?;
+    match input.stream().params.codec {
+        Some(Codec::Pcm(_) | Codec::BlurayPcm) => bail!(PCM),
+        Some(Codec::Mlp | Codec::TrueHd) => {
+            // A packet may hold several.
+            let mut ready: VecDeque<Vec<u8>> = VecDeque::new();
+            let mut packet = Packet::default();
+            job.units(0.0, None, &mut || {
+                while ready.is_empty() {
+                    if !input.read(&mut packet)? {
+                        return Ok(None);
+                    }
+                    let mut rest = &packet.data[..];
+                    while !rest.is_empty() {
+                        let (unit, more) = rest.split_at(first_unit(rest));
+                        ready.push_back(unit.to_vec());
+                        rest = more;
+                    }
+                }
+                Ok(ready.pop_front().map(piece))
+            })
+        }
+        Some(Codec::Ape | Codec::Tak | Codec::Tta | Codec::WmaLossless) => bail!("Matroska files can't hold this kind of track: choose MKA (FLAC in Matroska), which is lossless too"),
+        _ => job.file(input),
     }
-    job.check()?;
-    drop(input);
-    crate::tags::audio_to_mka(Path::new(path), out, tags)?;
-    Ok(format!("original {}", id.name()))
+}
+
+fn piece(data: Vec<u8>) -> Piece {
+    Piece { data, at: None, lasts: 0.0, joined: false }
 }
 
 fn from_bluray(t: &Track, job: &Job) -> Result<String> {
-    let path = t.path.as_str();
     let (playlist, si, chapter) = bluray::locate(t.subtrack);
-    let mut seeker = bluray::Seeker::new(path, playlist)?;
-    let pid = seeker.title.audio.get(si).context("the audio stream is missing")?.pid;
-    let songs = seeker.title.songs();
-    let (from, len) = *songs.get(chapter.wrapping_sub(1)).context("the chapter is missing")?;
-    let to = (chapter < songs.len()).then_some(from + len);
-    let (mut input, stream) = bluray::open_input(path, playlist, pid)?;
-    let st = input.stream(stream).unwrap();
-    let (par, tb) = (st.parameters(), f64::from(st.time_base()));
-    let id = par.id();
-    if id == Id::TRUEHD {
-        drop(input);
-        return job.units(from, to, &|| {
-            let (input, stream) = bluray::open_input(path, playlist, pid)?;
-            mlpsrc::Mlp::bluray(input, stream, Box::new(bluray::Seeker::new(path, playlist)?))
-        });
-    }
-    if id.name().starts_with("pcm") {
-        bail!(PCM);
-    }
-    let what = if crate::dtssrc::is_lossless(&input, stream) { "DTS-HD Master Audio".to_string() } else { id.name().to_uppercase() };
-    let title = seeker.title.clone();
-    // Where the last packet was, and the offset of its clip.
-    let place = std::cell::Cell::new((0.0f64, 0.0f64));
-    let read = |input: &mut ff::format::context::Input| -> Result<Option<(Vec<u8>, Option<f64>, f64)>> {
-        let mut pkt = ff::Packet::empty();
-        loop {
-            match pkt.read(input) {
-                Ok(()) if pkt.stream() == stream => {
-                    let data = pkt.data().unwrap_or_default().to_vec();
-                    if id == Id::DTS && crate::dtssrc::is_lpcm(&data) {
-                        bail!(PCM);
-                    }
-                    let time = pkt.pts().map(|t| {
-                        let (now, offset) = place.get();
-                        let stamp = t as f64 * tb;
-                        // A disc's next clip may have a clock of its own.
-                        let offset = Some(offset).filter(|o| (stamp - o - now).abs() < 0.25).or_else(|| title.joined(now, offset, stamp)).unwrap_or(offset);
-                        place.set((stamp - offset, offset));
-                        stamp - offset
-                    });
-                    return Ok(Some((data, time, pkt.duration() as f64 * tb)));
-                }
-                Ok(()) => {}
-                Err(ff::Error::Eof) => return Ok(None),
-                Err(e) => return Err(anyhow!("read {path}: {e}")),
-            }
-        }
-    };
-    place.set((0.0, title.offset_at(0.0)));
-    let mut first = None;
-    if from > 0.0 {
-        place.set((from, seeker.seek(&mut input, from)?));
-        first = read(&mut input)?;
-        // What comes first may lie after the place asked for.
-        if first.as_ref().is_none_or(|f| f.1.is_none_or(|t| t > from + NEAR)) {
-            let earlier = (from - 0.5).max(0.0);
-            place.set((earlier, seeker.seek(&mut input, earlier)?));
-            first = None;
-        }
-    }
-    let out = Mka::with(job.out, job.tags, par)?;
-    job.frames(out, from, to, &mut || match first.take() {
-        Some(f) => Ok(Some(f)),
-        None => read(&mut input),
-    })?;
-    Ok(format!("original {what}"))
+    // Nothing is decoded, so each clip is read from its beginning.
+    from_run(bluray::open_stream(&t.path, playlist, si, |_| 0.0)?, si, chapter, job)
 }
 
-/// The usual speakers for so many channels.
-fn usual(channels: u16) -> Vec<i32> {
-    crate::convert::LAYOUTS.iter().find(|l| l.1.len() == channels as usize).map_or_else(|| vec![-1; channels as usize], |l| l.1.to_vec())
+fn from_run(mut run: bluray::stream::Run, si: usize, chapter: usize, job: &Job) -> Result<String> {
+    let title = run.title().cloned().context("no title")?;
+    let coding = title.audio.get(si).context("the audio stream is missing")?.coding;
+    let songs = title.songs();
+    let (from, len) = *songs.get(chapter.wrapping_sub(1)).context("the chapter is missing")?;
+    let to = (chapter < songs.len()).then_some(from + len);
+    let kind = |coding| match coding {
+        units::TRUEHD => Some(Codec::TrueHd),
+        units::AC3 | units::EAC3 => Some(Codec::Eac3),
+        units::DTS | units::DTS_HRA | units::DTS_MA => Some(Codec::Dts),
+        _ => None,
+    };
+    // Early enough for the major sync before.
+    run.seek(if coding == units::TRUEHD { (from - 0.3).max(0.0) } else { from })?;
+    // What the stream really holds has the last word.
+    let Some(codec) = kind(run.follow()?.map_or(coding, |u| u.coding)) else { bail!(PCM) };
+    let next = &mut || -> Result<Option<Piece>> {
+        let unit = match run.next()? {
+            Some(u) => Some(u),
+            // One stretch ends; the next may follow.
+            None if run.follow()?.is_some() => run.next()?,
+            None => None,
+        };
+        let Some(u) = unit else { return Ok(None) };
+        ensure!(kind(u.coding) == Some(codec), "its format changes in the middle: choose MKA (FLAC in Matroska)");
+        Ok(Some(Piece { joined: u.fresh, at: Some(u.time), lasts: u.lasts.unwrap_or(0.0), data: u.data }))
+    };
+    if codec == Codec::TrueHd {
+        return job.units(from, to, next);
+    }
+    let params = job.frames(codec, from, from + len, next)?;
+    Ok(format!("original {}", name(&params)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{ffmpeg, Folder};
 
     /// Whatever the songs' times, together they have every unit once, and each begins with a sync.
     #[test]
@@ -373,119 +498,157 @@ mod tests {
         assert_eq!((got.len(), &got[126], &got[127]), (199, &units[126], &units[128]));
     }
 
-    #[test]
-    fn times_go_on_over_a_join() {
-        let mut c = Clock::default();
-        let got: Vec<f64> = [Some(5.0), Some(5.01), None, Some(5.03), Some(600.0), Some(600.01), Some(2.0)].map(|s| c.at(s, 0.01)).to_vec();
-        for (i, t) in got.iter().enumerate() {
-            assert!((t - 5.0 - i as f64 * 0.01).abs() < 1e-9, "{got:?}");
+    fn copied(t: &Track, out: &Path) -> Result<String> {
+        copy(t, out, &[("title".into(), "b".into())], &[], &AtomicBool::new(false), &|_| {})
+    }
+
+    /// A file's packets and what the stream says of itself.
+    fn packets(p: &Path) -> (Vec<Packet>, demux::Stream) {
+        let mut input = demux::open(p.to_str().unwrap(), Want::Audio).unwrap();
+        let (mut all, mut p) = (Vec::new(), Packet::default());
+        while input.read(&mut p).unwrap() {
+            all.push(p.clone());
         }
+        (all, input.stream().clone())
+    }
+
+    /// From the first major sync on.
+    fn begun(units: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        units.into_iter().skip_while(|u| !has_sync(u)).collect()
+    }
+
+    fn joined(p: &[Packet]) -> Vec<u8> {
+        p.iter().flat_map(|p| p.data.clone()).collect()
+    }
+
+    fn sound(p: &Path) -> (u32, Vec<i32>, Vec<i32>) {
+        let mut d = crate::decode::Decoder::open(p.to_str().unwrap(), 0).unwrap();
+        let mut got = Vec::new();
+        while let Some(c) = d.next().unwrap() {
+            got.extend(c.data);
+        }
+        (d.fmt.rate, d.fmt.chmap.clone(), got)
     }
 
     #[test]
     fn made_up_atmos_is_copied() {
         use crate::mlp::made::*;
-        crate::decode::init();
-        let dir = std::env::temp_dir().join(format!("barfoo-made-atmos-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Folder::new("made-atmos");
         let mut rng = Rng(0x1234_5678_9abc);
-        let mut copied = 0;
-        for i in 0..150 {
+        for i in 0..40 {
             let kind = Kind::atmos(&mut rng);
-            let units = random_stream(&mut rng, Plan { rate_code: 0, assignment: 0, units: 600, spare: 0, loud: false, kind });
-            let file = dir.join("a.thd");
+            let units = begun(random_stream(&mut rng, Plan { rate_code: 0, assignment: 0, units: 600, spare: 0, loud: false, kind }));
+            let (file, out) = (dir.join("a.thd"), dir.join("a.mka"));
             std::fs::write(&file, units.concat()).unwrap();
-            let out = dir.join("a.mka");
             let t = Track { path: file.to_string_lossy().into_owned(), ..Default::default() };
-            match copy(&t, &out, &[], &AtomicBool::new(false), &|_| {}) {
-                Ok(s) => { copied += 1; assert!(s.contains("Atmos"), "{s}"); }
-                Err(e) => println!("{i}: {e:#}"),
-            }
+            let said = copied(&t, &out).unwrap();
+            assert!(said.contains("Atmos"), "{i}: {said}");
+            let got = packets(&out).0;
+            let first = got.iter().zip(&units).position(|(a, b)| a.data != *b);
+            assert!(joined(&got) == units.concat(), "{i}: {} of {} units, other from {first:?} on", got.len(), units.len());
         }
-        std::fs::remove_dir_all(&dir).unwrap();
-        println!("{copied} copied");
     }
 
-    /// A disc's songs, put together again, are the stream that went onto it.
-    /// `BARFOO_COPY=<disc>` with the streams beside it as a.thd, a.dts, a.ac3; the copies go to `BARFOO_COPIES`.
+    /// A Blu-ray's songs, each cut out by itself, have every unit of the clips once and as it is on the disc: where a clip goes on in the
+    /// next one, and where that has a clock of its own.
     #[test]
-    #[ignore]
-    fn discs_are_copied_whole() {
-        crate::decode::init();
-        let disc = std::env::var("BARFOO_COPY").unwrap();
-        let to = std::path::PathBuf::from(std::env::var("BARFOO_COPIES").unwrap());
-        std::fs::create_dir_all(&to).unwrap();
-        let tracks = crate::isoformat::every(|| crate::decode::probe_disc(&disc)).unwrap();
-        let mut whole: std::collections::BTreeMap<String, (Vec<u8>, f64)> = Default::default();
-        for t in &tracks {
-            let out = to.join(format!("{}-{}.mka", t.codec.replace(['/', ' '], "_"), t.subtrack));
-            let said = copy(t, &out, &[], &AtomicBool::new(false), &|_| {});
-            let length = crate::decode::probe_file(&out.to_string_lossy()).map(|p| p[0].duration);
-            println!("{} {} {:.3} s: {said:?}, {length:?}", t.subtrack, t.codec, t.duration);
-            said.unwrap();
-            assert!((length.unwrap() - t.duration).abs() < 0.2);
-            let (mut input, stream) = crate::decode::open_input(&out.to_string_lossy()).unwrap();
-            let all = whole.entry(t.codec.clone()).or_default();
-            for (st, pkt) in input.packets() {
-                if st.index() == stream {
-                    all.0.extend_from_slice(pkt.data().unwrap());
-                }
-            }
-        }
-        for (codec, (got, _)) in whole {
-            let source = ["thd", "dts", "ac3"].map(|e| std::fs::read(to.with_file_name(format!("a.{e}"))).unwrap_or_default());
-            let near = source.iter().min_by_key(|s| s.iter().zip(&got).position(|(a, b)| a != b).map_or(0, |p| usize::MAX - p)).unwrap();
-            let first = near.iter().zip(&got).position(|(a, b)| a != b);
-            println!("{codec}: {} bytes of {}, first difference {first:?}", got.len(), near.len());
+    fn songs_of_a_blu_ray() {
+        use crate::bluray::stream::tests::{clip, disc};
+        use crate::mlp::made::*;
+        let dir = Folder::new("blu-ray-songs");
+        let mut rng = Rng(77);
+        let mut truehd = |units| {
+            let kind = Kind::atmos(&mut rng);
+            // Nothing can be made of what comes before the first sync.
+            begun(random_stream(&mut rng, Plan { rate_code: 0, assignment: 0, units: units + 128, spare: 0, loud: false, kind })).into_iter().take(units).collect::<Vec<_>>()
+        };
+        let stamped = |units: &[Vec<u8>], from: f64, each: f64| -> Vec<(f64, Vec<u8>)> { units.iter().enumerate().map(|(i, u)| (from + i as f64 * each, u.clone())).collect() };
+        let song = |clips: &[_], chapter: usize| {
+            let out = dir.join(format!("{chapter}.mka"));
+            let job = Job { out: &out, tags: &[], pictures: &[], cancel: &AtomicBool::new(false), progress: &|_| {} };
+            let said = from_run(disc(clips, |_| 0.0), 0, chapter, &job).unwrap();
+            let (p, s) = packets(&out);
+            (said, joined(&p), p.len(), s)
+        };
+        // One stream through both clips, of whose files each has all of it.
+        let whole = truehd(4800);
+        let all = stamped(&whole, 600.0, 1.0 / 1200.0);
+        let clips = [clip(600.0, 1.9, units::TRUEHD, all.clone()), clip(601.9, 2.1, units::TRUEHD, all)];
+        let (a, b) = (song(&clips, 1), song(&clips, 2));
+        assert!(a.0.contains("Atmos") && b.0.contains("Atmos"));
+        assert!([a.1, b.1].concat() == whole.concat(), "{} and {} units", a.2, b.2);
+        assert!(a.2.abs_diff(2280) < 130, "{}", a.2);
+        // Clips made by themselves.
+        let (one, two) = (truehd(2400), truehd(2640));
+        let clips = [clip(600.0, 2.0, units::TRUEHD, stamped(&one, 600.0, 1.0 / 1200.0)), clip(4200.0, 2.2, units::TRUEHD, stamped(&two, 4200.0, 1.0 / 1200.0))];
+        let (a, b) = (song(&clips, 1), song(&clips, 2));
+        assert!(a.1 == one.concat(), "{} units", a.2);
+        assert!(b.1 == two.concat(), "{} units", b.2);
+        // AC-3 and DTS go by frames: one that lies across the border is only in one song.
+        for (codec, ext, coding) in [("ac3", "ac3", units::AC3), ("dca", "dts", units::DTS)] {
+            let file = dir.join(format!("a.{ext}"));
+            ffmpeg(&["-f", "lavfi", "-i", "anoisesrc=d=4:r=48000:a=0.3:seed=5", "-ac", "2", "-c:a", codec, "-strict", "-2", file.to_str().unwrap()]);
+            let (p, _) = packets(&file);
+            let each = f64::from(p[0].frames) / 48_000.0;
+            let frames: Vec<Vec<u8>> = p.into_iter().map(|p| p.data).collect();
+            let length = frames.len() as f64 * each;
+            let all = stamped(&frames, 600.0, each);
+            let clips = [clip(600.0, 1.7, coding, all.clone()), clip(601.7, length - 1.7, coding, all)];
+            let (a, b) = (song(&clips, 1), song(&clips, 2));
+            assert!([a.1, b.1].concat() == frames.concat(), "{codec}: {} and {} of {}", a.2, b.2, frames.len());
+            assert!((a.3.length.ticks().unwrap() as f64 / 48_000.0 - 1.7).abs() < each, "{codec}");
         }
     }
 
-    /// A file's own packets come out as they were, and play the same.
+    /// A file's own packets come out as they were, sound the same and are as long.
     #[test]
     fn files_are_copied_as_they_are() {
-        crate::decode::init();
-        let dir = std::env::temp_dir().join(format!("barfoo-original-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let packets = |p: &Path| {
-            let (mut input, stream) = crate::decode::open_input(&p.to_string_lossy()).unwrap();
-            let mut all = Vec::new();
-            for (st, pkt) in input.packets() {
-                if st.index() == stream {
-                    all.extend_from_slice(pkt.data().unwrap());
+        let dir = Folder::new("original");
+        for (codec, ext) in [("truehd", "thd"), ("mlp", "mlp"), ("dca", "dts"), ("ac3", "ac3"), ("eac3", "eac3"), ("mp2", "mp2"), ("libmp3lame", "mp3"), ("aac", "m4a"), ("aac", "aac"),
+            ("libopus", "opus"), ("libvorbis", "ogg"), ("alac", "m4a"), ("flac", "flac"), ("wavpack", "wv"), ("flac", "oga"), ("flac", "mka"), ("libopus", "mka")] {
+            for channels in ["2", "6"] {
+                if channels == "6" && matches!(codec, "mp2" | "libmp3lame" | "mlp") {
+                    continue;
                 }
+                let (file, out) = (dir.join(format!("a.{ext}")), dir.join("b.mka"));
+                let what = format!("{codec} in {ext}, {channels}");
+                ffmpeg(&["-f", "lavfi", "-i", "anoisesrc=d=2.345:r=48000:a=0.3:seed=61", "-ac", channels, "-c:a", codec, "-strict", "-2", file.to_str().unwrap()]);
+                let t = Track { path: file.to_string_lossy().into_owned(), ..Default::default() };
+                let said = copied(&t, &out).unwrap();
+                assert!(said.starts_with("original"), "{what}: {said}");
+                if !matches!(ext, "flac" | "wv") {
+                    let ((a, _), (b, s)) = (packets(&file), packets(&out));
+                    // Their headers aren't in Matroska.
+                    let head = if ext == "aac" { 7 } else { 0 };
+                    if !matches!(codec, "truehd" | "mlp") {
+                        assert_eq!(a.len(), b.len(), "{what}");
+                        assert!(a.iter().zip(&b).all(|(a, b)| a.data[head..] == b.data && a.time.unwrap().abs_diff(b.time.unwrap()) < 2), "{what}");
+                    }
+                    assert!(head > 0 || joined(&a) == joined(&b), "{what}: {} for {} bytes, {} for {} packets", joined(&b).len(), joined(&a).len(), b.len(), a.len());
+                    assert!(s.length.ticks().is_some(), "{what}");
+                }
+                let (a, b) = (sound(&file), sound(&out));
+                assert_eq!((a.0, &a.1, a.2.len()), (b.0, &b.1, b.2.len()), "{what}");
+                // AC-3's dither is random.
+                assert!(a.2 == b.2 || matches!(codec, "ac3" | "eac3"), "{what}");
+                assert_eq!(crate::tags::read(out.to_str().unwrap()).unwrap()["title"], "b");
+                let length = crate::decode::probe_file(out.to_str().unwrap()).unwrap()[0].duration;
+                assert!((length - a.2.len() as f64 / a.1.len() as f64 / 48_000.0).abs() < 0.03, "{what}: {length} s");
+                // FFmpeg takes the same packets out, and finds nothing wrong.
+                ffmpeg(&["-xerror", "-i", out.to_str().unwrap(), "-c", "copy", "-f", "null", "-"]);
             }
-            all
-        };
-        let sound = |p: &Path| {
-            let mut d = crate::decode::Decoder::open(&p.to_string_lossy(), 0).unwrap();
-            let mut got = Vec::new();
-            while let Some(c) = d.next().unwrap() {
-                got.extend(c.data);
-            }
-            (d.fmt.rate, d.fmt.chmap.clone(), got)
-        };
-        for (codec, ext) in [("truehd", "thd"), ("mlp", "mlp"), ("dca", "dts"), ("ac3", "ac3"), ("eac3", "eac3"), ("libmp3lame", "mp3"), ("flac", "flac")] {
-            let file = dir.join(format!("a.{ext}"));
-            let made = crate::config::tool("ffmpeg")
-                .args(["-v", "error", "-f", "lavfi", "-i", "anoisesrc=duration=2:sample_rate=48000:seed=61:amplitude=0.3", "-ac", "2", "-c:a", codec, "-strict", "-2", "-y"])
-                .arg(&file)
-                .status();
-            if !made.is_ok_and(|s| s.success()) {
-                eprintln!("no {codec} here: not tested");
-                continue;
-            }
-            let out = dir.join("a.mka");
-            let t = Track { path: file.to_string_lossy().into_owned(), ..Default::default() };
-            let said = copy(&t, &out, &[("title".into(), "b".into())], &AtomicBool::new(false), &|_| {}).unwrap();
-            assert!(said.starts_with("original"), "{said}");
-            assert!(packets(&file) == packets(&out), "{codec}");
-            if codec != "libmp3lame" {
-                assert!(sound(&file) == sound(&out), "{codec}");
-            }
-            assert_eq!(crate::tags::read(&out.to_string_lossy()).unwrap()["title"], "b");
-            let length = crate::decode::probe_file(&out.to_string_lossy()).unwrap()[0].duration;
-            assert!((length - 2.0).abs() < 0.08, "{codec}: {length} s");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What can't be copied says so, and what to choose instead.
+    #[test]
+    fn others_are_refused() {
+        let dir = Folder::new("not-original");
+        for (args, ext) in [(&["-c:a", "pcm_s16le"][..], "wav"), (&["-c:a", "tta"], "tta")] {
+            let file = dir.join(format!("a.{ext}"));
+            ffmpeg(&[&["-f", "lavfi", "-i", "anoisesrc=d=0.5"][..], args, &[file.to_str().unwrap()]].concat());
+            let e = copied(&Track { path: file.to_string_lossy().into_owned(), ..Default::default() }, &dir.join("b.mka")).unwrap_err();
+            assert!(format!("{e:#}").contains("choose MKA"), "{ext}: {e:#}");
+        }
     }
 }
