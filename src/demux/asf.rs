@@ -458,7 +458,7 @@ fn near(n: i64, frame: i64, most: u32) -> i64 {
     }
     let off = n.rem_euclid(frame);
     let to = if off > frame / 2 { frame - off } else { -off };
-    if to.unsigned_abs() <= most.into() { n.saturating_add(to) } else { n }
+    if to.unsigned_abs() <= u64::from(most) { n.saturating_add(to) } else { n }
 }
 
 /// Goes through a data packet.

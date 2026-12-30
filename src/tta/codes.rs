@@ -148,7 +148,7 @@ impl Rice {
             return Ok(low);
         }
         let v = low as u64 + (((ones - 1) as u64) << k);
-        ensure!(v + (1 << self.first.k) < MOST.into(), "damaged TTA frame");
+        ensure!(v + (1 << self.first.k) < u64::from(MOST), "damaged TTA frame");
         Ok(self.above(v as u32))
     }
 }

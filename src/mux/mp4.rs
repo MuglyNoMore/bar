@@ -105,7 +105,7 @@ impl<W: Out> Writer<W> {
         let smpb = format!(" 00000000 {:08X} {padding:08X} {heard:016X}{}", self.priming, " 00000000".repeat(8));
         let ilst = crate::tags::new_ilst(&self.tags, &self.pictures, &self.encoder, &smpb)?;
         // Times have 64 bits where 32 are too few: after half a day.
-        let wide = all > u32::MAX.into();
+        let wide = all > u64::from(u32::MAX);
         let version = u32::from(wide) << 24;
         let time = |d: &mut Vec<u8>, t: u64| if wide { d.extend(t.to_be_bytes()) } else { words(d, &[t as u32]) };
         let mut to = Vec::with_capacity(self.sizes.len() * 4 + ilst.len() + 4096);
@@ -220,7 +220,7 @@ impl<W: Out> Writer<W> {
             words(d, &[0, 0, count]);
             words(d, &self.sizes);
         });
-        if self.chunks.last().is_some_and(|c| *c > u32::MAX.into()) {
+        if self.chunks.last().is_some_and(|c| *c > u64::from(u32::MAX)) {
             atom(d, b"co64", |d| {
                 words(d, &[0, self.chunks.len() as u32]);
                 d.extend(self.chunks.iter().flat_map(|c| c.to_be_bytes()));

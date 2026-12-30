@@ -128,7 +128,7 @@ impl Times {
                 drop(told);
                 // A little: frames that can't be decoded lie before it, and the numbers are right.
                 self.short = from.map_or(0, |t| self.samples(t, rate) - self.samples(begin, rate) - number);
-                if self.short.unsigned_abs() <= rate.into() {
+                if self.short.unsigned_abs() <= u64::from(rate) {
                     self.short = 0;
                 }
             }

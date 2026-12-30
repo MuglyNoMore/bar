@@ -260,7 +260,7 @@ unsafe fn numbers(mut s: State, bits: &Bits, back: &[u8], p: Params, out: &mut [
             let window = ((q >> 3) as *const u64).read_unaligned() << (s.at & 7);
             let mut place = Place { q, window, mean: (s.mean + MORE).into() };
             let (end, left) = (out.as_mut_ptr().add(stop), i as isize - stop as isize);
-            let (left, ones) = if place.mean < HIGHER.into() { seldom(&mut place, end, left) } else { often(&mut place, end, left) };
+            let (left, ones) = if place.mean < u64::from(HIGHER) { seldom(&mut place, end, left) } else { often(&mut place, end, left) };
             s.at = origin - place.q;
             s.mean = place.mean as u32 - MORE;
             i = (stop as isize + left) as usize;
