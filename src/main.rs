@@ -18,6 +18,7 @@ mod config;
 mod speakers;
 mod convert;
 mod crc;
+mod crashlog;
 mod crew;
 mod cue;
 mod db;
@@ -129,6 +130,7 @@ fn usage() {
 }
 
 fn main() {
+    crashlog::start();
     decode::init();
     isoformat::load();
     // (A name that isn't valid Unicode must not end the program.)
@@ -298,6 +300,11 @@ fn main() {
                 println!("{n:>6}  {label}");
             }
         }
+        // crash [null]: to test the crash log
+        Some("crash") => match args.get(1) {
+            Some(_) => unsafe { std::ptr::null_mut::<u8>().write_volatile(1) },
+            None => unsafe { libc::abort() },
+        },
         Some("probe") if args.len() > 1 => match decode::probe(&args[1]) {
             Ok(t) => println!("{t:#?}"),
             Err(e) => eprintln!("{e:#}"),

@@ -208,6 +208,8 @@ pub fn spawn(tracks: Vec<Track>, settings: Settings, cancel: Arc<AtomicBool>) ->
                     break;
                 }
                 worker.borrow_mut().begin(i);
+                let t = &tracks[i];
+                let _doing = crate::crashlog::Doing::new(format!("{} #{} ({}) as {:?}", t.path, t.subtrack, t.codec, s.codec));
                 let work = || convert(&tracks[i], &s, &taken, &cancel, &|f| {
                     let _ = tx.send(Progress::At(i, f));
                     let mut worker = worker.borrow_mut();
