@@ -123,6 +123,7 @@ barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
   that may only be disconnected stay.
 - **Clear playlist on close**, in the right-click menu of a playlist's tab, empties that playlist when barfoo closes. Settings > Library
   has one for all playlists.
+- Look up tags with an XML file can name the files after its tags too.
 - foobar2000-style columns: choose them, move them, and sort by clicking a header. An album art
   column and title-formatting strings are included.
 - Search, shuffle playback, and resume where you left off.
