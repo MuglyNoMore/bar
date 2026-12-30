@@ -31,6 +31,8 @@ use super::x86::{coefficient_pairs, load_epi32, store_epi32};
 const PIECE: usize = 512;
 /// Samples before a piece that its predictions may need, and a few more.
 const BEFORE: usize = 16;
+/// Samples of a residual that go with a block of MD5.
+const HASHED: usize = 256;
 /// Where samples of more than 16 bits are cut.
 const LOW: u32 = 12;
 
@@ -45,6 +47,17 @@ enum Form {
     Whole,
     /// Cut in two. Below 2 to this power in magnitude.
     Cut(u32),
+}
+
+/// Calls `$by_pairs!` with whether the samples are cut and whether the shift is no more than [`LOW`].
+macro_rules! by_form {
+    ($by_pairs:ident, $form:expr, $it:expr) => {
+        match $form {
+            Form::Whole => $by_pairs!(false, false),
+            Form::Cut(_) if $it.shift <= LOW => $by_pairs!(true, true),
+            Form::Cut(_) => $by_pairs!(true, false),
+        }
+    };
 }
 
 /// What there is to a predictor.
@@ -150,8 +163,11 @@ fn make_pairs<const CUT: bool>(signal: &[i32], from: usize, n: usize, pairs: &mu
 /// `(H << (12 - q)) + (L >> q)` where `q` is at most 12, as the first part is a multiple of `2^q`, and otherwise `(H + (L >> 12)) >> (q - 12)`.
 ///
 /// `pairs` are those of the samples `x`; `first` says that these are the beginning of the block.
+///
+/// With `HASH` the blocks of MD5 go along with it, each with [`HASHED`] samples: that chain leaves most of the processor idle.
+#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2")]
-fn piece<const K: usize, const CUT: bool, const LEFT: bool, const STORE: bool>(
+fn piece<const K: usize, const CUT: bool, const LEFT: bool, const STORE: bool, const HASH: bool>(
     pairs: &[Pairs; 2],
     x: &[i32],
     first: bool,
@@ -159,6 +175,8 @@ fn piece<const K: usize, const CUT: bool, const LEFT: bool, const STORE: bool>(
     step: usize,
     sums: &mut [u64],
     out: &mut [i32],
+    blocks: &[[u8; 64]],
+    state: &mut [u32; 4],
 ) {
     const { assert!(2 * K <= BEFORE) };
     let n = x.len();
@@ -207,13 +225,13 @@ fn piece<const K: usize, const CUT: bool, const LEFT: bool, const STORE: bool>(
             (_mm256_sub_epi32(samples, prediction), before)
         }};
     }
-    if STORE {
-        for t in (0..n).step_by(8) {
+    macro_rules! store {
+        ($t:expr) => {
+            let t = $t;
             let (residual, _) = eight!(t);
             // SAFETY: there is room for as many as there are samples.
             unsafe { _mm256_storeu_si256(out.as_mut_ptr().add(t).cast(), residual) };
-        }
-        return;
+        };
     }
     // Adds the magnitudes of the eight residuals from `$t` on to `$sum`, less those in the lanes of `$without`.
     macro_rules! add {
@@ -227,6 +245,60 @@ fn piece<const K: usize, const CUT: bool, const LEFT: bool, const STORE: bool>(
             }
             $sum = _mm256_add_epi32($sum, magnitude);
         };
+    }
+    // Eight sums to one.
+    macro_rules! total {
+        ($sum:ident) => {{
+            let four = _mm256_add_epi64(_mm256_blend_epi32::<0xaa>($sum, _mm256_setzero_si256()), _mm256_srli_epi64::<32>($sum));
+            let two = _mm_add_epi64(_mm256_castsi256_si128(four), _mm256_extracti128_si256::<1>(four));
+            _mm_cvtsi128_si64(_mm_add_epi64(two, _mm_unpackhi_epi64(two, two))) as u64
+        }};
+    }
+    if HASH {
+        assert!(blocks.len() * HASHED == n && step % (HASHED / 8) == 0 && (STORE || !first));
+        let mut sum = _mm256_setzero_si256();
+        let mut totals = sums.iter_mut();
+        for (i, block) in blocks.iter().enumerate() {
+            let mut words = *state;
+            macro_rules! then_group {
+                ($at:literal $group:ident) => {
+                    let from = i * HASHED + $at * HASHED / 8;
+                    for j in 0..HASHED / 64 {
+                        if STORE {
+                            store!(from + 8 * j);
+                        } else {
+                            add!(sum, from + 8 * j);
+                        }
+                    }
+                    if !STORE && (from + HASHED / 8) % step == 0 {
+                        if let Some(total) = totals.next() {
+                            *total = total!(sum);
+                        }
+                        sum = _mm256_setzero_si256();
+                    }
+                    md5::x86::$group(&mut words, block);
+                };
+            }
+            then_group!(0 group_0);
+            then_group!(1 group_1);
+            then_group!(2 group_2);
+            then_group!(3 group_3);
+            then_group!(4 group_4);
+            then_group!(5 group_5);
+            then_group!(6 group_6);
+            then_group!(7 group_7);
+            for (state, word) in state.iter_mut().zip(words) {
+                *state = state.wrapping_add(word);
+            }
+        }
+        (it.any, it.top) = (_mm256_or_si256(it.any, any), _mm256_or_si256(it.top, top));
+        return;
+    }
+    if STORE {
+        for t in (0..n).step_by(8) {
+            store!(t);
+        }
+        return;
     }
     for (partition, total) in sums.iter_mut().enumerate() {
         let mut t = partition * step;
@@ -244,34 +316,57 @@ fn piece<const K: usize, const CUT: bool, const LEFT: bool, const STORE: bool>(
             add!(sum, t);
             t += 8;
         }
-        let four = _mm256_add_epi64(_mm256_and_si256(sum, _mm256_set1_epi64x(0xffff_ffff)), _mm256_srli_epi64::<32>(sum));
-        let two = _mm_add_epi64(_mm256_castsi256_si128(four), _mm256_extracti128_si256::<1>(four));
-        *total = _mm_cvtsi128_si64(_mm_add_epi64(two, _mm_unpackhi_epi64(two, two))) as u64;
+        *total = total!(sum);
     }
-    it.any = _mm256_or_si256(it.any, any);
-    it.top = _mm256_or_si256(it.top, top);
+    (it.any, it.top) = (_mm256_or_si256(it.any, any), _mm256_or_si256(it.top, top));
 }
 
-/// [`piece`] for a predictor.
+/// [`piece`] for a predictor, with what waits of `md5` where that goes along.
+#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2")]
-fn piece_of<const STORE: bool>(form: Form, pairs: &[Pairs; 2], x: &[i32], first: bool, it: &mut Try, step: usize, sums: &mut [u64], out: &mut [i32]) {
+fn piece_of<const STORE: bool>(
+    form: Form,
+    pairs: &[Pairs; 2],
+    x: &[i32],
+    first: bool,
+    it: &mut Try,
+    step: usize,
+    sums: &mut [u64],
+    out: &mut [i32],
+    md5: Option<&mut md5::Deferred<'_>>,
+) {
+    // Levels that take more than eight samples for a prediction have few blocks left by now.
+    if let Some(md5) = md5.filter(|_| it.order <= 8 && x.len() % HASHED == 0 && step % (HASHED / 8) == 0 && (STORE || !first)) {
+        let (blocks, mut state) = md5.waiting();
+        let count = x.len() / HASHED;
+        if let Some(blocks) = blocks.get(..count) {
+            macro_rules! by_pairs {
+                ($cut:literal, $left:literal) => {
+                    match it.order.div_ceil(2) {
+                        1 => piece::<1, $cut, $left, STORE, true>(pairs, x, first, it, step, sums, out, blocks, &mut state),
+                        2 => piece::<2, $cut, $left, STORE, true>(pairs, x, first, it, step, sums, out, blocks, &mut state),
+                        3 => piece::<3, $cut, $left, STORE, true>(pairs, x, first, it, step, sums, out, blocks, &mut state),
+                        _ => piece::<4, $cut, $left, STORE, true>(pairs, x, first, it, step, sums, out, blocks, &mut state),
+                    }
+                };
+            }
+            by_form!(by_pairs, form, it);
+            return md5.taken(count, state);
+        }
+    }
     macro_rules! by_pairs {
         ($cut:literal, $left:literal) => {
             match it.order.div_ceil(2) {
-                1 => piece::<1, $cut, $left, STORE>(pairs, x, first, it, step, sums, out),
-                2 => piece::<2, $cut, $left, STORE>(pairs, x, first, it, step, sums, out),
-                3 => piece::<3, $cut, $left, STORE>(pairs, x, first, it, step, sums, out),
-                4 => piece::<4, $cut, $left, STORE>(pairs, x, first, it, step, sums, out),
-                5 => piece::<5, $cut, $left, STORE>(pairs, x, first, it, step, sums, out),
-                _ => piece::<6, $cut, $left, STORE>(pairs, x, first, it, step, sums, out),
+                1 => piece::<1, $cut, $left, STORE, false>(pairs, x, first, it, step, sums, out, &[], &mut [0; 4]),
+                2 => piece::<2, $cut, $left, STORE, false>(pairs, x, first, it, step, sums, out, &[], &mut [0; 4]),
+                3 => piece::<3, $cut, $left, STORE, false>(pairs, x, first, it, step, sums, out, &[], &mut [0; 4]),
+                4 => piece::<4, $cut, $left, STORE, false>(pairs, x, first, it, step, sums, out, &[], &mut [0; 4]),
+                5 => piece::<5, $cut, $left, STORE, false>(pairs, x, first, it, step, sums, out, &[], &mut [0; 4]),
+                _ => piece::<6, $cut, $left, STORE, false>(pairs, x, first, it, step, sums, out, &[], &mut [0; 4]),
             }
         };
     }
-    match form {
-        Form::Whole => by_pairs!(false, false),
-        Form::Cut(_) if it.shift <= LOW => by_pairs!(true, true),
-        Form::Cut(_) => by_pairs!(true, false),
-    }
+    by_form!(by_pairs, form, it);
 }
 
 #[target_feature(enable = "avx2")]
@@ -286,13 +381,33 @@ fn try_of(q: &Quantized) -> Try {
 }
 
 /// A [`SumsFn`](super::frame::SumsFn).
-pub fn sums(signal: &[i32], blocksize: u32, bps: u32, tries: &[Quantized], max_partition_order: u32, wrap: bool, sums: &mut [[u64; PARTITIONS]]) -> u32 {
+#[allow(clippy::too_many_arguments)]
+pub fn sums(
+    signal: &[i32],
+    blocksize: u32,
+    bps: u32,
+    tries: &[Quantized],
+    max_partition_order: u32,
+    wrap: bool,
+    sums: &mut [[u64; PARTITIONS]],
+    md5: Option<&mut md5::Deferred<'_>>,
+) -> u32 {
     // SAFETY: the kernels are only installed where there is AVX2.
-    unsafe { sums_avx2(signal, blocksize, bps, tries, max_partition_order, wrap, sums) }
+    unsafe { sums_avx2(signal, blocksize, bps, tries, max_partition_order, wrap, sums, md5) }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2")]
-fn sums_avx2(signal: &[i32], blocksize: u32, bps: u32, tries: &[Quantized], max_partition_order: u32, wrap: bool, sums: &mut [[u64; PARTITIONS]]) -> u32 {
+fn sums_avx2(
+    signal: &[i32],
+    blocksize: u32,
+    bps: u32,
+    tries: &[Quantized],
+    max_partition_order: u32,
+    wrap: bool,
+    sums: &mut [[u64; PARTITIONS]],
+    mut md5: Option<&mut md5::Deferred<'_>>,
+) -> u32 {
     let n = blocksize as usize;
     let (partitions, step) = (1usize << max_partition_order, n >> max_partition_order);
     if partitions > PARTITIONS || partitions * step != n || step % 8 != 0 || !(16..=PIECE).contains(&step) {
@@ -323,7 +438,7 @@ fn sums_avx2(signal: &[i32], blocksize: u32, bps: u32, tries: &[Quantized], max_
         }
         for (i, (it, sums)) in all.iter_mut().zip(sums.iter_mut()).enumerate() {
             if done >> i & 1 != 0 {
-                piece_of::<false>(form, &pairs, x, from == 0, it, step, &mut sums[from..to], &mut []);
+                piece_of::<false>(form, &pairs, x, from == 0, it, step, &mut sums[from..to], &mut [], md5.as_deref_mut());
             }
         }
     }
@@ -478,13 +593,13 @@ fn fixed_avx2(signal: &[i32], n: usize, step: usize, bits: &mut [f32; 5], sums: 
 }
 
 /// A [`LaterFn`](super::frame::LaterFn).
-pub fn residual(signal: &[i32], blocksize: u32, bps: u32, q: &Quantized, out: &mut [i32]) -> bool {
+pub fn residual(signal: &[i32], blocksize: u32, bps: u32, q: &Quantized, out: &mut [i32], md5: Option<&mut md5::Deferred<'_>>) -> bool {
     // SAFETY: as above.
-    unsafe { residual_avx2(signal, blocksize, bps, q, out) }
+    unsafe { residual_avx2(signal, blocksize, bps, q, out, md5) }
 }
 
 #[target_feature(enable = "avx2")]
-fn residual_avx2(signal: &[i32], blocksize: u32, bps: u32, q: &Quantized, out: &mut [i32]) -> bool {
+fn residual_avx2(signal: &[i32], blocksize: u32, bps: u32, q: &Quantized, out: &mut [i32], mut md5: Option<&mut md5::Deferred<'_>>) -> bool {
     let n = blocksize as usize;
     let block = &signal[SIGNAL_PREFIX..SIGNAL_PREFIX + n];
     let form = match form(block, bps) {
@@ -498,7 +613,7 @@ fn residual_avx2(signal: &[i32], blocksize: u32, bps: u32, q: &Quantized, out: &
             Form::Whole => make_pairs::<false>(signal, i * PIECE, x.len(), &mut pairs),
             Form::Cut(_) => make_pairs::<true>(signal, i * PIECE, x.len(), &mut pairs),
         }
-        piece_of::<true>(form, &pairs, x, i == 0, &mut it, 16, &mut [], out);
+        piece_of::<true>(form, &pairs, x, i == 0, &mut it, HASHED / 8, &mut [], out, md5.as_deref_mut());
     }
     true
 }
@@ -585,7 +700,7 @@ mod tests {
             let q = Quantized { qlp_coeff, order: 4, precision: 15, shift: 0 };
             let portable = lpc::compute_residual_from_qlp_coefficients_limit_residual(&signal, SIGNAL_PREFIX + 4, 60, &qlp_coeff, 4, 0, &mut [0; 60]);
             assert_eq!(portable, fits);
-            let done = sums(&signal, 64, 16, &[q], 0, true, &mut [[0; PARTITIONS]]);
+            let done = sums(&signal, 64, 16, &[q], 0, true, &mut [[0; PARTITIONS]], None);
             assert!(fits || done == 0, "{last}");
         }
     }
@@ -605,7 +720,8 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let mut found = [0; 3];
+        let bytes: Vec<u8> = (0..40_000).map(|_| random() as u8).collect();
+        let (mut found, mut along) = ([0; 3], 0);
         for (blocksize, partition_order) in [(4096u32, 6u32), (4096, 4), (4096, 3), (1152, 3), (4608, 5), (16, 0), (24, 0), (32, 1), (96, 2), (1808, 1), (512, 0), (520, 0), (4096, 0), (100, 0)] {
             for bps in [4u32, 8, 12, 16, 17, 20, 24, 25, 28, 29, 32] {
                 for kind in 0..6 {
@@ -639,7 +755,17 @@ mod tests {
                     let step = blocksize >> partition_order;
                     let wrap = frame::sums_wrap(bps, step);
                     let mut got = vec![[0; PARTITIONS]; tries.len()];
-                    let done = sums(&signal, blocksize, bps, &tries, partition_order, wrap, &mut got);
+                    // Now and then with a hash, of some blocks or of enough.
+                    let hashed = [0, 0, 999, 38_000][random() as usize % 4];
+                    let (mut md5, mut whole) = (md5::Md5::new(), md5::Md5::new());
+                    whole.update(&bytes[..hashed]);
+                    let mut deferred = md5.defer(&bytes[..hashed]);
+                    let done = sums(&signal, blocksize, bps, &tries, partition_order, wrap, &mut got, (hashed > 0).then_some(&mut deferred));
+                    if hashed > 999 && done != 0 && blocksize == 4096 && partition_order > 2 && deferred.blocks() < hashed / 64 {
+                        along += 1;
+                    }
+                    drop(deferred);
+                    assert_eq!(md5.finalize(), whole.finalize());
                     for (i, q) in tries.iter().enumerate().filter(|(_, q)| step > q.order) {
                         let what = format!("{blocksize} in {partition_order}, {bps} bits, kind {kind}, order {}, shift {}", q.order, q.shift);
                         let (n, at) = (blocksize - q.order, SIGNAL_PREFIX + q.order as usize);
@@ -655,12 +781,17 @@ mod tests {
                         frame::precompute_partition_info_sums(&want, &mut all, n, q.order, partition_order, bps);
                         assert_eq!(got[i][..1 << partition_order], all[..1 << partition_order], "{what}");
                         let mut made = vec![0; blocksize as usize];
-                        assert!(residual(&signal, blocksize, bps, q, &mut made), "{what}");
+                        assert!(residual(&signal, blocksize, bps, q, &mut made, None), "{what}");
                         assert!(made[q.order as usize..] == want, "{what}");
+                        let (mut md5, mut whole) = (md5::Md5::new(), md5::Md5::new());
+                        whole.update(&bytes[..700]);
+                        made.fill(1);
+                        assert!(residual(&signal, blocksize, bps, q, &mut made, Some(&mut md5.defer(&bytes[..700]))), "{what}");
+                        assert!(made[q.order as usize..] == want && md5.finalize() == whole.finalize(), "{what}");
                     }
                 }
             }
         }
-        assert!(found.iter().all(|&n| n > 100), "{found:?}");
+        assert!(found.iter().all(|&n| n > 100) && along > 10, "{found:?}, {along}");
     }
 }

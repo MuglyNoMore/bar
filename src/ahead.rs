@@ -27,7 +27,7 @@ pub type Tags = Option<Result<Fields>>;
 pub struct Opening {
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
-    opened: Receiver<Result<(PcmFormat, String, bool, Tags)>>,
+    opened: Receiver<Result<(PcmFormat, String, bool, Tags, f64)>>,
 }
 
 impl Opening {
@@ -38,7 +38,7 @@ impl Opening {
             Err(RecvTimeoutError::Disconnected) => Err(anyhow!("the decoder crashed")),
             Ok(opened) => opened,
         };
-        Some(opened.map(|(fmt, codec, raw_dts, tags)| Ahead { shared: self.shared.clone(), thread: self.thread.take(), fmt, codec, raw_dts, tags }))
+        Some(opened.map(|(fmt, codec, raw_dts, tags, turned)| Ahead { shared: self.shared.clone(), thread: self.thread.take(), fmt, codec, raw_dts, tags, turned }))
     }
 }
 
@@ -61,6 +61,8 @@ pub struct Ahead {
     raw_dts: bool,
     /// Kept while it plays: what they are used for may change meanwhile.
     pub tags: Tags,
+    /// How many times as loud the decoder makes it already.
+    pub turned: f64,
 }
 
 #[derive(Default)]
@@ -106,28 +108,32 @@ impl Drop for Leaving {
 }
 
 impl Ahead {
-    /// As `Stream::open`, but without waiting for it. With `tags` they are read there too, as the file may be on a
-    /// share that keeps a read waiting.
-    pub fn begin(track: &Arc<Track>, sink: &[String], tags: bool) -> Result<Opening> {
+    /// As `Stream::open`, but without waiting for it. With `gain` the tags are read there too, as the file may be on a
+    /// share that keeps a read waiting, and it tells how loud it is to be by them. What is to be turned down is so by the decoder,
+    /// where that can: lossy sound may go above full scale.
+    pub fn begin(track: &Arc<Track>, sink: &[String], gain: Option<impl Fn(&Fields) -> f64 + Send + 'static>) -> Result<Opening> {
         let (track, sink) = (track.clone(), sink.to_vec());
         Self::start(move || {
-            let mut stream = Stream::open(&track, &sink)?;
+            let tags = gain.as_ref().map(|_| crate::tags::read_t(&track));
+            let down = gain.zip(tags.as_ref().and_then(|t| t.as_ref().ok())).map(|(gain, tags)| gain(tags)).filter(|g| *g < 1.0);
+            let mut stream = Stream::open_with(&track, &sink, down)?;
             stream.spread(crate::spread::threads());
-            Ok((stream, tags.then(|| crate::tags::read_t(&track))))
+            let turned = down.filter(|_| stream.has_gain()).unwrap_or(1.0);
+            Ok((stream, tags, turned))
         })
     }
 
     /// `open` is called on the new thread.
-    pub fn start(open: impl FnOnce() -> Result<(Stream, Tags)> + Send + 'static) -> Result<Opening> {
+    pub fn start(open: impl FnOnce() -> Result<(Stream, Tags, f64)> + Send + 'static) -> Result<Opening> {
         let shared = Arc::new(Shared::default());
         let (tx, opened) = std::sync::mpsc::channel();
         let theirs = Leaving(shared.clone());
         let thread = std::thread::Builder::new().name("decoder".into()).spawn(move || {
-            let (stream, tags) = match open() {
+            let (stream, tags, turned) = match open() {
                 Ok(s) => s,
                 Err(e) => return drop(tx.send(Err(e))),
             };
-            let _ = tx.send(Ok((stream.fmt().clone(), stream.codec().to_string(), stream.raw_dts(), tags)));
+            let _ = tx.send(Ok((stream.fmt().clone(), stream.codec().to_string(), stream.raw_dts(), tags, turned)));
             decode(stream, &theirs.0);
         })?;
         Ok(Opening { shared, thread: Some(thread), opened })
@@ -302,7 +308,7 @@ mod tests {
 
     fn open(n: &Noise) -> Ahead {
         let path = n.0.to_str().unwrap().to_string();
-        finish(Ahead::start(move || Ok((Stream::Pcm(Decoder::open(&path, 0)?), None))).unwrap()).unwrap()
+        finish(Ahead::start(move || Ok((Stream::Pcm(Decoder::open(&path, 0)?), None, 1.0))).unwrap()).unwrap()
     }
 
     const LONG: Duration = Duration::from_secs(60);
@@ -432,7 +438,7 @@ mod tests {
         let mut opening = Ahead::start(move || {
             let stream = Stream::Pcm(Decoder::open(&path, 0)?);
             let _ = wait.recv();
-            Ok((stream, Some(Ok([("title".to_string(), "t".to_string())].into()))))
+            Ok((stream, Some(Ok([("title".to_string(), "t".to_string())].into())), 1.0))
         })
         .unwrap();
         assert!(opening.within(Duration::ZERO).is_none());
@@ -449,7 +455,7 @@ mod tests {
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let opening = Ahead::start(move || {
             let _ = wait.recv();
-            Ok((Stream::Pcm(Decoder::open(&path, 0)?), None))
+            Ok((Stream::Pcm(Decoder::open(&path, 0)?), None, 1.0))
         })
         .unwrap();
         let shared = opening.shared.clone();

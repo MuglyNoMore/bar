@@ -287,6 +287,17 @@ impl Flac {
         Flac { stream, fmt: format(rate, channels, bits, mask), mask, total, begun: false, length: None, times: None, first: None, data: Vec::new(), at: 0, ended: false, damage: Vec::new() }
     }
 
+    /// Not one in a container.
+    pub fn is_file(&self) -> bool {
+        matches!(self.stream, Stream::File(_))
+    }
+
+    /// How many samples lie between the first one and the end of the last frame that is in the file at `path`, which this was opened
+    /// from. None where that can't be told.
+    pub fn ends(&self, path: &str) -> Option<u64> {
+        ending(path)?.checked_sub(self.first.unwrap_or(0)).filter(|n| *n > 0)
+    }
+
     /// Length in seconds, when the file says.
     pub fn duration(&self) -> Option<f64> {
         self.length.or((self.total > 0 && self.fmt.rate > 0).then(|| self.total as f64 / self.fmt.rate as f64))

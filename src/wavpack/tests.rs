@@ -690,7 +690,6 @@ fn both_ways<T>(mut f: impl FnMut() -> T) -> [T; 2] {
 }
 
 /// Random numbers, the same each time.
-#[cfg(target_arch = "x86_64")]
 fn numbers(mut x: u32) -> impl FnMut() -> u32 {
     move || {
         x = x.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -825,6 +824,43 @@ fn samples_encoded_as_by_the_plain_code() {
         }
         let [a, b] = both_ways(|| [super::sum_frames::<1>(5, &frames), super::sum_frames::<2>(5, &frames)]);
         assert_eq!(a, b, "{what}");
+    }
+}
+
+/// A tone, for which the predictors learn to go on in a straight line, and from the third block on noise at full level now
+/// and then: their residuals are too large there, and all but the first of them are left out.
+#[test]
+fn too_large_residuals_are_made_again_with_fewer_predictors() {
+    const BLOCK: usize = 22050;
+    for (bits, step, quality) in [(16, 0.1, 2), (16, 0.1, 3), (24, 0.05, 2), (24, 0.05, 3)] {
+        let mut next = numbers(3);
+        let most = i32::MAX as f64;
+        let samples: Vec<i32> = (0..6 * BLOCK)
+            .flat_map(|i| {
+                let loud = i >= 2 * BLOCK && i % 300 > 284;
+                let x = if loud { if next() >> 20 & 1 != 0 { most } else { -most } } else { (i as f64 * step).sin() * most * 0.99 };
+                [x, -x * 0.98].map(|x| x as i32 & (!0 << (32 - bits)))
+            })
+            .collect();
+        let file = Fixture::new(&format!("wv-large-{bits}-{quality}"));
+        file.encode(&samples, &[0, 1], bits, quality);
+        let bytes = fs::read(&file.0).unwrap();
+        let mut at = 0;
+        let terms: Vec<usize> = (0..6)
+            .map(|_| {
+                let block = &bytes[at..];
+                at += super::le(&block[4..8]) as usize + 8;
+                field(block, 2).1
+            })
+            .collect();
+        // An odd number takes a byte more.
+        let few = terms.iter().filter(|&&n| n == super::encode::SAFE + 1).count();
+        assert!(terms[0] >= 10 && few >= 2, "{bits} bits, quality {quality}: {terms:?}");
+        let (mut d, mut got) = (file.open(), Vec::new());
+        while d.read().unwrap() {
+            got.append(&mut d.data);
+        }
+        assert!(got == samples && d.damage().is_empty(), "{bits} bits, quality {quality}");
     }
 }
 

@@ -20,6 +20,7 @@ pub struct Begin<'a> {
     pub encoder: &'a str,
     /// Under FFmpeg's names, as `tags::ffmpeg_pairs` gives them.
     pub tags: &'a [(String, String)],
+    pub pictures: &'a [crate::demux::Picture],
 }
 
 pub trait Out: Write + Seek + Send {}

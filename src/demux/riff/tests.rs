@@ -77,7 +77,9 @@ fn sought(path: &str) {
         d.demux.seek(to).unwrap();
         let (at, part) = heard(&mut d, to as usize + 30_000);
         let from = to.max(first);
-        assert!(at <= from, "{path}: {at} for {to}");
+        // Yamaha's ADPCM has to be decoded from its beginning.
+        let lead = if path.contains("yamaha") { i64::MAX } else { preroll(&d.stream().params, 4096) + if path.contains("tta") { 2 * 46_080 } else { 4 * 8192 } };
+        assert!(at <= from && from - at <= lead, "{path}: {at} for {to}");
         let (a, b) = (&part[(from - at) as usize * channels..], &whole[(from - first) as usize * channels..]);
         let n = a.len().min(b.len());
         assert!(n > 0 && a[..n].iter().zip(&b[..n]).all(|(a, b)| a.abs_diff(*b) <= near), "{path} at {to}, which began at {at}");

@@ -3,7 +3,7 @@
 
 use super::{Codec, Params};
 use crate::decode::PcmFormat;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 /// A decoder that takes a stream packet by packet, as `Demux` gives them.
 pub trait PacketDecoder: Send {
@@ -57,8 +57,32 @@ pub fn decoder(p: &Params) -> Result<Box<dyn PacketDecoder>> {
         Codec::WmaLossless => Box::new(<crate::wmal::Decoder as PacketDecoder>::new(p)?),
         Codec::WavPack => Box::new(<crate::wavpack::packets::Packets as PacketDecoder>::new(p)?),
         Codec::Pcm(_) => Box::new(crate::pcm::Unpacker::new(p)?),
+        Codec::BlurayPcm => Box::new(<BlurayPcm as PacketDecoder>::new(p)?),
         other => bail!("no packet decoder for {}", other.name()),
     })
+}
+
+/// A Blu-ray's PCM in a file by itself.
+struct BlurayPcm {
+    fmt: PcmFormat,
+    unpacker: crate::bluray::lpcm::Unpacker,
+}
+
+impl PacketDecoder for BlurayPcm {
+    fn new(p: &Params) -> Result<Self> {
+        Ok(BlurayPcm { fmt: PcmFormat { rate: p.rate, channels: p.channels, bits: if p.bits == 16 { 16 } else { 24 }, chmap: crate::speakers::order(p.mask, p.channels.into()), spdif: None }, unpacker: Default::default() })
+    }
+    fn format(&self) -> Option<PcmFormat> {
+        Some(self.fmt.clone())
+    }
+    fn decode(&mut self, packet: &[u8], out: &mut Vec<i32>) -> Result<usize> {
+        use crate::bluray::lpcm;
+        let (kind, _, samples) = lpcm::read(packet).context("a damaged packet of PCM")?;
+        ensure!(kind.rate == self.fmt.rate && kind.chmap == self.fmt.chmap && (kind.bits == 16) == (self.fmt.bits == 16), "the PCM's format changes");
+        self.unpacker.unpack(packet, out);
+        Ok(lpcm::frames(&kind, samples))
+    }
+    fn reset(&mut self) {}
 }
 
 /// What all have under the same names.

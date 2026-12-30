@@ -271,6 +271,16 @@ impl Frame {
     }
 }
 
+/// What a frame of ID3v2.4 with this picture holds.
+fn picture_body(p: &Picture) -> Vec<u8> {
+    let mut b = encode(4, None, &[&p.mime.replace("image/jpg", "image/jpeg")]);
+    b.extend([0, p.kind]);
+    b.extend(p.description.replace('\0', " ").as_bytes());
+    b.push(0);
+    b.extend(&p.data);
+    b
+}
+
 /// Up to the zero that ends a text in this encoding, and what follows it.
 fn divide(code: u8, data: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     let (at, wide) = match code {
@@ -627,14 +637,7 @@ impl Tag {
                 (b"TXXX", Some(text)) => encode(4, None, &[&f.described().context("no description")?.0, &text]),
                 (_, Some(text)) if f.is_text() => encode(4, None, &[&text]),
                 (b"APIC", _) if f.short => match f.picture() {
-                    Some(p) => {
-                        let mut b = encode(4, None, &[&p.mime.replace("image/jpg", "image/jpeg")]);
-                        b.extend([0, p.kind]);
-                        b.extend(p.description.as_bytes());
-                        b.push(0);
-                        b.extend(p.data);
-                        b
-                    }
+                    Some(p) => picture_body(&p),
                     None => return Ok(false),
                 },
                 _ => body.to_vec(),
@@ -669,12 +672,15 @@ impl Tag {
 
 /// A new MP3's ID3v2.4 tag with `tags`, which have FFmpeg's names. The text is UTF-8; several values are written as one, joined
 /// by "; ", as FFmpeg reads only the first of them.
-pub(crate) fn new_id3v2(tags: &[(String, String)]) -> Result<Vec<u8>> {
+pub(crate) fn new_id3v2(tags: &[(String, String)], pictures: &[Picture]) -> Result<Vec<u8>> {
     let mut tag = Tag::new(NEWEST);
     for (k, v) in tags {
         // No language, as with a comment.
         let field = if k == "lyrics" { "lyrics-und".into() } else { field_name(k) };
         tag.set(&field, &v.replace('\0', "; "))?;
+    }
+    for p in pictures {
+        tag.frames.push(Frame::new(NEWEST, "APIC", &picture_body(p))?);
     }
     let mut out = Vec::new();
     if !tag.is_empty() {

@@ -191,25 +191,6 @@ fn block(packet: &[u8]) -> Result<(u8, &[u8], bool)> {
     Ok((header[0] & 127, body, header[0] & 128 != 0))
 }
 
-/// The body of a FLAC picture block.
-fn picture(mut b: &[u8]) -> Option<Picture> {
-    let mut take = |n: usize| {
-        let (head, rest) = b.split_at_checked(n)?;
-        b = rest;
-        Some(head)
-    };
-    let mut length = || Some(u32::from_be_bytes(take(4)?.try_into().ok()?) as usize);
-    let kind = length()?.min(255) as u8;
-    let n = length()?;
-    let mime = latin_or_utf8(take(n)?);
-    let n = u32::from_be_bytes(take(4)?.try_into().ok()?) as usize;
-    let description = latin_or_utf8(take(n)?);
-    take(16)?;
-    let n = u32::from_be_bytes(take(4)?.try_into().ok()?) as usize;
-    let data = take(n)?.to_vec();
-    Some(Picture { kind, mime, description, data })
-}
-
 const PICTURES: [&str; 3] = ["METADATA_BLOCK_PICTURE", "COVERART", "COVERARTMIME"];
 
 pub(super) fn info(path: &str, pictures: bool) -> Result<TagInfo> {
@@ -225,7 +206,7 @@ fn read(input: &mut impl Read, pictures: bool) -> Result<TagInfo> {
         }
         let (kind, body, last) = block(packet)?;
         match kind {
-            BLOCK_PICTURE if pictures => art.extend(picture(body)),
+            BLOCK_PICTURE if pictures => art.extend(crate::demux::ogg::picture(body)),
             BLOCK_VORBIS_COMMENT => {
                 ensure!(text.replace(body.to_vec()).is_none(), "duplicate Ogg comments");
                 return Ok(last || !pictures);
@@ -250,7 +231,7 @@ fn read(input: &mut impl Read, pictures: bool) -> Result<TagInfo> {
         match own {
             None => all.push(field),
             // One that can't be made out isn't shown.
-            Some(0) if pictures => art.extend(decoded().and_then(|b| picture(&b))),
+            Some(0) if pictures => art.extend(decoded().and_then(|b| crate::demux::ogg::picture(&b))),
             Some(1) if pictures => art.extend(decoded().map(|data| Picture { kind: 0, mime: String::new(), description: String::new(), data })),
             _ => {}
         }

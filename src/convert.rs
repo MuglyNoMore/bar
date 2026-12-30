@@ -7,6 +7,7 @@
 
 use crate::crew::{self, Crew, Worker};
 use crate::decode::{Decoder, PcmFormat};
+use crate::demux::Picture;
 use crate::flac::encoder::{Config as FlacConfig, Encoder as FlacEncoder};
 use crate::lossy;
 use crate::tags;
@@ -246,7 +247,7 @@ fn scan_outputs(outputs: &[Option<PathBuf>], mode: OutputScan, threads: Option<u
     let mut jobs = Vec::new();
     let mut tracks = Vec::new();
     for (i, found) in probed.into_iter().enumerate() {
-        let Some(found) = found.flatten() else { continue };
+        let Some(found) = found.unwrap_or_else(|| Some(Err(anyhow!("reading the new file crashed")))) else { continue };
         match found.map(|t| t.into_iter().next()) {
             Ok(Some(t)) => {
                 jobs.push(i);
@@ -860,9 +861,10 @@ pub fn stream(t: &Track, start: f64, kind: StreamKind, out: &mut dyn Write) -> R
 }
 
 /// Write the pump's audio to the file `tmp` as FLAC.
-fn encode_flac(dec: &mut Decoder, pump: &mut Pump, quality: usize, fields: &Fields, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
+fn encode_flac(dec: &mut Decoder, pump: &mut Pump, quality: usize, labels: Labels, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
     let file = std::fs::File::create(tmp).with_context(|| format!("create {}", tmp.display()))?;
-    let mut config = flac_config(pump, quality, fields);
+    let mut config = flac_config(pump, quality, labels.fields);
+    config.pictures = labels.pictures.iter().map(for_flac).collect();
     // Room to edit tags in place, as much as the `flac` program leaves.
     config.padding = Some(8192);
     let enc = FlacEncoder::new_seekable(std::io::BufWriter::with_capacity(1 << 20, file), config)?;
@@ -870,18 +872,18 @@ fn encode_flac(dec: &mut Decoder, pump: &mut Pump, quality: usize, fields: &Fiel
 }
 
 /// Write the pump's audio to the file `tmp` as MP3 or AAC, with the tags.
-fn encode_lossy(dec: &mut Decoder, pump: &mut Pump, spec: lossy::Spec, fields: &Fields, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
+fn encode_lossy(dec: &mut Decoder, pump: &mut Pump, spec: lossy::Spec, labels: Labels, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
     // Channels that no mask describes are those that FLAC takes them for. FFmpeg's usual ones for three and four are others, one of them a
     // low-frequency channel, of which AAC keeps next to nothing.
     let mask = match channel_mask(&pump.layout) {
         0 => channel_mask(&crate::speakers::named(&vec![-1; pump.out_ch])),
         mask => mask,
     };
-    let enc = lossy::Encoder::to_file(spec, pump.out_ch, mask, pump.rate, &tags::ffmpeg_pairs(fields), tmp)?;
+    let enc = lossy::Encoder::to_file(spec, pump.out_ch, mask, pump.rate, &tags::ffmpeg_pairs(labels.fields), labels.pictures, tmp)?;
     pump.run_lossy(dec, enc, cancel, progress)
 }
 
-fn encode_wavpack(dec: &mut Decoder, pump: &mut Pump, s: &Settings, fields: &Fields, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
+fn encode_wavpack(dec: &mut Decoder, pump: &mut Pump, s: &Settings, labels: Labels, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
     let file = std::fs::File::create(tmp).with_context(|| format!("create {}", tmp.display()))?;
     let bits = if !pump.float && s.bits.is_none() && dec.is_wavpack_8bit() { 8 } else { pump.bits };
     // One or two channels without speakers (a plain WAV) are mono and stereo, as the `wavpack`
@@ -899,7 +901,7 @@ fn encode_wavpack(dec: &mut Decoder, pump: &mut Pump, s: &Settings, fields: &Fie
     }
     pump.run(dec, &mut |samples| enc.write(samples), cancel, progress)?;
     enc.finish()?;
-    tag_wavpack(fields, tmp)
+    tag_wavpack(labels, tmp)
 }
 
 /// The correction file that goes with a .wv file.
@@ -909,12 +911,83 @@ fn correction(path: &Path) -> PathBuf {
     name.into()
 }
 
-fn tag_wavpack(fields: &Fields, tmp: &Path) -> Result<()> {
-    let tags: Fields = tags::writable_fields(fields).map(|(k, v)| (k.clone(), v.clone())).collect();
+fn tag_wavpack(labels: Labels, tmp: &Path) -> Result<()> {
+    let path = tmp.to_str().context("invalid output path")?;
+    let tags: Fields = tags::writable_fields(labels.fields).map(|(k, v)| (k.clone(), v.clone())).collect();
     if !tags.is_empty() {
-        tags::write_wavpack(tmp.to_str().context("invalid output path")?, &Fields::new(), &tags)?;
+        tags::write_wavpack(path, &Fields::new(), &tags)?;
+    }
+    if !labels.pictures.is_empty() {
+        tags::add_wavpack_pictures(path, labels.pictures)?;
     }
     Ok(())
+}
+
+/// What a new file is told of its music.
+#[derive(Clone, Copy)]
+struct Labels<'a> {
+    fields: &'a Fields,
+    pictures: &'a [Picture],
+}
+
+/// The pictures in a track's file that go along to one of `codec`, and what is to be said of those that don't.
+fn pictures_of(t: &Track, codec: Codec) -> (Vec<Picture>, Option<String>) {
+    /// What a block of FLAC's metadata holds, less what is said of the picture. None larger is a cover.
+    const MOST: usize = (1 << 24) - (1 << 12);
+    if crate::metabase::is_iso(&t.path) || crate::bluray::is_bluray(&t.path) {
+        return Default::default();
+    }
+    let mut all = match tags::pictures(&t.path) {
+        Ok(all) => all,
+        Err(e) => return (Vec::new(), Some(format!("without the pictures: {e:#}"))),
+    };
+    let there = all.len();
+    let mut kinds = HashSet::new();
+    all.retain_mut(|p| {
+        p.mime = crate::demux::names::mime_of(&p.mime, &p.data);
+        // No format has more kinds, and WavPack only one picture of each.
+        if p.kind > 20 {
+            p.kind = 0;
+        }
+        !p.data.is_empty() && p.data.len() + p.description.len() + p.mime.len() <= MOST && (codec != Codec::WavPack || kinds.insert(p.kind))
+    });
+    let left = there - all.len();
+    let note = (left > 0).then(|| format!("without {left} of {there} pictures, which {} can't hold", codec.ext().to_uppercase()));
+    (all, note)
+}
+
+fn for_flac(p: &Picture) -> crate::flac::Picture {
+    let (width, height, depth) = size_of_picture(&p.data).unwrap_or_default();
+    // FLAC has strict rules for the two kinds of icons.
+    let kind = if matches!(p.kind, 1 | 2) { 0 } else { p.kind };
+    let mime = if p.mime.bytes().all(|b| (0x20..0x7f).contains(&b)) { p.mime.clone() } else { String::new() };
+    crate::flac::Picture { picture_type: kind.into(), mime_type: mime, description: p.description.clone(), width, height, depth, colors: 0, data: p.data.clone() }
+}
+
+/// Width, height and bits of a dot in a PNG or JPEG.
+fn size_of_picture(d: &[u8]) -> Option<(u32, u32, u32)> {
+    let be = |at: usize, n: usize| Some(d.get(at..at + n)?.iter().fold(0u32, |all, b| all << 8 | u32::from(*b)));
+    if d.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let samples = match d.get(25)? {
+            // One with a palette, whose colours have eight bits each.
+            3 => return Some((be(16, 4)?, be(20, 4)?, 24)),
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => 1,
+        };
+        return Some((be(16, 4)?, be(20, 4)?, u32::from(*d.get(24)?) * samples));
+    }
+    let mut at = 2;
+    while d.starts_with(&[0xff, 0xd8]) && *d.get(at)? == 0xff {
+        match *d.get(at + 1)? {
+            0xff => at += 1,
+            // The frame's header; three numbers in between are other things.
+            0xc0..=0xcf if !matches!(d[at + 1], 0xc4 | 0xc8 | 0xcc) => return Some((be(at + 7, 2)?, be(at + 5, 2)?, be(at + 4, 1)? * be(at + 9, 1)?)),
+            _ => at += 2 + be(at + 2, 2)? as usize,
+        }
+    }
+    None
 }
 
 /// Whether the settings leave the audio as it is.
@@ -923,7 +996,7 @@ fn unchanged(s: &Settings) -> bool {
 }
 
 /// Write a track's DSD to the file `tmp` as DSD in WavPack. `progress` gets the seconds done.
-fn encode_dsd(dsd: &mut crate::dsdsrc::Dsd, s: &Settings, fields: &Fields, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<()> {
+fn encode_dsd(dsd: &mut crate::dsdsrc::Dsd, s: &Settings, labels: Labels, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<()> {
     let file = std::fs::File::create(tmp).with_context(|| format!("create {}", tmp.display()))?;
     let layout = match dsd.chmap[..] {
         [-1] => vec![2],
@@ -942,13 +1015,20 @@ fn encode_dsd(dsd: &mut crate::dsdsrc::Dsd, s: &Settings, fields: &Fields, tmp: 
         progress(done as f64 / dsd.rate as f64);
     }
     enc.finish()?;
-    tag_wavpack(fields, tmp)
+    tag_wavpack(labels, tmp)
 }
 
 /// What a path is called in the set of those taken: where two that differ only in their letters' case are one file
 /// they have one name here.
 fn as_taken(path: &Path) -> PathBuf {
     if cfg!(windows) { path.to_string_lossy().to_lowercase().into() } else { path.to_owned() }
+}
+
+/// What tells a file from all others, whatever it is called.
+#[cfg(unix)]
+fn file_number(m: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
 }
 
 /// A file that is being written, and perhaps its correction file: both go if they aren't moved into place.
@@ -971,9 +1051,15 @@ impl Drop for Part {
 struct Taken {
     /// Outputs of its tracks so far (`as_taken`): two whose names come out the same must not write one file.
     outputs: std::sync::Mutex<HashSet<PathBuf>>,
+    /// The files it has made (`file_number`): a folder may take two names that differ only in their letters' case for one.
+    #[cfg(unix)]
+    made: std::sync::Mutex<HashSet<(u64, u64)>>,
     /// What its tracks are read from, and the same without links, found when a file is there that would be replaced.
     from: HashSet<String>,
     sources: std::sync::OnceLock<HashSet<PathBuf>>,
+    /// The same as numbers, as a path without links keeps the capitals it was given.
+    #[cfg(unix)]
+    source_numbers: std::sync::OnceLock<HashSet<(u64, u64)>>,
     /// Folders made for its outputs.
     folders: std::sync::Mutex<HashSet<PathBuf>>,
 }
@@ -985,6 +1071,12 @@ impl Taken {
 
     /// Whether a track is read from this file, named without links.
     fn is_source(&self, there: &Path) -> bool {
+        #[cfg(unix)]
+        if std::fs::metadata(there).is_ok_and(|m| {
+            self.source_numbers.get_or_init(|| self.from.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| file_number(&m)).collect()).contains(&file_number(&m))
+        }) {
+            return true;
+        }
         self.sources.get_or_init(|| self.from.iter().filter_map(|p| Path::new(p).canonicalize().ok()).collect()).contains(there)
     }
 
@@ -1060,6 +1152,8 @@ fn convert(t: &Track, s: &Settings, taken: &Taken, cancel: &AtomicBool, progress
     });
     let lost = (!lost.is_empty()).then(|| format!("without the tags that {} can't hold: {}", s.codec.ext().to_uppercase(), lost.join(", ")));
 
+    let (pictures, unpictured) = pictures_of(t, s.codec);
+
     let duration = crew::seconds(t).max(0.001);
     let last = std::cell::Cell::new(None::<Instant>);
     let report = |seconds: f64| {
@@ -1081,6 +1175,10 @@ fn convert(t: &Track, s: &Settings, taken: &Taken, cancel: &AtomicBool, progress
         static PLACING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let placing = PLACING.lock().unwrap_or_else(|e| e.into_inner());
         free()?;
+        #[cfg(unix)]
+        if std::fs::metadata(&out).is_ok_and(|m| taken.made.lock().unwrap().contains(&file_number(&m))) {
+            bail!("{} is another track's output in this conversion too, as this folder doesn't tell capitals from small letters (skipped)", out.display());
+        }
         let replaced = wavpack && out.exists();
         let put = |from: &Path, to: &Path| std::fs::rename(from, to).with_context(|| format!("move into place: {}", to.display()));
         // The correction file first: the other one is good without it, but not the other way round. The old one is kept till both are there.
@@ -1097,6 +1195,10 @@ fn convert(t: &Track, s: &Settings, taken: &Taken, cancel: &AtomicBool, progress
             (None, true) if replaced && !exact => std::fs::remove_file(&to),
             _ => Ok(()),
         };
+        #[cfg(unix)]
+        if let (Ok(()), Ok(m)) = (&done, std::fs::metadata(&out)) {
+            taken.made.lock().unwrap().insert(file_number(&m));
+        }
         drop(placing);
         done?;
         progress(1.0);
@@ -1107,10 +1209,10 @@ fn convert(t: &Track, s: &Settings, taken: &Taken, cancel: &AtomicBool, progress
     if wavpack && unchanged(s) {
         if let Some(mut dsd) = crate::dsdsrc::Dsd::open(t)? {
             taken.make_folder(dir)?;
-            place(encode_dsd(&mut dsd, s, &fields, &tmp, cancel, &report))?;
+            place(encode_dsd(&mut dsd, s, Labels { fields: &fields, pictures: &pictures }, &tmp, cancel, &report))?;
             // What was damaged is told of at the end of it.
             drop(dsd);
-            return Ok((out, ["kept as DSD".to_string()].into_iter().chain(lost).chain(damage()).collect::<Vec<_>>().join("; ")));
+            return Ok((out, ["kept as DSD".to_string()].into_iter().chain(lost).chain(unpictured).chain(damage()).collect::<Vec<_>>().join("; ")));
         }
     }
 
@@ -1159,9 +1261,9 @@ fn convert(t: &Track, s: &Settings, taken: &Taken, cancel: &AtomicBool, progress
     // Again: another conversion that came to its end meanwhile has taken it away if nothing was in it yet.
     taken.make_folder(dir)?;
     let made = match (s.codec, lossy_spec(s.codec, s.quality, pump.out_ch)) {
-        (Codec::Flac, _) => encode_flac(&mut dec, &mut pump, s.quality, &fields, &tmp, cancel, &report),
-        (_, Some(spec)) => encode_lossy(&mut dec, &mut pump, spec, &fields, &tmp, cancel, &report),
-        _ => encode_wavpack(&mut dec, &mut pump, s, &fields, &tmp, cancel, &report),
+        (Codec::Flac, _) => encode_flac(&mut dec, &mut pump, s.quality, Labels { fields: &fields, pictures: &pictures }, &tmp, cancel, &report),
+        (_, Some(spec)) => encode_lossy(&mut dec, &mut pump, spec, Labels { fields: &fields, pictures: &pictures }, &tmp, cancel, &report),
+        _ => encode_wavpack(&mut dec, &mut pump, s, Labels { fields: &fields, pictures: &pictures }, &tmp, cancel, &report),
     };
     place(made)?;
     // As above.
@@ -1169,6 +1271,7 @@ fn convert(t: &Track, s: &Settings, taken: &Taken, cancel: &AtomicBool, progress
     let mut notes = p.notes;
     notes.extend(gain_note);
     notes.extend(lost);
+    notes.extend(unpictured);
     notes.extend(damage());
     if pump.q.clipped > 0 {
         notes.push(format!("{} samples clipped", pump.q.clipped));
@@ -1575,7 +1678,7 @@ mod tests {
         let mut dec = Decoder::open(&source.to_string_lossy(), 0).unwrap();
         let p = plan(&dec.fmt, &made);
         let mut pump = Pump::new(&dec.fmt.clone(), &p, matrix(&[0, 1], &[0, 1])).unwrap();
-        encode_lossy(&mut dec, &mut pump, lossy::Spec::Mp3Vbr(4), &mp3, &from, &AtomicBool::new(false), &|_| {}).unwrap();
+        encode_lossy(&mut dec, &mut pump, lossy::Spec::Mp3Vbr(4), Labels { fields: &mp3, pictures: &[] }, &from, &AtomicBool::new(false), &|_| {}).unwrap();
         assert_eq!(read(&from).get("st\u{fc}ck").map(String::as_str), Some("1"));
         let (out, note) = to(&of(&from, ""), &settings(&dir.join("out"))).unwrap();
         assert!(note.contains("without the tags that FLAC can't hold: st\u{fc}ck"), "{note}");
@@ -1587,6 +1690,44 @@ mod tests {
         let got = read(&to(&part, &settings(&dir.join("out"))).unwrap().0);
         let of_album = ["genre", "album artist", "discnumber", "composer", "title", "replaygain_album_gain"];
         assert_eq!(of_album.map(|k| got.get(k).map_or("", String::as_str)), ["Jazz", "B", "2", "C", "part", "-3.00 dB"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Pictures go along into every kind of file, with their kinds where that has them.
+    #[test]
+    fn pictures_go_along() {
+        let dir = folder("pictures-along");
+        let source = dir.join("a.flac");
+        let mut config = FlacConfig::new(48_000, 2, 16);
+        let picture = |kind: u8, data: &[u8]| Picture { kind, mime: "image/png".into(), description: "some".into(), data: data.to_vec() };
+        let dot = crate::testing::DOT;
+        assert_eq!(size_of_picture(&dot), Some((1, 1, 24)));
+        assert_eq!(size_of_picture(&[0xff, 0xd8, 0xff, 0xe0, 0, 4, 1, 2, 0xff, 0xc0, 0, 17, 8, 2, 1, 3, 4, 3]), Some((772, 513, 24)));
+        let mut other = dot.to_vec();
+        other.push(1);
+        config.pictures = [picture(4, &other), picture(3, &dot), picture(3, &other)].iter().map(for_flac).collect();
+        let mut e = FlacEncoder::new_seekable(std::fs::File::create(&source).unwrap(), config).unwrap();
+        e.write_interleaved_left_justified(&music(48_000, 2, 16)).unwrap();
+        e.finish().unwrap();
+        let whole = Decoder::open(&source.to_string_lossy(), 0).unwrap().next().unwrap().unwrap().data;
+        for (codec, name, want) in [(Codec::Flac, "f", &[4u8, 3, 3][..]), (Codec::WavPack, "w", &[4, 3]), (Codec::Mp3, "m", &[4, 3, 3]), (Codec::Aac, "c", &[3, 0, 0])] {
+            let (out, note) = to(&of(&source, name), &Settings { codec, ..settings(&dir.join("out")) }).unwrap();
+            let there = tags::pictures(&out.to_string_lossy()).unwrap();
+            if codec == Codec::Aac {
+                // Only the first is known to be the front.
+                assert_eq!((there.len(), &there[0].data[..]), (3, &dot[..]));
+            } else {
+                assert_eq!(there.iter().map(|p| p.kind).collect::<Vec<_>>(), want, "{name}");
+                assert_eq!((&there[0].data[..], &there[1].data[..]), (&other[..], &dot[..]));
+            }
+            assert_eq!(note.contains("without 1 of 3 pictures"), codec == Codec::WavPack, "{note}");
+            assert_eq!(tags::embedded_cover(&out.to_string_lossy()).unwrap().unwrap(), (dot.to_vec(), "png"));
+            assert_eq!(tags::read(&out.to_string_lossy()).unwrap().get("title").map(String::as_str), Some(name));
+            // And the sound after them is found.
+            let mut d = Decoder::open(&out.to_string_lossy(), 0).unwrap();
+            let first = d.next().unwrap().unwrap().data;
+            assert!(!matches!(codec, Codec::Flac | Codec::WavPack) || first[..2_000] == whole[..2_000]);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

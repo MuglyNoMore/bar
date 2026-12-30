@@ -184,6 +184,13 @@ fn rows_where(store: &gio::ListStore, is: impl Fn(&Track) -> bool) -> Vec<u32> {
     (0..store.n_items()).filter(|&r| store.item(r).is_some_and(|o| is(&track_of(&o)))).collect()
 }
 
+/// Remove these rows, which are in order: from the end, those that follow each other together, as the list tells of each change by itself.
+fn take_out(store: &gio::ListStore, rows: &[u32]) {
+    for run in rows.chunk_by(|a, b| a + 1 == *b).rev() {
+        store.splice(run[0], run.len() as u32, &[] as &[glib::Object]);
+    }
+}
+
 /// How fast files are read, for the progress label.
 fn pace(at_once: usize, rate: f64) -> String {
     let speed = if rate > 0.0 { format!(" · {rate:.0} files/s") } else { String::new() };
@@ -1052,9 +1059,7 @@ impl Ui {
         let tabs = self.tabs.borrow();
         for tab in tabs.iter() {
             let gone = rows_where(&tab.store, |t| paths.contains(&t.path));
-            for &r in gone.iter().rev() {
-                tab.store.remove(r);
-            }
+            take_out(&tab.store, &gone);
             if !gone.is_empty() && self.plays(tab.id) {
                 self.sync_queue(tab);
             }
@@ -1476,10 +1481,7 @@ impl Ui {
         if let Some(rows) = rows {
             let ids: Vec<i64> = rows.iter().filter_map(|r| tab.store.item(*r)).map(|o| track_of(&o).id).collect();
             let _ = self.db.borrow_mut().remove_tracks(&ids);
-            // From the end, rows that follow each other together: the list tells of each change by itself.
-            for run in rows.chunk_by(|a, b| a + 1 == *b).rev() {
-                tab.store.splice(run[0], run.len() as u32, &[] as &[glib::Object]);
-            }
+            take_out(&tab.store, &rows);
         } else {
             let _ = self.db.borrow().clear_playlist(tab.id);
             tab.store.remove_all();

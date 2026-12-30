@@ -173,7 +173,7 @@ mod tests {
             ("title", "Näste"), ("artist", "A; B"), ("album_artist", "C"), ("track", "A1/12"), ("disc", "1/2"), ("date", "1999-01-02"), ("genre", "Jazz"), ("comment", "F\nG"), ("lyrics", "la"), ("lyrics-eng", "lo"),
             ("compilation", "1"), ("replaygain_track_gain", "-7.10 dB"), ("mood", "blue"),
         ].map(|(k, v)| (k.to_string(), v.to_string()));
-        let ours = id3::new_id3v2(&pairs).unwrap();
+        let ours = id3::new_id3v2(&pairs, &[]).unwrap();
         let mut file = std::io::Cursor::new([&ours[..], &[0; 1024]].concat());
         let tag = lofty::mpeg::MpegFile::read_from(&mut file, ParseOptions::new().read_properties(false)).unwrap().remove_id3v2().unwrap();
         let mut theirs = Vec::new();
@@ -340,7 +340,7 @@ mod tests {
         for (name, spec) in [("a.mp3", Spec::Mp3Vbr(4)), ("a.m4a", Spec::Aac(128))] {
             let file = dir.join(name);
             let path = file.to_str().unwrap();
-            let mut enc = Encoder::to_file(spec, 2, 3, 44100, &[("title".into(), "Old".into())], &file).unwrap();
+            let mut enc = Encoder::to_file(spec, 2, 3, 44100, &[("title".into(), "Old".into())], &[], &file).unwrap();
             let samples: Vec<i32> = (0..44100).map(|i: i32| i.wrapping_mul(1234567)).collect();
             enc.write(&samples).unwrap();
             enc.finish().unwrap();

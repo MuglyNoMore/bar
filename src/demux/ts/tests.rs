@@ -470,6 +470,56 @@ fn contents_without_tables() {
     }
 }
 
+/// TrueHD is known by itself too, with the AC-3 under its PID and without.
+#[test]
+fn truehd_without_tables() {
+    let truehd = units(Codec::TrueHd, "untold.thd", 6, &["-c:a", "truehd"]);
+    let ac3 = units(Codec::Ac3, "beside.ac3", 6, &["-c:a", "ac3"]);
+    for beside in [true, false] {
+        let mut m = Maker::new(FORMS[1], 1);
+        let mut next = ac3.iter().enumerate().filter(|_| beside).peekable();
+        for (i, u) in truehd.chunks(20).enumerate() {
+            while let Some((n, a)) = next.next_if(|(n, _)| n * 2880 <= i * 1500) {
+                m.pes(0x1100, Some(0x76), Some(n as i64 * 2880), true, a);
+            }
+            m.pes(0x1100, Some(0x72), Some(i as i64 * 1500), true, &u.concat());
+        }
+        let mut ts = m.ts();
+        let codecs: Vec<_> = ts.info.streams.iter().map(|s| s.params.codec.unwrap()).collect();
+        assert_eq!(codecs, if beside { &[Codec::TrueHd, Codec::Ac3][..] } else { &[Codec::TrueHd] });
+        ts.choose(0x1100, false).unwrap();
+        assert!(ours(&mut ts).iter().map(|p| &p.data).eq(&truehd));
+    }
+}
+
+/// A Blu-ray's PCM in a loose clip plays, from any place.
+#[test]
+fn a_clip_with_pcm_plays() {
+    // The layout, its channels, and how it is stored.
+    for (kind, channels, bits, size) in [(0x31u8, 2, 1u8, 2 * 2 * 240), (0x91, 6, 3, 6 * 3 * 240), (0x11, 1, 3, 2 * 3 * 240)] {
+        let mut m = Maker::new(FORMS[1], 1);
+        m.tables(&[(0x1102, 0x80, &[])]);
+        let packets: Vec<_> = (0..300).map(|i| pcm(kind, bits, size, i as u8)).collect();
+        packets.iter().enumerate().for_each(|(i, p)| m.pes(0x1102, None, Some(9000 + i as i64 * 450), true, p));
+        let (mut unpacker, mut want) = (crate::bluray::lpcm::Unpacker::default(), Vec::new());
+        packets.iter().for_each(|p| assert!(unpacker.unpack(p, &mut want).is_some()));
+        let path = m.write(&format!("loose-{kind}.m2ts"));
+        let mut d = crate::decode::Decoder::open(&path, 0).unwrap();
+        assert_eq!((d.codec.as_str(), d.fmt.rate, d.fmt.channels, d.fmt.bits), ("pcm_bluray", 48_000, channels, if bits == 1 { 16 } else { 24 }));
+        for at in [0, 100, 240 * 150 + 7, 240 * 299] {
+            if at > 0 {
+                d.seek(at as f64 / 48_000.0).unwrap();
+            }
+            let mut got = Vec::new();
+            while let Some(b) = d.next().unwrap() {
+                got.extend_from_slice(&b.data);
+            }
+            assert!(got == want[at * usize::from(channels)..], "{kind:x} from {at}: {} of {}", got.len(), want.len());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 /// A programme that has no table doesn't make it read on for one.
 #[test]
 fn a_programme_without_a_table() {

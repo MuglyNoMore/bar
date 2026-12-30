@@ -174,7 +174,7 @@ fn noise(a: &[i32], b: &[i32]) -> f64 {
 }
 
 /// Opened, played whole, then from a place in the middle, with the codec's lead.
-fn whole_and_sought(name: &str, p: &Params, packets: &[Packet], first: i64, length: Option<i64>, want: &[i32]) {
+fn whole_and_sought(name: &str, p: &Params, packets: &[Packet], first: i64, length: Option<i64>, want: &[i32]) -> f64 {
     let ours = decode(p.clone(), packets, first, length);
     let frames = packets[0].frames;
     let n = p.channels as usize;
@@ -194,9 +194,10 @@ fn whole_and_sought(name: &str, p: &Params, packets: &[Packet], first: i64, leng
         let cut = (target - from).max(0) as usize * n;
         println!("  {lead} packets before: begins at {} from there, apart {:?}, noise {:.0} dB", from - target, apart(&out[cut..], &want[(target.max(from) as usize) * n..]), noise(&out[cut..], &want[(target.max(from) as usize) * n..]));
     }
+    noise(&ours, want)
 }
 
-/// How the times do for codecs in containers. Prints figures.
+/// How the times do for codecs in containers. Prints figures, too.
 #[test]
 fn others_by_their_times() {
     let path = made("l.m4a", &["-b:a", "160k"]);
@@ -221,7 +222,8 @@ fn others_by_their_times() {
     let w = &file[find(&file, &[0x61, 1, 2, 0, 0x44, 0xac, 0, 0])..][..28];
     let p = Params { codec: Some(Codec::Wma2), rate: 44_100, channels: 2, bits: w[14], bit_rate: 128_000, block: u16::from_le_bytes([w[12], w[13]]).into(), tag: 0x161, extra: w[18..28].to_vec(), ..Default::default() };
     println!("wma: {:?}, times {:?}", p, &packets(&path)[..4]);
-    whole_and_sought("wma2", &p, &taken(&path, 2048), -4096, None, &floats(&path, 0));
+    let off = whole_and_sought("wma2", &p, &taken(&path, 2048), -4096, None, &floats(&path, 0));
+    assert!(off < -80.0, "wma2: {off} dB");
     std::fs::remove_file(path).unwrap();
 
     let path = made("q.mka", &["-c:a", "vorbis", "-strict", "-2", "-b:a", "128k"]);
@@ -231,19 +233,23 @@ fn others_by_their_times() {
     let size = file[at..at + wide].iter().fold(0, |v, b| v << 8 | usize::from(*b)) & ((1 << (7 * wide)) - 1);
     let p = Params { codec: Some(Codec::Vorbis), rate: 44_100, channels: 2, extra: file[at + wide..][..size].to_vec(), ..Default::default() };
     println!("vorbis: times {:?}", &packets(&path)[..4]);
-    whole_and_sought("vorbis", &p, &taken(&path, 1024), -1024, None, &floats(&path, 0));
+    let off = whole_and_sought("vorbis", &p, &taken(&path, 1024), -1024, None, &floats(&path, 0));
+    assert_eq!(off, f64::NEG_INFINITY, "vorbis");
     std::fs::remove_file(path).unwrap();
 
     let path = made("o.mp3", &["-b:a", "128k"]);
     let mut all = taken(&path, 1152);
     if all[0].data.windows(4).any(|w| w == b"Info") { all.remove(0); }
     let p = Params { codec: Some(Codec::Mp3), rate: 44_100, channels: 2, ..Default::default() };
-    whole_and_sought("mp3", &p, &all, -1105, Some(220_500), &floats(&path, 0));
+    let off = whole_and_sought("mp3", &p, &all, -1105, Some(220_500), &floats(&path, 0));
+    assert_eq!(off, f64::NEG_INFINITY, "mp3");
     std::fs::remove_file(path).unwrap();
 
     let path = made("p.ac3", &["-ar", "48000", "-b:a", "192k"]);
     let p = Params { codec: Some(Codec::Ac3), rate: 48_000, channels: 2, ..Default::default() };
-    whole_and_sought("ac3", &p, &taken(&path, 1536), 0, None, &floats(&path, 0));
+    let off = whole_and_sought("ac3", &p, &taken(&path, 1536), 0, None, &floats(&path, 0));
+    // Its dither is random.
+    assert!(off < -40.0, "ac3: {off} dB");
     std::fs::remove_file(path).unwrap();
 }
 

@@ -14,6 +14,7 @@ pub struct Writer<W> {
     config: Vec<u8>,
     encoder: String,
     tags: Vec<(String, String)>,
+    pictures: Vec<crate::demux::Picture>,
     /// Where `mdat` begins, with an empty atom of 8 bytes in front, for a length of 64 bits.
     media: u64,
     at: u64,
@@ -58,7 +59,7 @@ impl<W: Out> Writer<W> {
         atom(&mut head, b"mdat", |_| {});
         to.write_all(&head)?;
         Ok(Writer {
-            to, rate: b.rate, channels: b.channels, frame: b.frame, priming: b.priming, config: b.config.to_vec(), encoder: b.encoder.into(), tags: b.tags.to_vec(),
+            to, rate: b.rate, channels: b.channels, frame: b.frame, priming: b.priming, config: b.config.to_vec(), encoder: b.encoder.into(), tags: b.tags.to_vec(), pictures: b.pictures.to_vec(),
             media, at: start + head.len() as u64, sizes: Vec::new(), each: (b.rate / 2 / b.frame).max(1) as usize, chunks: Vec::new(),
         })
     }
@@ -102,7 +103,7 @@ impl<W: Out> Writer<W> {
         let heard = samples.min(all.saturating_sub(self.priming.into()));
         let padding = all.saturating_sub(u64::from(self.priming) + heard);
         let smpb = format!(" 00000000 {:08X} {padding:08X} {heard:016X}{}", self.priming, " 00000000".repeat(8));
-        let ilst = crate::tags::new_ilst(&self.tags, &self.encoder, &smpb)?;
+        let ilst = crate::tags::new_ilst(&self.tags, &self.pictures, &self.encoder, &smpb)?;
         // Times have 64 bits where 32 are too few: after half a day.
         let wide = all > u32::MAX.into();
         let version = u32::from(wide) << 24;

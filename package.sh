@@ -19,6 +19,7 @@ install -m 644 COPYING.truehd "$out/COPYING.truehd"
 install -m 644 COPYING.DTS "$out/COPYING.DTS"
 install -m 644 COPYING.soxr "$out/COPYING.soxr"
 install -m 644 COPYING.alac "$out/COPYING.alac"
+install -m 644 COPYING.DST "$out/COPYING.DST"
 [ -z "$apk" ] || install -m 644 "$apk" "$out/barfoo-remote.apk"
 
 # The libraries that tie it to a system, from the program itself.

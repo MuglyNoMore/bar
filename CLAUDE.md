@@ -388,6 +388,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 - Everything else is decoded on the one thread.
 - The helpers of `spread` stay for ten seconds and wait for more work, as starting a thread takes a tenth of a millisecond. A panic in one comes out of `spread`.
 - The next track's tags are read with its opening (`Ahead::tags`), only when ReplayGain applies: never read files on the playback thread.
+- ReplayGain turns floats down where they are made (`Stream::open_with`, `Ahead::turned`), before they become whole numbers: lossy sound may go above full scale, and would else be clipped although it is turned down.
 - A resampler begins `LEAD` (0.05 s) before a range, at a time that is a whole frame in both rates. So tracks of one file join, in playback and in the converter. Separate files still have a resampler each.
 - What comes before that place is passed over by its time (`not_for_resampler`). DVD-Audio's PCM packets have none, so theirs is counted on.
 - A stream may change its rate or channels: [src/fit.rs](src/fit.rs) brings what follows to the track's format.
@@ -411,6 +412,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
   definition.
 - Time it only in builds with the usual LTO: in others the mixer is more than ten times slower.
 - An existing output is looked for again just before the new file takes its place, and that one is on the disk first. Part files have the process id in their names.
+- Pictures in a track's file go along (`pictures_of`), but not from disc images, nor to phones. WavPack holds one of each kind, FLAC none above 16 MB.
 - `titlefmt::sanitize` puts `_` before names that are devices on Windows.
 
 ## Library ([src/scan.rs](src/scan.rs), [src/sort.rs](src/sort.rs), [src/m3u.rs](src/m3u.rs))
@@ -424,7 +426,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 | Part | Rust, all processors | x86-64 | ARM |
 |---|---|---|---|
 | MD5 | Hashing put off, so that it can go with other work (`md5::Deferred`) | Assembly | Assembly |
-| MD5 together with | | Autocorrelation, fixed predictors' estimate and residual | Autocorrelation on large cores, up to 9 lags |
+| MD5 together with | | Autocorrelation, fixed predictors' estimate and residual, partition sums | Autocorrelation on large cores, up to 9 lags |
 | `barfoo verify` | Eight files open at once | Hashed together, AVX2 or AVX-512VL | One by one |
 | Autocorrelation and predictors | Pairs of channels | Left, right, mid and side together, AVX2; on Intel's processors with FMA for most numbers of lags | Two and two, NEON |
 | Residuals and partition sums | Input's range checked in one pass | AVX2, sums made with 16-bit residuals; AVX-512 VNNI for 24-bit | NEON |
@@ -632,6 +634,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 - **Monkey's Audio** ([src/ape.rs](src/ape.rs)): after FFmpeg's apedec.c and ape.c, whose source may be followed here; never Monkey's Audio's own. Versions 3.80 to 3.99x.
   - Eight frames at once ([lanes.rs](src/ape/lanes.rs)) from version 3.99 on. One alone has code of its own ([one.rs](src/ape/one.rs)), where `alone` keeps the compiler from putting single numbers into vectors, which costs a lot.
   - Files of more than two channels and versions beyond 3.99 are only taken when the first frame's checksum is right. Some 24-bit files need the last predictor in 64 bits: only the checksum tells (`wide`).
+  - What the lanes got wrong is done again one by one, so a fault there only costs time and no other test shows it: `eight_really_go_together` does.
   - No gain, don't add: both channels' filters by turns in lanes; Newton's method in place of the lanes' divisions. Not tried: lanes for versions before 3.99.
 - **TAK** ([src/tak.rs](src/tak.rs)): after FFmpeg's takdec.c. Up to six channels. A frame whose format isn't the file's is silence.
 - **WMA Lossless** ([src/wmal.rs](src/wmal.rs)): after FFmpeg's wmalosslessdec.c, but as Windows' decoder where the two differ. Frames run across packets: a packet's sound comes when the next one is there (`behind`, `finish`). After
@@ -678,7 +681,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
   so silence before, between and after frames is part of the track.
 - **ASF** ([asf.rs](src/demux/asf.rs)): times are rounded to milliseconds and belong to a frame that the decoder drops or has only a part of. `Clock` has the rules, measured on files from Windows' encoder.
 - **MPEG transport streams** ([ts.rs](src/demux/ts.rs)) are for files; Blu-rays have a reader of their own. What the first PES packet holds counts, not the tables. Where these are
-  missing or list no sound, `guess` finds MPEG audio, ADTS, AC-3 and DTS by their frames. TrueHD and its AC-3 core share a PID, told apart by the PES header's
+  missing or list no sound, `guess` finds MPEG audio, ADTS, AC-3, DTS and TrueHD by their frames. TrueHD and its AC-3 core share a PID, told apart by the PES header's
   extension (72 and 76).
 - Not supported: free-format MPEG audio, ADIF, AAC in LATM or LOAS, several DTS presentations, TrueHD in bursts, encrypted ASF and TTA, Monkey's Audio before 3.80, Musepack before version 7,
   Opus in transport streams, FLAC, Speex and Vorbis in WAV, OGM's sound in Ogg, LZO and bzip2 in Matroska, MPEG-4 ALS, MP3-on-MP4.
@@ -778,7 +781,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 - [src/output_windows.rs](src/output_windows.rs) stands in for [src/output.rs](src/output.rs): change their interface together. `Out::Hdmi` is WASAPI
   exclusive mode, `Out::PipeWire` shared mode.
 - A device for which nothing comes is stopped before it runs dry (`hold`), as in exclusive mode it may repeat its last buffer. One that goes away is opened again, and playing goes on from what was heard last
-  (`reopen`). Neither was tried on a real device.
+  (`reopen`). Shared mode follows the default device in the same way (`left_behind`). None of this was tried on a real device.
 - `a_device_plays_pauses_and_empties` needs an output that is on: run it with `--ignored`.
 - `windows\setup-deps.ps1` once, then `windows\build.ps1` (`test` runs the tests, `-DaemonOnly` leaves GTK out), `windows\package.ps1`.
   `windows\build-native.ps1` takes the same arguments and builds for this processor alone, into `target\native`.

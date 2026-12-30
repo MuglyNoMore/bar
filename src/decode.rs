@@ -87,6 +87,8 @@ pub struct Resampler {
     ch: usize,
     /// Linear gain (1.0 except for the optional DSD level adjustment).
     gain: f64,
+    /// How many times as loud floating-point input is made, while there is room above full scale.
+    before: f64,
     /// TPDF dither for the 24-bit output (PCM rate reduction only).
     dither: Option<Box<Dither>>,
     /// All 32 bits are kept, not 24, for the converter to reduce with dither at the end.
@@ -101,7 +103,7 @@ impl Resampler {
             Sample::F64 | Sample::I64 => Engine::Double(crate::soxr::Stream::double(ch, rate, out_rate, precision)?),
             _ => Engine::Float(crate::soxr::Stream::float(ch, rate, out_rate, precision)?),
         };
-        Ok(Self { engine, buffered_pcm: false, format: fmt, ch, gain, dither: dither.then(|| Box::new(Dither::new())), whole: false })
+        Ok(Self { engine, buffered_pcm: false, format: fmt, ch, gain, before: 1.0, dither: dither.then(|| Box::new(Dither::new())), whole: false })
     }
 
     pub(crate) fn pcm(channels: u16, rate: u32, out_rate: u32, dither: bool, precision: u8) -> Result<Self> {
@@ -158,6 +160,30 @@ impl Resampler {
     /// `input`: `n` frames in the format given at construction, one plane if they are packed; none at the end.
     unsafe fn run_planes(&mut self, input: *const *const u8, n: usize) -> Result<Vec<i32>> {
         if n == 0 && !input.is_null() { return Ok(Vec::new()); }
+        let ch = self.ch;
+        let (sample, planar) = self.format;
+        if self.before != 1.0 && !input.is_null() {
+            let planes = std::slice::from_raw_parts(input, if planar { ch } else { 1 });
+            let each = if planar { n } else { n * ch };
+            // SAFETY: as above: so many samples of that kind in each plane, wherever they lie.
+            let (gain, pointers) = (self.before, |all: &[*const u8]| all.as_ptr());
+            match sample {
+                Sample::F32 => {
+                    let louder: Vec<Vec<f32>> = planes.iter().map(|p| (0..each).map(|i| p.cast::<f32>().add(i).read_unaligned() * gain as f32).collect()).collect();
+                    return self.run_as_they_are(pointers(&louder.iter().map(|p| p.as_ptr().cast()).collect::<Vec<_>>()), n);
+                }
+                Sample::F64 => {
+                    let louder: Vec<Vec<f64>> = planes.iter().map(|p| (0..each).map(|i| p.cast::<f64>().add(i).read_unaligned() * gain).collect()).collect();
+                    return self.run_as_they_are(pointers(&louder.iter().map(|p| p.as_ptr().cast()).collect::<Vec<_>>()), n);
+                }
+                _ => {}
+            }
+        }
+        self.run_as_they_are(input, n)
+    }
+
+    /// `run_planes`, without `before`.
+    unsafe fn run_as_they_are(&mut self, input: *const *const u8, n: usize) -> Result<Vec<i32>> {
         let ch = self.ch;
         // SAFETY: as above.
         unsafe fn samples<'a, T>(p: *const *const u8, ch: usize, planar: bool) -> Input<'a, T> {
@@ -601,25 +627,43 @@ impl Decoder {
         let pcm = crate::config::Resampling { rate: u32::MAX, keep_lower: true, precision };
         let output = Output { pcm, gain, ..Default::default() };
         let mut d = Self::open_from(path, subtrack, None, Some(output), true, crate::pcm::Reader::playback(path), None)?;
-        let floats = match &d.src {
+        if let Some(gain) = gain {
+            d.floats_by(gain);
+        }
+        Ok(d)
+    }
+
+    /// Makes floating-point PCM, which barfoo decodes itself, `gain` times as loud from its beginning on.
+    fn floats_by(&mut self, gain: f64) {
+        let floats = match &self.src {
             Source::Pcm(p) => p.float_bits().is_some(),
             Source::WavPack(w) => w.is_float,
             Source::Packets(p) => p.float_bits().is_some(),
             _ => false,
         };
-        if let Some(gain) = gain.filter(|_| floats && d.resampler.is_none()) {
-            // What was decoded already is made again.
-            d.gain = gain;
-            if d.seek_inner(0.0).is_err() {
-                d.gain = 1.0;
+        if !floats {
+            return;
+        }
+        let mut set = |gain| match &mut self.resampler {
+            Some(r) => r.before = gain,
+            None => self.gain = gain,
+        };
+        set(gain);
+        // What was decoded already is made again.
+        if self.seek_inner(0.0).is_err() {
+            match &mut self.resampler {
+                Some(r) => r.before = 1.0,
+                None => self.gain = 1.0,
             }
         }
-        Ok(d)
     }
 
-    /// Was the gain that `open_for_conversion` got applied?
+    /// Was the gain that it was opened with applied?
     pub fn has_gain(&self) -> bool {
-        self.gain != 1.0 || self.av.as_ref().is_some_and(|a| a.gain != 1.0)
+        self.gain != 1.0
+            || self.av.as_ref().is_some_and(|a| a.gain != 1.0)
+            || self.resampler.as_ref().is_some_and(|r| r.before != 1.0)
+            || matches!(&self.src, Source::Bluray(b) if b.gain != 1.0)
     }
 
     /// Like `open`, for DSD: resampled only once, from the rate of the DSD filter (352.8 kHz for DSD64) to
@@ -652,6 +696,7 @@ impl Decoder {
     /// The file may already be open from checking whether the sink takes its bitstream.
     fn open_from(path: &str, subtrack: u32, max_rate: Option<u32>, output: Option<Output>, unwrap_dts: bool,
                  pcm: Option<crate::pcm::Reader>, input: Option<crate::demux::Input>) -> Result<Self> {
+        let gain = output.and_then(|o| o.gain);
         // A WAV that holds DTS is one of these too, where that isn't to be decoded. Else it is taken apart.
         let pcm = pcm.or_else(|| if unwrap_dts { None } else { crate::pcm::Reader::with_dts(path) });
         let decoder = match pcm {
@@ -659,11 +704,11 @@ impl Decoder {
             None => Self::open_plain(path, subtrack, max_rate, output, input),
         };
         decoder
-            .and_then(|d| Self::check_dts(d, path, subtrack, unwrap_dts))
+            .and_then(|d| Self::check_dts(d, path, subtrack, unwrap_dts, gain))
             .inspect_err(|e| crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}")))
     }
 
-    fn check_dts(mut d: Self, path: &str, subtrack: u32, unwrap_dts: bool) -> Result<Self> {
+    fn check_dts(mut d: Self, path: &str, subtrack: u32, unwrap_dts: bool, gain: Option<f64>) -> Result<Self> {
         let candidate = matches!(d.src, Source::Packets(_) | Source::Pcm(_) | Source::Flac(_) | Source::WavPack(_))
             && d.resampler.is_none()
             && d.fmt.bits == 16
@@ -750,6 +795,9 @@ impl Decoder {
             dts.patience = usize::MAX;
         }
         w.fmt = w.av.as_ref().and_then(|a| a.format()).context("no DTS")?.0;
+        if let Some(av) = &mut w.av {
+            av.gain = gain.unwrap_or(1.0);
+        }
         let first = w.produce()?;
         w.pending.push_back(first);
         Ok(w)
@@ -863,7 +911,7 @@ impl Decoder {
             d.dvd_chapter(from, from + len)?;
             return Ok(d);
         } else if kind == Some(dvd::Kind::Bluray) {
-            let (disc, song) = crate::bdsrc::open(path, subtrack)?;
+            let (disc, song) = crate::bdsrc::open(path, subtrack, output.gain.unwrap_or(1.0))?;
             return Self::open_song(path, subtrack, max_rate, disc, song, output.pcm);
         } else if is_iso(path) {
             let disc = dvda::open_disc(path)?;
@@ -940,10 +988,9 @@ impl Decoder {
         let input = match codec {
             Codec::Flac => return native(Source::Flac(Flac::demuxed(input)?)),
             Codec::Mlp | Codec::TrueHd => return native(Source::Mlp(Box::new(crate::mlpsrc::Mlp::file(input)?))),
-            Codec::Alac | Codec::Tta | Codec::Ape | Codec::Tak | Codec::WmaLossless | Codec::WavPack | Codec::Pcm(_) => {
+            Codec::Alac | Codec::Tta | Codec::Ape | Codec::Tak | Codec::WmaLossless | Codec::WavPack | Codec::Pcm(_) | Codec::BlurayPcm => {
                 return Self::open_native_with(path, subtrack, max_rate, Source::Packets(Box::new(Packets::open(input)?)), output.pcm);
             }
-            Codec::BlurayPcm => bail!("{} can't be played from this kind of file", codec.name()),
             Codec::Dts if params.dts == demux::Dts::Lossless => match crate::dtssrc::Dts::file(input)? {
                 Ok(dts) => return native(Source::Dts(Box::new(dts))),
                 Err(input) => input,
@@ -977,7 +1024,9 @@ impl Decoder {
         // Floating-point samples stay as they are until after the filter.
         let rate = if float { output.pcm.output_rate(rate) } else { rate };
         if rate != own {
-            self.resampler = Some(Resampler::new((sample, planar), self.fmt.channels, own, rate, 1.0, true, output.pcm.precision)?);
+            let mut r = Resampler::new((sample, planar), self.fmt.channels, own, rate, 1.0, true, output.pcm.precision)?;
+            r.before = output.gain.filter(|_| float).unwrap_or(1.0);
+            self.resampler = Some(r);
             self.source_rate = own;
             // Resampled audio is 24-bit, whatever the source was.
             (self.fmt.rate, self.fmt.bits) = (rate, 24);
@@ -1532,6 +1581,9 @@ impl Decoder {
         let there = match &self.src {
             Source::DsdFile { reader, .. } => Some(reader.duration()),
             Source::Pcm(p) => Some(p.duration()),
+            // One that was cut off ends with the last frame that is there.
+            Source::Flac(f) if f.is_file() => at_most(f.duration(), f.ends(&self.diag.path), f.fmt.rate),
+            Source::WavPack(w) => at_most(w.duration(), w.ends(&self.diag.path), w.fmt.rate),
             _ if self.range_len.is_some() => None,
             Source::File(input) => input.sure_length().or_else(count),
             Source::Packets(p) => p.sure_length().or_else(count),
@@ -1681,7 +1733,13 @@ impl Decoder {
         let before = (self.remain, self.trim_to, self.skip, self.pos, self.resync, self.feed);
         let done = self.go_to(rel);
         if done.is_err() {
-            // It goes on from where it was.
+            // It goes on from where it was. A disc's reader finds a place by reading here and there, so it has to go back.
+            if matches!(self.src, Source::DvdPcm(_) | Source::Dvdv(_) | Source::Mlp(_)) {
+                // There it cuts what lies before that place, or before the one that it was still on its way to.
+                if self.go_to(before.1.unwrap_or(before.3) - self.range_start).is_ok() {
+                    return done;
+                }
+            }
             (self.remain, self.trim_to, self.skip, self.pos, self.resync, self.feed) = before;
         }
         done
@@ -1838,6 +1896,15 @@ impl Drop for Decoder {
     }
 }
 
+/// A length in seconds, or that of so many samples where they are fewer.
+fn at_most(secs: Option<f64>, samples: Option<u64>, rate: u32) -> Option<f64> {
+    let there = samples.map(|n| n as f64 / f64::from(rate.max(1)));
+    match (secs, there) {
+        (Some(secs), Some(there)) => Some(secs.min(there)),
+        _ => secs.or(there),
+    }
+}
+
 /// A native decoder's floats: IEEE samples as they lie in memory.
 fn bytes_of(samples: &[i32]) -> &[u8] {
     // SAFETY: each i32 is four bytes.
@@ -1867,9 +1934,16 @@ pub enum Stream {
 
 impl Stream {
     /// `sink` lists the compressed formats the output accepts (empty = always decode).
+    #[cfg(test)]
     pub fn open(track: &Track, sink: &[String]) -> Result<Self> {
+        Self::open_with(track, sink, None)
+    }
+
+    /// The same. With a `gain` lossy and floating-point sound is so many times as loud while there is room above full scale, if
+    /// `has_gain` says so.
+    pub fn open_with(track: &Track, sink: &[String], gain: Option<f64>) -> Result<Self> {
         let settings = crate::config::settings();
-        Self::open_local(track, sink, Output { pcm: settings.resampling, dsd_rate: settings.dsd_rate, whole: false, gain: None })
+        Self::open_local(track, sink, Output { pcm: settings.resampling, dsd_rate: settings.dsd_rate, whole: false, gain })
     }
 
     fn open_local(track: &Track, sink: &[String], output: Output) -> Result<Self> {
@@ -1897,6 +1971,9 @@ impl Stream {
         // A sink that decodes DTS gets DTS-CD rips as untouched PCM and unwraps them itself.
         let sink_does_dts = sink.iter().any(|c| c == "dts");
         let mut d = Decoder::open_from(path, subtrack, None, Some(output), !sink_does_dts, pcm, input)?;
+        if let Some(gain) = output.gain {
+            d.floats_by(gain);
+        }
         d.resample_pcm(output.pcm)?;
         d.set_range(track.start, track.end)?;
         Ok(Stream::Pcm(d))
@@ -1912,6 +1989,10 @@ impl Stream {
             Stream::Pcm(d) => &d.codec,
             Stream::Spdif(s) => &s.codec,
         }
+    }
+    /// See `Decoder::has_gain`.
+    pub fn has_gain(&self) -> bool {
+        matches!(self, Stream::Pcm(d) if d.has_gain())
     }
     /// See `Decoder::raw_dts`.
     pub fn raw_dts(&self) -> bool {
@@ -2603,6 +2684,45 @@ mod tests {
         let pcm = convert(Sample::I64, input.as_ptr().cast());
         assert_eq!(pcm.len(), 4096);
         assert_eq!(pcm, convert(Sample::F64, normalised.as_ptr().cast()));
+    }
+
+    /// Playback turns sound down while there is room above full scale, with a resampler and without. `Ahead` says that it was done.
+    #[test]
+    fn turned_down_with_room_above_full_scale() {
+        // A slow sine wave of one and a half times full scale, as floating point.
+        let size = |n: u32| n.to_le_bytes();
+        let fmt = [3, 0, 2, 0, 0x80, 0xbb, 0, 0, 0, 0xdc, 5, 0, 8, 0, 32, 0];
+        let mut data = [&b"RIFF"[..], &size(36 + 48_000 * 8), b"WAVEfmt ", &size(16), &fmt, b"data", &size(48_000 * 8)].concat();
+        let wave = |i: usize| (i as f32 * 0.005).sin() * 1.5;
+        data.extend((0..48_000).flat_map(|i| [wave(i).to_le_bytes(), wave(i).to_le_bytes()].concat()));
+        let f = crate::testing::Temp::new("above.wav", &data);
+        let track = Track { path: f.path().into(), ..Default::default() };
+        for rate in [0, 44_100] {
+            let pcm = crate::config::Resampling { rate, keep_lower: false, ..Default::default() };
+            let read = |gain| {
+                let mut s = Stream::open_local(&track, &[], Output { pcm, gain, ..Default::default() }).unwrap();
+                assert_eq!(s.has_gain(), gain.is_some());
+                let mut all = Vec::new();
+                while let Some(c) = s.next().unwrap() {
+                    all.extend(c.data);
+                }
+                all
+            };
+            let (whole, half) = (read(None), read(Some(0.5)));
+            assert_eq!(whole.len(), half.len());
+            let top = half.iter().map(|v| f64::from(*v) / 2147483648.0).fold(0.0, f64::max);
+            assert!((top - 0.75).abs() < 0.001, "{top} at {rate}");
+            assert!(whole.iter().zip(&half).filter(|(w, _)| w.unsigned_abs() < 1 << 30).all(|(w, h)| (w / 2).abs_diff(*h) < 4096));
+        }
+        let ahead = |path: &str, gain: f64| {
+            let mut opening = crate::ahead::Ahead::begin(&std::sync::Arc::new(Track { path: path.into(), ..Default::default() }), &[], Some(move |_: &_| gain)).unwrap();
+            opening.within(std::time::Duration::from_secs(60)).unwrap().unwrap().turned
+        };
+        assert_eq!([ahead(f.path(), 0.5), ahead(f.path(), 2.0)], [0.5, 1.0]);
+        // What has no room above full scale is the engine's to turn down.
+        let flac = crate::testing::Temp(crate::testing::path("within.flac"));
+        crate::testing::flac(flac.path(), &[1 << 20; 9_000], 48_000, 2, 24);
+        assert_eq!(ahead(flac.path(), 0.5), 1.0);
     }
 
     /// A file's packets are counted once, until it changes. Only a file over 1 MB needs it.

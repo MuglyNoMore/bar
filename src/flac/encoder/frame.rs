@@ -130,11 +130,11 @@ pub const PARTITIONS: usize = 64;
 
 /// `(signal, blocksize, bps, predictors, max_partition_order, wrap, sums)`: for each predictor the sums of the magnitudes of its
 /// residual in the partitions of the largest order, as [`precompute_partition_info_sums`] makes them; modulo 2^32 if `wrap`. `signal` is
-/// the whole buffer. Gives a bit for each predictor it has done: the others' residuals may not fit, or it can't do them.
-pub type SumsFn = fn(&[i32], u32, u32, &[Quantized], u32, bool, &mut [[u64; PARTITIONS]]) -> u32;
-/// `(signal, blocksize, bps, predictor, residual)`: the residual of a predictor that [`SumsFn`] has done, each value where its sample is
+/// the whole buffer. Gives a bit for each predictor it has done: the others' residuals may not fit, or it can't do them. The MD5 is to work on meanwhile.
+pub type SumsFn = fn(&[i32], u32, u32, &[Quantized], u32, bool, &mut [[u64; PARTITIONS]], Option<&mut Deferred<'_>>) -> u32;
+/// `(signal, blocksize, bps, predictor, residual, md5)`: the residual of a predictor that [`SumsFn`] has done, each value where its sample is
 /// in the block. False if it did nothing.
-pub type LaterFn = fn(&[i32], u32, u32, &Quantized, &mut [i32]) -> bool;
+pub type LaterFn = fn(&[i32], u32, u32, &Quantized, &mut [i32], Option<&mut Deferred<'_>>) -> bool;
 
 /// `(signal, blocksize, bps, max_partition_order, bits, sums, md5)`: as [`HashingEstimatorFn`] for a whole block, and the sums of the
 /// residual of the order it finds, as [`SumsFn`] gives them. None if it did nothing.
@@ -822,7 +822,7 @@ pub fn process_subframes(
         };
 
         for (w, signal) in [left, right] {
-            if !add_subframe(shared, blocksize, w, signal, &mut scratch.residual, frame) {
+            if !add_subframe(shared, blocksize, w, signal, &mut scratch.residual, frame, md5.as_deref_mut()) {
                 return false;
             }
         }
@@ -831,7 +831,7 @@ pub fn process_subframes(
             return false;
         }
         for channel in 0..s.channels as usize {
-            if !add_subframe(shared, blocksize, &work[channel], Signal::Narrow(&integer_signal[channel]), &mut scratch.residual, frame) {
+            if !add_subframe(shared, blocksize, &work[channel], Signal::Narrow(&integer_signal[channel]), &mut scratch.residual, frame, md5.as_deref_mut()) {
                 return false;
             }
         }
@@ -841,7 +841,7 @@ pub fn process_subframes(
 }
 
 /// `add_subframe_` for the best candidate of a channel. `made` is room for its residual, where that is yet to be made.
-fn add_subframe(shared: &Shared, blocksize: u32, work: &SubframeWork, signal: Signal<'_>, made: &mut Vec<i32>, frame: &mut BitWriter) -> bool {
+fn add_subframe(shared: &Shared, blocksize: u32, work: &SubframeWork, signal: Signal<'_>, made: &mut Vec<i32>, frame: &mut BitWriter, md5: Option<&mut Deferred<'_>>) -> bool {
     let best = work.best_subframe;
     let subframe = &work.subframe[best];
     let mut residual = &work.residual[best][..];
@@ -853,7 +853,7 @@ fn add_subframe(shared: &Shared, blocksize: u32, work: &SubframeWork, signal: Si
             (shared.k.fixed_compute_residual)(signal, at, n, subframe.order, &mut made[order..]);
         } else {
             let q = Quantized { qlp_coeff: subframe.qlp_coeff, order: subframe.order, precision: subframe.qlp_coeff_precision, shift: subframe.quantization_level };
-            if !(later.residual)(signal, blocksize, work.bps, &q, made) {
+            if !(later.residual)(signal, blocksize, work.bps, &q, made, md5) {
                 lpc::compute_residual_from_qlp_coefficients_wide(signal, at, n, &q.qlp_coeff, q.order, q.shift, &mut made[order..]);
             }
         }
@@ -905,7 +905,7 @@ fn process_subframe_group(
     }
 
     if try_lpc.contains(&true) {
-        compute_autocorrelations(shared, scratch, blocksize, signals, &try_lpc, md5);
+        compute_autocorrelations(shared, scratch, blocksize, signals, &try_lpc, md5.as_deref_mut());
         scratch.predictors.clear();
         if let (Some(four), [true, true, true, true], [a, b, c, d]) =
             (shared.k.lpc_compute_lp_coefficients_four, try_lpc, &work[..])
@@ -914,7 +914,7 @@ fn process_subframe_group(
         }
         for (i, (signal, work)) in signals.iter().zip(work.iter_mut()).enumerate() {
             if try_lpc[i] {
-                process_subframe_lpc(shared, scratch, i, max_partition_order, blocksize, *signal, work);
+                process_subframe_lpc(shared, scratch, i, max_partition_order, blocksize, *signal, work, md5.as_deref_mut());
             }
         }
     }
@@ -1060,6 +1060,7 @@ fn process_subframe_lpc(
     blocksize: u32,
     signal: Signal<'_>,
     work: &mut SubframeWork,
+    md5: Option<&mut Deferred<'_>>,
 ) {
     let s = &shared.s;
     let k = &shared.k;
@@ -1103,7 +1104,7 @@ fn process_subframe_lpc(
             scratch.sums.resize(tries.len(), [0; PARTITIONS]);
         }
         let wrap = sums_wrap(subframe_bps, step);
-        done = (later.sums)(signal, blocksize, subframe_bps, &tries, max_partition_order, wrap, &mut scratch.sums);
+        done = (later.sums)(signal, blocksize, subframe_bps, &tries, max_partition_order, wrap, &mut scratch.sums, md5);
     }
 
     for (i, q) in tries.iter().enumerate() {
@@ -1226,6 +1227,7 @@ fn compute_autocorrelations(
     }
     // Signals of one length go by fours where there is a kernel for that; `done` marks them.
     let n = blocksize as usize;
+    const AFTER: usize = 1;
     let mut done = [0u64; 4];
     let arrangement = (k.autocorrelation_arrangement)(lag);
     if !arrangement.md5 {
@@ -1238,6 +1240,8 @@ fn compute_autocorrelations(
         };
         // The windows left after this pass are fewer than four a length, and not worth counting.
         let mut ahead: usize = tasks.iter().map(|&task| samples_of(task)).sum();
+        // What comes after can take some of the MD5.
+        ahead += if k.later.is_some() { n * AFTER } else { 0 };
         let mut group = [(0usize, 0usize); 4];
         let mut from = 0;
         while from < tasks.len() {

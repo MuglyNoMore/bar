@@ -31,6 +31,8 @@ pub struct Coders {
     low: __m256i,
     range: __m256i,
     at: __m256i,
+    /// How many bytes were taken already that only the next value needs.
+    ahead: __m256i,
 }
 
 /// By how many whole bytes a range is too small, as 0, -1 and so on: how bytes go round to make it
@@ -184,14 +186,14 @@ impl Coders {
     pub fn new(data: &[u8], at: [usize; 8]) -> Self {
         // One byte less than there could be, as a range of 2^31 doesn't fit.
         let low = Eight(at.map(|at| (u32::from_be_bytes([0, data[at], data[at + 1], data[at + 2]]) & 0x7f_ffff) as i32));
-        Coders { low: low.get(), range: _mm256_set1_epi32(1 << 23), at: Eight(at.map(|at| at as i32 + 3)).get() }
+        Coders { low: low.get(), range: _mm256_set1_epi32(1 << 23), at: Eight(at.map(|at| at as i32 + 3)).get(), ahead: _mm256_setzero_si256() }
     }
 
     /// Lanes that went past their end go no further, and are marked in `over`.
     #[target_feature(enable = "avx2,fma")]
     pub fn hold(&mut self, ends: &Eight, over: &mut u8) {
-        *over |= _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(self.at, ends.get()))) as u8;
-        self.at = _mm256_min_epu32(self.at, ends.get());
+        *over |= _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_sub_epi32(self.at, self.ahead), ends.get()))) as u8;
+        self.at = _mm256_min_epu32(self.at, _mm256_add_epi32(ends.get(), self.ahead));
     }
 
     /// Begins the next value of each lane, with what takes long: `next` goes on with it.
@@ -254,7 +256,7 @@ impl Coders {
         // A range of 2^31 has the sign's bit.
         let fine = _mm256_andnot_si256(size, _mm256_and_si256(good, _mm256_cmpgt_epi32(_mm256_set1_epi32(limit), pivot)));
         if _mm256_movemask_ps(_mm256_castsi256_ps(fine)) != 255 {
-            let mut m = Mend { low: Eight::ZERO, range: Eight::ZERO, at: Eight::ZERO, x: Eight::ZERO, symbol: Eight::ZERO };
+            let mut m = Mend { low: Eight::ZERO, range: Eight::ZERO, at: Eight::ZERO, ahead: Eight::ZERO, x: Eight::ZERO, symbol: Eight::ZERO };
             m.low.set(left);
             m.range.set(size);
             m.at.set(_mm256_sub_epi32(self.at, used));
@@ -262,7 +264,7 @@ impl Coders {
             let bad = !_mm256_movemask_ps(_mm256_castsi256_ps(good)) & 255;
             // SAFETY: as the caller says.
             unsafe { m.mend(data, bad, low, range, _mm256_sub_epi32(_mm256_sub_epi32(self.at, used), _mm256_sub_epi32(_mm256_setzero_si256(), more)), scales) };
-            *self = Coders { low: m.low.get(), range: m.range.get(), at: m.at.get() };
+            *self = Coders { low: m.low.get(), range: m.range.get(), at: m.at.get(), ahead: m.ahead.get() };
             return m.x.get();
         }
 
@@ -280,6 +282,7 @@ impl Coders {
         }
         self.range = part;
         self.at = _mm256_sub_epi32(self.at, used);
+        self.ahead = _mm256_setzero_si256();
         // Both have 15 bits at most.
         let symbol = _mm256_sub_epi16(_mm256_setzero_si256(), symbol);
         _mm256_add_epi32(_mm256_madd_epi16(symbol, pivot), base)
@@ -347,6 +350,8 @@ struct Mend {
     low: Eight,
     range: Eight,
     at: Eight,
+    /// As in `Coders`.
+    ahead: Eight,
     symbol: Eight,
     x: Eight,
 }
@@ -422,6 +427,7 @@ impl Mend {
             return unsafe { self.one_by_one(data, pivot) };
         }
         self.at.set(_mm256_sub_epi32(at, used));
+        self.ahead.set(_mm256_andnot_si256(two, _mm256_sub_epi32(_mm256_setzero_si256(), used)));
         let size = _mm256_srlv_epi32(part, bits);
         let (lower, less) = count(low, size);
         self.low.set(_mm256_blendv_epi8(low, less, two));
@@ -442,6 +448,7 @@ impl Mend {
             let (data, mut c) = unsafe { alone(data, self.low.0[i], self.range.0[i], self.at.0[i]) };
             out.0[i] = c.base_3990(data, pivots.0[i] as u32) as i32;
             c.refill(data);
+            let before = (c.at * 8) as i32 - c.left as i32;
             c.normalize();
             // Bits, which may be fewer than none after the next step.
             let mut used = (c.at * 8) as i32 - c.left as i32;
@@ -451,6 +458,7 @@ impl Mend {
             }
             (self.low.0[i], self.range.0[i]) = (c.low as i32, c.range as i32);
             self.at.0[i] += used / 8;
+            self.ahead.0[i] = (used - before) / 8;
         }
         out.get()
     }

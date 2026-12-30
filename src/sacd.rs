@@ -316,6 +316,9 @@ fn parse_area(d: &[u8], sectors: u32) -> Result<(Area, bool)> {
     }
     // Many discs give their tracks some frames too few, and what lies between two of them is music all the
     // same: it belongs to the one before. A longer gap is a pause.
+    for t in &mut area.tracks {
+        t.frames = t.frames.min(u32::MAX - t.start);
+    }
     for i in 1..count {
         let next = area.tracks[i].start;
         let t = &mut area.tracks[i - 1];

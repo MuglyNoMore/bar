@@ -33,7 +33,7 @@ pub struct Writer<W> {
 
 impl<W: Out> Writer<W> {
     pub fn new(mut to: W, b: &Begin) -> Result<Self> {
-        to.write_all(&crate::tags::new_id3v2(b.tags)?)?;
+        to.write_all(&crate::tags::new_id3v2(b.tags, b.pictures)?)?;
         let at = to.stream_position()?;
         let mut encoder = [0; 9];
         encoder.iter_mut().zip(b.encoder.bytes()).for_each(|(to, c)| *to = c);

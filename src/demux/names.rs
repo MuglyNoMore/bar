@@ -384,7 +384,7 @@ fn genres(values: &[String]) -> Vec<String> {
 }
 
 /// A picture's type by its first bytes, else as given.
-fn mime_of(given: &str, d: &[u8]) -> String {
+pub(crate) fn mime_of(given: &str, d: &[u8]) -> String {
     match d {
         [0xff, 0xd8, 0xff, ..] => "image/jpeg".into(),
         [0x89, b'P', b'N', b'G', ..] => "image/png".into(),

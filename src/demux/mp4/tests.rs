@@ -1,4 +1,4 @@
-use super::super::{Input, Params};
+use super::super::{preroll, Input, Params};
 use super::*;
 use crate::avcodec::{Decoder, Got};
 use std::io::Cursor;
@@ -135,7 +135,9 @@ fn seeks_come_to_the_sample() {
             let mut p = Packet::default();
             assert!(input.read(&mut p).unwrap());
             let first = p.time.unwrap();
-            assert!(first <= to, "{name}: {first} for {to}");
+            let last = whole.len() as i64 / i64::from(input.stream().params.channels) - i64::from(p.frames);
+            let lead = preroll(&input.stream().params, p.frames) + 2 * i64::from(p.frames).max(1024);
+            assert!(first <= to && first >= to.min(last) - lead, "{name}: {first} for {to}");
             input.demux.seek(to).unwrap();
             let part = decoded(&mut input);
             let from = (to as usize * usize::from(input.stream().params.channels)).min(whole.len());
@@ -330,7 +332,7 @@ fn several_edits() {
 fn several_descriptions() {
     // Barfoo's writer makes chunks of half a second, the last one shorter.
     let f = Temp(testing::path("joined.m4a"));
-    let mut e = crate::lossy::Encoder::to_file(crate::lossy::Spec::Aac(128), 2, 3, 48_000, &[], f.0.as_ref()).unwrap();
+    let mut e = crate::lossy::Encoder::to_file(crate::lossy::Spec::Aac(128), 2, 3, 48_000, &[], &[], f.0.as_ref()).unwrap();
     e.write(&(0..240_000).map(|n| (n % 200 - 100) << 22).collect::<Vec<i32>>()).unwrap();
     e.finish().unwrap();
     let good = std::fs::read(&f.0).unwrap();

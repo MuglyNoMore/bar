@@ -42,6 +42,8 @@ struct Other {
     /// None for PCM.
     dec: Option<(avcodec::Decoder, Codec)>,
     pcm: lpcm::Unpacker,
+    /// How many times as loud what FFmpeg decodes is made.
+    gain: f64,
     /// Of the first unit that was decoded. 0 for PCM, and for DTS that has a lossless part, whose rate changes.
     bit_rate: usize,
     kind: Kind,
@@ -55,7 +57,7 @@ struct Other {
 }
 
 impl Other {
-    fn new(run: Run, coding: u8) -> Result<Self> {
+    fn new(run: Run, coding: u8, gain: f64) -> Result<Self> {
         let codec = match coding {
             units::PCM => None,
             units::AC3 => Some(Codec::Ac3),
@@ -65,7 +67,7 @@ impl Other {
         // Units go in without their times, which are kept here.
         let open = |codec| -> Result<_> { Ok((avcodec::Decoder::open(&Params { codec: Some(codec), ..Default::default() }, units::CLOCK as u32, None)?, codec)) };
         let dec = codec.map(open).transpose()?;
-        Ok(Other { run, dec, pcm: lpcm::Unpacker::default(), bit_rate: 0, kind: Kind::default(), data: Vec::new(), at: 0.0, next: None, passed: 0.0, damage: Vec::new() })
+        Ok(Other { run, dec, pcm: lpcm::Unpacker::default(), gain, bit_rate: 0, kind: Kind::default(), data: Vec::new(), at: 0.0, next: None, passed: 0.0, damage: Vec::new() })
     }
 
     /// Add a unit's samples to `data`. Says whether there are any.
@@ -83,7 +85,7 @@ impl Other {
             if self.data.len() == start {
                 self.kind = frame.kind();
             }
-            frame.interleave(&mut self.data, frame.channels);
+            frame.interleave_by(&mut self.data, frame.channels, self.gain);
         }
         self.data.len() > start
     }
@@ -138,7 +140,7 @@ enum Voice {
 }
 
 impl Voice {
-    fn new(run: Run, coding: u8, wanted: String) -> Result<Voice> {
+    fn new(run: Run, coding: u8, wanted: String, gain: f64) -> Result<Voice> {
         let run = match coding {
             units::TRUEHD => return Ok(Voice::Mlp(Box::new(Mlp::run(run, wanted)))),
             units::DTS | units::DTS_HRA | units::DTS_MA => match Dts::run(run)? {
@@ -147,7 +149,7 @@ impl Voice {
             },
             _ => run,
         };
-        Ok(Voice::Other(Box::new(Other::new(run, coding)?)))
+        Ok(Voice::Other(Box::new(Other::new(run, coding, gain)?)))
     }
 
     fn read(&mut self) -> Result<bool> {
@@ -157,6 +159,11 @@ impl Voice {
             Voice::Dts(d) => d.read(),
             Voice::Other(o) => o.read(),
         }
+    }
+
+    /// Whether FFmpeg decodes it, as lossy sound.
+    fn lossy(&self) -> bool {
+        matches!(self, Voice::Other(o) if o.dec.is_some())
     }
 
     /// What was read, where it begins in seconds, and what it is.
@@ -208,6 +215,8 @@ pub struct Disc {
     pub codec: String,
     /// The bit rate, for lossy sound.
     bit_rate: usize,
+    /// How many times as loud everything is made. Always 1 for a song that doesn't begin with lossy sound.
+    pub gain: f64,
     /// What Atmos is rendered for. Nothing if the song doesn't begin with it.
     wanted: String,
     /// Where it was sought, in seconds.
@@ -241,13 +250,14 @@ pub struct Details {
     pub bit_rate: usize,
 }
 
-/// The song that `subtrack` is, from its beginning on, and where on the playlist it begins and how long it is.
-pub fn open(path: &str, subtrack: u32) -> Result<(Disc, (f64, f64))> {
+/// The song that `subtrack` is, from its beginning on, and where on the playlist it begins and how long it is. Lossy sound is made
+/// `gain` times as loud while there is room above full scale.
+pub fn open(path: &str, subtrack: u32, gain: f64) -> Result<(Disc, (f64, f64))> {
     let (playlist, si, chapter) = crate::bluray::locate(subtrack);
     let run = crate::bluray::open_stream(path, playlist, si, if crate::config::atmos().is_empty() { lead } else { lead_atmos })?;
     let songs = run.title().map(|t| t.songs()).unwrap_or_default();
     let song = *songs.get(chapter.wrapping_sub(1)).ok_or_else(|| anyhow!("chapter {chapter} missing"))?;
-    Ok((Disc::new(run, song.0)?, song))
+    Ok((Disc::with_gain(run, song.0, gain)?, song))
 }
 
 /// What a stream is, by the first sound in it. The disc's, not what is made of it.
@@ -261,6 +271,10 @@ pub fn details(path: &str, playlist: u32, si: usize) -> Result<Details> {
 
 impl Disc {
     pub fn new(run: Run, from: f64) -> Result<Self> {
+        Self::with_gain(run, from, 1.0)
+    }
+
+    fn with_gain(run: Run, from: f64, gain: f64) -> Result<Self> {
         let title = run.title().cloned().ok_or_else(|| anyhow!("no title"))?;
         let mut d = Disc {
             voice: Voice::None(run),
@@ -269,6 +283,7 @@ impl Disc {
             fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: None },
             codec: String::new(),
             bit_rate: 0,
+            gain,
             wanted: crate::config::atmos(),
             sought: 0.0,
             next: 0,
@@ -341,6 +356,10 @@ impl Disc {
                     }
                     self.deliver_in(&kind);
                 }
+                if self.gain != 1.0 && !self.voice.lossy() {
+                    // A clip without loss after a lossy one.
+                    data.iter_mut().for_each(|v| *v = (f64::from(*v) * self.gain) as i32);
+                }
                 let place = match self.place {
                     Some(p) => p,
                     None => self.place_run(at),
@@ -386,6 +405,9 @@ impl Disc {
     fn deliver_in(&mut self, kind: &Kind) {
         self.fmt = kind.format();
         self.codec = self.voice.codec().to_string();
+        if !self.voice.lossy() {
+            self.gain = 1.0;
+        }
         match &self.voice {
             Voice::Mlp(m) if m.is_rendered() => {}
             // Objects that begin later would come in the middle of a song.
@@ -430,7 +452,7 @@ impl Disc {
         let mut run = std::mem::take(self.voice.run());
         let coding = run.follow().map(|u| u.map(|u| u.coding));
         match coding {
-            Ok(Some(coding)) => self.voice = Voice::new(run, coding, self.wanted.clone())?,
+            Ok(Some(coding)) => self.voice = Voice::new(run, coding, self.wanted.clone(), self.gain)?,
             Ok(None) => {
                 self.voice = Voice::None(run);
                 self.ended = true;

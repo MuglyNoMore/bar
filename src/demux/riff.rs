@@ -138,6 +138,10 @@ pub(super) fn format(b: &[u8], big: bool) -> Result<Params> {
     if channels == 0 || channels > 64 || p.rate == 0 || p.rate > 1_536_000 {
         bail!("{channels} channels at {} Hz", p.rate);
     }
+    if tag == 0x1610 {
+        // What Windows' own form of AAC says of the packets, before the configuration.
+        extra = extra.get(12..).unwrap_or_default();
+    }
     (p.tag, p.extra) = (tag, extra.to_vec());
     p.codec = Some(match tag {
         1 | 3 => {

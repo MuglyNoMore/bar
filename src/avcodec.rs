@@ -378,6 +378,7 @@ impl Audio<'_> {
     }
 
     /// Adds the samples to `out`, interleaved and left-justified, for so many channels (missing ones are silent).
+    #[cfg(test)]
     pub fn interleave(&self, out: &mut Vec<i32>, channels: usize) {
         self.interleave_by(out, channels, 1.0);
     }

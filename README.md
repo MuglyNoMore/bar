@@ -275,7 +275,8 @@ barfoo's SACD support stands on earlier open work:
   (MPEG-4 Audio, Subpart 10, lossless coding of oversampled audio), as distributed with
   [sacd-ripper](https://github.com/sacd-ripper/sacd-ripper) and Maxim V. Anisiutkin's
   foo_input_sacd. The vectorised prediction and the assembly version are barfoo's own; the bit
-  stream handling, filter and probability tables follow libdstdec.
+  stream handling, filter and probability tables follow libdstdec, whose notice is in
+  [`COPYING.DST`](COPYING.DST).
 - **SACD disc layout.** The reading of the master TOC, area TOCs, disc text and audio
   sectors in [`src/sacd.rs`](src/sacd.rs) follows sacd-ripper and foo_input_sacd.
 - **SACD metabase.** Tags for disc images are kept in the XML "SACD metabase" format of

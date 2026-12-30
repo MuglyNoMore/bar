@@ -44,6 +44,17 @@ impl Item {
         Ok(Item { name: key.into(), flags: 0, value: value.as_bytes().to_vec() })
     }
 
+    pub fn picture(p: &crate::demux::Picture) -> Item {
+        let kind = PICTURES.get(usize::from(p.kind)).unwrap_or(&PICTURES[0]);
+        // Before the bytes comes the name of a file, whose ending says what it is.
+        let ending = match p.mime.strip_prefix("image/").unwrap_or("") {
+            "jpeg" | "" => "jpg",
+            other => other,
+        };
+        let value = [format!("{kind}.{ending}\0").as_bytes(), &p.data].concat();
+        Item { name: format!("Cover Art ({kind})").into(), flags: 1 << 1, value }
+    }
+
     pub fn key(&self) -> String {
         latin_or_utf8(&self.name)
     }

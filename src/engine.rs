@@ -186,6 +186,19 @@ impl Out {
     }
 }
 
+/// The error of an output that wants to be opened again, as it is to play through another device now.
+#[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Moved;
+
+impl std::fmt::Display for Moved {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the system plays through another device now")
+    }
+}
+
+impl std::error::Error for Moved {}
+
 pub enum Event {
     /// The track and a description of the output path.
     TrackStarted(Arc<Track>, String),
@@ -1046,13 +1059,22 @@ impl Engine {
 
     /// `replaygain` for the track that `dec` plays. Its tags were read as it was opened, unless they weren't wanted then.
     fn track_gain(&self, t: &Track, dec: &mut Ahead) -> (f64, String) {
+        // The decoder may have turned it down already.
+        let turned = dec.turned;
         if !self.gained(t) {
-            return (1.0, String::new());
+            return (1.0 / turned, String::new());
         }
-        match dec.tags.get_or_insert_with(|| crate::tags::read_t(t)) {
+        let (gain, said) = match dec.tags.get_or_insert_with(|| crate::tags::read_t(t)) {
             Ok(tags) => replaygain(tags, self.gain_mode, self.shuffle),
             Err(_) => (1.0, String::new()),
-        }
+        };
+        (gain / turned, said)
+    }
+
+    /// What a track's tags are asked as it is opened: None where they don't count.
+    fn asked(&self, t: &Track) -> Option<impl Fn(&crate::titlefmt::Fields) -> f64 + Send + 'static> {
+        let (mode, shuffle) = (self.gain_mode, self.shuffle);
+        self.gained(t).then_some(move |tags: &crate::titlefmt::Fields| replaygain(tags, mode, shuffle).0)
     }
 
     /// Work out the per-channel factors for the open output.
@@ -1110,11 +1132,13 @@ impl Engine {
     }
 
     /// Opens the device again where it has gone away, as Windows' does when its format or the default device changes, and goes on
-    /// from what was heard last. Not when that was only just done.
-    fn reopen(&mut self) -> bool {
-        let lately = self.reopened.is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+    /// from what was heard last. Not when that was only just done, but always where the output `moved` by itself.
+    fn reopen(&mut self, moved: bool) -> bool {
+        let lately = !moved && self.reopened.is_some_and(|t| t.elapsed() < Duration::from_secs(10));
         let Some(fmt) = self.out.take().filter(|_| cfg!(windows) && !lately).map(|o| o.fmt.clone()) else { return false };
-        self.reopened = Some(Instant::now());
+        if !moved {
+            self.reopened = Some(Instant::now());
+        }
         // The new one may not be there at once.
         for wait in [0, 200, 400, 800] {
             std::thread::sleep(Duration::from_millis(wait));
@@ -1221,7 +1245,7 @@ impl Engine {
             let Some(track) = self.queue.get(idx).cloned() else { return self.stop(discard) };
             let opening = match self.next.take() {
                 Some((t, opening)) if same_audio(&t, &track) => Ok(opening),
-                _ => Ahead::begin(&track, &self.sink, self.gained(&track)),
+                _ => Ahead::begin(&track, &self.sink, self.asked(&track)),
             };
             let opened = match opening.map(|mut o| self.opened(&mut idx, &track, &mut o)) {
                 Ok(Ok(opened)) => opened,
@@ -1296,7 +1320,7 @@ impl Engine {
         }
         let idx = self.following(*idx);
         let track = self.queue.get(idx).cloned();
-        self.next = track.and_then(|t| Some((t.clone(), Ahead::begin(&t, &self.sink, self.gained(&t)).ok()?)));
+        self.next = track.and_then(|t| Some((t.clone(), Ahead::begin(&t, &self.sink, self.asked(&t)).ok()?)));
     }
 
     fn handle(&mut self, cmd: Cmd) {
@@ -1569,7 +1593,7 @@ impl Engine {
                     let out = self.out.as_mut().unwrap();
                     let frames = chunk.data.len() / out.fmt.channels as usize;
                     if let Err(e) = out.write(&chunk.data) {
-                        if !self.reopen() {
+                        if !self.reopen(e.is::<Moved>()) {
                             self.emit(Event::Error(format!("output: {e:#}")));
                             self.stop(true);
                         }
@@ -1830,7 +1854,7 @@ mod tests {
         let path = tracks[1].path.clone();
         let mut opening = Ahead::start(move || {
             let _ = wait.recv();
-            Ok((Stream::Pcm(Decoder::open(&path, 0)?), None))
+            Ok((Stream::Pcm(Decoder::open(&path, 0)?), None, 1.0))
         })
         .unwrap();
         let mut told = |commands: Vec<Cmd>| {

@@ -2,7 +2,7 @@
 //! room of the old ones are written over them; else a copy is made, in which everything that says where in the file something is gets corrected:
 //! `stco` and `co64`, `saio`, `iloc`, fragments' `tfhd` and the `tfra` that lists them. `sidx` counts from its own end, and nothing changes behind that.
 
-use super::{edit, field_name, latin_or_utf8, split_values, with_partners, Fields};
+use super::{edit, field_name, latin_or_utf8, split_values, with_partners, Fields, Picture};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashSet;
 use std::fs::File;
@@ -287,7 +287,7 @@ fn change(items: &mut Vec<Vec<u8>>, current: &Fields, changes: &Fields) -> Resul
 }
 
 /// A new MP4's `ilst` with `tags`, which have FFmpeg's names, the encoder's and iTunes' count of samples.
-pub(crate) fn new_ilst(tags: &[(String, String)], encoder: &str, smpb: &str) -> Result<Vec<u8>> {
+pub(crate) fn new_ilst(tags: &[(String, String)], pictures: &[Picture], encoder: &str, smpb: &str) -> Result<Vec<u8>> {
     let (mut fields, mut items, mut others) = (Fields::new(), Vec::new(), Vec::new());
     let whole = |v: &str| v.trim().parse::<u16>().is_ok();
     for (k, v) in tags.iter().filter(|t| !t.1.trim().is_empty()) {
@@ -314,6 +314,19 @@ pub(crate) fn new_ilst(tags: &[(String, String)], encoder: &str, smpb: &str) -> 
     items.append(&mut others);
     items.push(item(b"\xa9too", 1, encoder.as_bytes()));
     items.push(named(b"com.apple.iTunes", b"iTunSMPB", smpb));
+    if !pictures.is_empty() {
+        // Which of them is the front cover only their order tells.
+        let mut all: Vec<&Picture> = pictures.iter().collect();
+        all.sort_by_key(|p| p.kind != 3);
+        let kind = |p: &Picture| match &p.mime[..] {
+            "image/jpeg" => 13u32,
+            "image/png" => 14,
+            "image/bmp" => 27,
+            _ => 0,
+        };
+        let all: Vec<Vec<u8>> = all.into_iter().map(|p| atom(b"data", &[&kind(p).to_be_bytes(), &[0; 4], &p.data])).collect();
+        items.push(atom(b"covr", &all.iter().map(|d| &d[..]).collect::<Vec<_>>()));
+    }
     let items: Vec<&[u8]> = items.iter().map(|i| &i[..]).collect();
     Ok(atom(b"ilst", &items))
 }

@@ -59,6 +59,8 @@ pub struct DeviceOut {
     /// Device buffer length in frames.
     frames: u32,
     running: bool,
+    /// In shared mode: the device that Windows plays through as this was opened, and when that was last asked.
+    chosen: Option<(String, Instant)>,
     buf: Vec<u8>,
 }
 
@@ -214,7 +216,7 @@ impl DeviceOut {
         };
         let (frames, render) = unsafe { (client.GetBufferSize()?, client.GetService::<IAudioRenderClient>()?) };
         let sample_format = SampleFormat { container, valid, shared };
-        Ok(DeviceOut { client, render, fmt: fmt.clone(), sample_format, map, frames, running: false, buf: Vec::new() })
+        Ok(DeviceOut { client, render, fmt: fmt.clone(), sample_format, map, frames, running: false, chosen: shared.then(|| (id(&dev), Instant::now())), buf: Vec::new() })
     }
 
     fn set_running(&mut self, on: bool) -> windows::core::Result<()> {
@@ -225,7 +227,18 @@ impl DeviceOut {
         Ok(())
     }
 
+    /// Whether Windows plays through another device by now. Asked about once a second.
+    fn left_behind(&mut self) -> bool {
+        let Some((device, asked)) = self.chosen.as_mut().filter(|c| c.1.elapsed() > Duration::from_secs(1)) else { return false };
+        *asked = Instant::now();
+        find(crate::config::PIPEWIRE_DEVICE).is_ok_and(|now| id(&now) != *device)
+    }
+
     pub fn write(&mut self, samples: &[i32]) -> Result<()> {
+        if self.left_behind() {
+            // It is opened again, and then is that one.
+            return Err(crate::engine::Moved.into());
+        }
         let container = self.sample_format.container;
         pack(samples, self.fmt.channels as usize, &self.map, container, &mut self.buf);
         let frame_bytes = self.map.len() * container as usize / 8;
@@ -307,6 +320,17 @@ fn enumerator() -> Result<IMMDeviceEnumerator> {
 fn name(dev: &IMMDevice) -> Option<String> {
     let v = unsafe { dev.OpenPropertyStore(STGM_READ).ok()?.GetValue(&PKEY_Device_FriendlyName).ok()? };
     Some(v.to_string()).filter(|n| !n.is_empty())
+}
+
+/// What Windows knows a device by. Empty where it can't be told.
+fn id(dev: &IMMDevice) -> String {
+    // SAFETY: the string is Windows', to be freed once it was copied.
+    unsafe {
+        let Ok(id) = dev.GetId() else { return String::new() };
+        let name = id.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(id.as_ptr().cast()));
+        name
+    }
 }
 
 fn active(list: &IMMDeviceEnumerator) -> Result<Vec<IMMDevice>> {

@@ -4,7 +4,7 @@
 //! edit isn't about stays byte for byte, understood or not.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
-use crate::demux::{self, Want};
+use crate::demux::{self, Picture, Want};
 use crate::flac::format::BLOCK_PICTURE;
 use crate::flac::metadata_edit::{fits_in_place, write_copy, write_in_place, Metadata, Padding};
 use crate::titlefmt::Fields;
@@ -448,15 +448,6 @@ fn with_partners(current: &Fields, changes: &Fields) -> Fields {
     merged
 }
 
-/// A picture in a file.
-pub(crate) struct Picture {
-    /// ID3v2's number of what it shows: 3 is the front cover.
-    pub kind: u8,
-    pub mime: String,
-    pub description: String,
-    pub data: Vec<u8>,
-}
-
 /// Text under the names that containers use, for the playlist's probe and `read`.
 pub(crate) struct TagInfo {
     pub text: Vec<(String, String)>,
@@ -527,8 +518,7 @@ fn mp3_info(path: &str, pictures: bool) -> Option<TagInfo> {
     let ape = ape::Tag::look(&mut file, pictures).ok()?;
     info.text.extend(ape_text(&ape, true));
     if info.pictures.is_empty() {
-        let art = ape.items.iter().filter_map(ape::Item::as_picture);
-        info.pictures.extend(art.map(|(kind, data)| Picture { kind, mime: String::new(), description: String::new(), data: data.to_vec() }));
+        info.pictures.extend(ape_pictures(&ape));
     }
     Some(info)
 }
@@ -721,24 +711,43 @@ pub fn save_cover(dir: &Path, data: &[u8], ext: &str) -> Result<std::path::PathB
     Ok(dest)
 }
 
+/// All pictures in the file.
+pub(crate) fn pictures(path: &str) -> Result<Vec<Picture>> {
+    if let Some(i) = flac_info(path, true)? {
+        return Ok(i.pictures.into_iter().map(|p| Picture { kind: p.picture_type.min(255) as u8, mime: p.mime_type, description: p.description, data: p.data }).collect());
+    }
+    if let Some(t) = wavpack_tag(path, true) {
+        return Ok(ape_pictures(&t).collect());
+    }
+    if let Some(d) = native_tags(path, true) {
+        return Ok(d.pictures);
+    }
+    // An error, not a file without pictures: whoever moves them out would take them for saved.
+    let file = demuxed(path, Want::Pictures).with_context(|| format!("read the pictures of {path}"))?;
+    Ok(file.map(|f| f.info().pictures.clone()).unwrap_or_default())
+}
+
+fn ape_pictures(tag: &ape::Tag) -> impl Iterator<Item = Picture> + '_ {
+    let art = tag.items.iter().filter_map(ape::Item::as_picture);
+    art.map(|(kind, data)| Picture { kind, mime: String::new(), description: String::new(), data: data.to_vec() })
+}
+
+/// Puts pictures into a WavPack file's tag, which holds one of each kind. How many found no place.
+pub(crate) fn add_wavpack_pictures(path: &str, pictures: &[Picture]) -> Result<usize> {
+    let mut left = 0;
+    ape::edit(path, |tag| {
+        for p in pictures {
+            let new = ape::Item::picture(p);
+            if tag.items.iter().any(|i| i.key() == new.key()) { left += 1 } else { tag.items.push(new) }
+        }
+        Ok(())
+    })?;
+    Ok(left)
+}
+
 /// The front cover in the file (or, without one, its first picture), and the ending that a file of it would have.
 pub fn embedded_cover(path: &str) -> Result<Option<(Vec<u8>, &'static str)>> {
-    let (data, called) = if let Some(i) = flac_info(path, true)? {
-        let front = i.pictures.iter().position(|p| p.picture_type == 3).unwrap_or(0);
-        let Some(pic) = i.pictures.into_iter().nth(front) else { return Ok(None) };
-        (pic.data, pic.mime_type)
-    } else if let Some(t) = wavpack_tag(path, true) {
-        let Some((_, bytes)) = t.items.iter().filter_map(ape::Item::as_picture).min_by_key(|(kind, _)| *kind != 3) else { return Ok(None) };
-        (bytes.to_vec(), String::new())
-    } else if let Some(d) = native_tags(path, true) {
-        let Some(pic) = d.pictures.into_iter().min_by_key(|p| p.kind != 3) else { return Ok(None) };
-        (pic.data, pic.mime)
-    } else {
-        // An error, not a file without pictures: whoever moves them out would take them for saved.
-        let Some(file) = demuxed(path, Want::Pictures).with_context(|| format!("read the pictures of {path}"))? else { return Ok(None) };
-        let Some(pic) = file.info().pictures.iter().min_by_key(|p| p.kind != 3) else { return Ok(None) };
-        (pic.data.clone(), pic.mime.clone())
-    };
+    let Some(Picture { data, mime: called, .. }) = pictures(path)?.into_iter().min_by_key(|p| p.kind != 3) else { return Ok(None) };
     // Named for what it is, which isn't always what the file calls it.
     let ext = match data.as_slice() {
         [0xff, 0xd8, 0xff, ..] => "jpg",

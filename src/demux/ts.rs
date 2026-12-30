@@ -722,7 +722,7 @@ impl Ts {
 
     /// The streams with sound by their contents: a piece of a recording may have no tables, and a table may only say "private data".
     fn guess(&mut self) -> Result<Vec<Listed>> {
-        const KINDS: [Codec; 4] = [Codec::Mp3, Codec::Aac, Codec::Ac3, Codec::Dts];
+        const KINDS: [Codec; 5] = [Codec::Mp3, Codec::Aac, Codec::Ac3, Codec::Dts, Codec::TrueHd];
         let mut pids = Vec::<u16>::new();
         self.packets.r.jump(self.start)?;
         self.packets.until = self.start + NEAR;
@@ -741,7 +741,7 @@ impl Ts {
                 break;
             }
         }
-        let mut tracks: Vec<Track> = pids.iter().flat_map(|pid| KINDS.map(|c| Track::new(*pid, c, None))).collect();
+        let mut tracks: Vec<Track> = pids.iter().flat_map(|pid| KINDS.map(|c| Track::new(*pid, c, (c == Codec::TrueHd).then_some(false)))).collect();
         // The frames of each kind, and their bytes.
         let mut found = vec![(0u32, 0usize); tracks.len()];
         self.packets.r.jump(self.start)?;
@@ -752,9 +752,13 @@ impl Ts {
             }
             true
         })?;
-        Ok(pids.iter().zip(found.chunks(KINDS.len())).filter_map(|(pid, all)| {
-            let (codec, _) = KINDS.into_iter().zip(all).filter(|(_, f)| f.0 >= 3).max_by_key(|(_, f)| f.1)?;
-            Some(Listed { pid: *pid, codec, core: false, language: None })
+        Ok(pids.iter().zip(found.chunks(KINDS.len())).flat_map(|(pid, all)| {
+            let of = |codec, core| Listed { pid: *pid, codec, core, language: None };
+            // Only its units with a sync count, so the AC-3 beside it would seem to be more.
+            if all[KINDS.len() - 1].0 >= 3 {
+                return vec![of(Codec::TrueHd, false), of(Codec::Ac3, true)];
+            }
+            KINDS.into_iter().zip(all).filter(|(_, f)| f.0 >= 3).max_by_key(|(_, f)| f.1).map(|(codec, _)| of(codec, false)).into_iter().collect()
         }).collect())
     }
 

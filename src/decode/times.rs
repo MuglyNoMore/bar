@@ -437,14 +437,13 @@ fn widened_files_begin_at_their_time() {
     }
 }
 
-/// DVD-Audio's packets don't bring their time to the decoder: those before the target are counted.
-#[test]
-fn dvd_audio_is_sought_with_a_resampler() {
+const PACKS: usize = 300;
+const EACH: usize = 502;
+
+/// A DVD-Audio disc with a track in stereo at 48 kHz.
+fn dvd_audio(name: &str, samples: &[i16]) -> crate::testing::Temp {
     use crate::dvda::tests as dvd;
-    const PACKS: usize = 300;
-    const EACH: usize = 502;
     let ticks = |packs: usize| (packs * EACH) as u64 * 90_000 / 48_000;
-    let samples = tone(48_000, 440.0, PACKS * EACH);
     let mut aob = Vec::new();
     for (i, part) in samples.chunks(2 * EACH).enumerate() {
         let mut pack = dvd::lpcm_pack(ticks(i));
@@ -453,7 +452,13 @@ fn dvd_audio_is_sought_with_a_resampler() {
     }
     let mut ifo = dvd::ats_ifo(1, &[(256, &[(0, PACKS as u32 - 1)])]);
     ifo[2048 + 256 + 16 + 10..][..4].copy_from_slice(&(ticks(PACKS) as u32).to_be_bytes());
-    let disc = dvd::iso("sought", &dvd::image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]));
+    dvd::iso(name, &dvd::image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]))
+}
+
+/// DVD-Audio's packets don't bring their time to the decoder: those before the target are counted.
+#[test]
+fn dvd_audio_is_sought_with_a_resampler() {
+    let disc = dvd_audio("sought", &tone(48_000, 440.0, PACKS * EACH));
     let mut d = open_track(&disc.path(), 10101, crate::config::Resampling { rate: 96_000, keep_lower: false, ..Default::default() });
     let whole = rest(&mut d);
     assert_eq!((d.fmt.rate, whole.len()), (96_000, 4 * PACKS * EACH));
@@ -487,6 +492,29 @@ fn a_failed_seek_plays_on() {
     all.extend(after.data);
     all.extend(rest(&mut d));
     assert!(all.iter().map(|v| (v >> 16) as i16).eq(samples[2 * 2 * 44_100..2 * 16 * 44_100].iter().copied()));
+}
+
+/// A disc's reader has moved when a seek fails: it goes back, and nothing is heard twice.
+#[test]
+fn a_failed_seek_on_a_dvd_plays_on() {
+    init();
+    let noise = disc::noise(4);
+    let samples: Vec<i16> = (0..2 * PACKS * EACH).map(|i| i as i16 ^ i16::from(noise[i % noise.len()])).collect();
+    let image = dvd_audio("failed-seek", &samples);
+    let bytes = std::fs::read(image.path()).unwrap();
+    for wanted in [1, 40_001, 90_000] {
+        let mut d = Decoder::open(image.path(), 10101).unwrap();
+        let mut all = Vec::new();
+        while all.len() < wanted {
+            all.extend(d.next().unwrap().unwrap().data);
+        }
+        std::fs::OpenOptions::new().write(true).open(image.path()).unwrap().set_len(bytes.len() as u64 * 6 / 10).unwrap();
+        assert!(d.seek(2.9).is_err());
+        std::fs::write(image.path(), &bytes).unwrap();
+        all.extend(rest(&mut d));
+        assert_eq!(all.len(), samples.len(), "after {wanted}");
+        assert!(all.iter().map(|v| (v >> 16) as i16).eq(samples.iter().copied()), "after {wanted}");
+    }
 }
 
 /// Packets read are freed.

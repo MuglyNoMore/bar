@@ -1080,6 +1080,24 @@ mod tests {
         let cut = crate::testing::Temp::new("cut.wav", &cut);
         assert_eq!(Decoder::open(cut.path(), 0).unwrap().frames(), Some(3 * 44_100));
         files.push((cut, 0.0, 0.0));
+        // Half of a FLAC and of a WavPack file, whose beginnings speak of all of it.
+        let sound: Vec<i32> = (0..2 * 200_000).map(|i| (i * 7919 % 60_000 - 30_000) << 16).collect();
+        let whole = crate::testing::Temp(crate::testing::path("half.flac"));
+        crate::testing::flac(whole.path(), &sound, 44_100, 2, 16);
+        let half = crate::testing::path("half.wv");
+        let mut e = crate::wavpack::Encoder::new(std::fs::File::create(&half).unwrap(), &[0, 1], 3, 16, 44_100, 0).unwrap();
+        e.write(&sound).unwrap();
+        e.finish().unwrap();
+        for file in [whole, crate::testing::Temp(half)] {
+            let bytes = std::fs::read(file.path()).unwrap();
+            std::fs::write(file.path(), &bytes[..bytes.len() / 2]).unwrap();
+            let there = Decoder::open(file.path(), 0).unwrap().frames().unwrap();
+            assert!((80_000..110_000).contains(&there), "{there} frames in {}", file.path());
+            // The same where it is resampled for a renderer.
+            let fewer = Decoder::open_limited(file.path(), 0, Some(22_050)).unwrap();
+            assert_eq!((fewer.fmt.rate, fewer.frames().unwrap().abs_diff(there / 2) < 2), (22_050, true), "{}", file.path());
+            files.push((file, 0.0, 0.0));
+        }
         // Loud and quiet by turns, so that a part of it says little of the rest.
         let noise = "anoisesrc=d=75:r=44100:seed=1,volume='if(lt(mod(t,17),11),0.5,0.002)':eval=frame,aformat=channel_layouts=stereo";
         for (name, how) in [("a.aac", &["-c:a", "aac", "-q:a", "2"][..]), ("a.mp3", &["-c:a", "libmp3lame", "-q:a", "0", "-write_xing", "0", "-id3v2_version", "0"]), ("a.ac3", &["-c:a", "ac3", "-b:a", "320k"])] {

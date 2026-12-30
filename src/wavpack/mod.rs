@@ -809,6 +809,11 @@ impl Decoder {
             back = back.saturating_mul(4);
         }
     }
+    /// How many frames lie between the first one and the end of the last block that is in the file at `path`, which this was opened
+    /// from. None where that can't be told.
+    pub fn ends(&self, path: &str) -> Option<u64> {
+        Self::open(path).ok()??.ending().ok()??.checked_sub(self.first).filter(|n| *n > 0)
+    }
     /// Use this many threads for DSD.
     pub fn spread(&mut self, threads: usize) {
         self.pools.resize_with(threads.max(1), Default::default);

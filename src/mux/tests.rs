@@ -16,7 +16,7 @@ fn sound(rate: u32, channels: usize, frames: usize) -> Vec<i32> {
 }
 
 fn write(spec: Spec, channels: usize, rate: u32, tags: &[(String, String)], samples: &[i32], path: &Path) {
-    let mut e = Encoder::to_file(spec, channels, 0, rate, tags, path).unwrap();
+    let mut e = Encoder::to_file(spec, channels, 0, rate, tags, &[], path).unwrap();
     for part in samples.chunks(channels * 1777) {
         e.write(part).unwrap();
     }
@@ -173,7 +173,7 @@ fn large_files() {
     let count = 4200u64;
     let head = 44;
     let hole = Hole { at: 0, first: vec![0; 1024], from: head + (count << 20), last: Vec::new() };
-    let mut w = mp4::Writer::new(hole, &Begin { rate: 44_100, channels: 2, frame: 1024, priming: 1024, vbr: false, config: &[0x12, 0x10], encoder: "x", tags: &[] }).unwrap();
+    let mut w = mp4::Writer::new(hole, &Begin { rate: 44_100, channels: 2, frame: 1024, priming: 1024, vbr: false, config: &[0x12, 0x10], encoder: "x", tags: &[], pictures: &[] }).unwrap();
     for _ in 0..count { w.write(&frame).unwrap(); }
     let done = w.finish(count * 1024 - 1500).unwrap();
     // `mdat` with 64 bits, over what was kept free.

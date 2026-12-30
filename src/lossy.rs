@@ -68,7 +68,7 @@ pub struct Encoder<'a> {
 
 impl Encoder<'static> {
     /// Encode into the file `path`, with `tags` (FFmpeg's names, as `tags::ffmpeg_pairs` gives them).
-    pub fn to_file(spec: Spec, channels: usize, mask: u32, rate: u32, tags: &[(String, String)], path: &Path) -> Result<Self> {
+    pub fn to_file(spec: Spec, channels: usize, mask: u32, rate: u32, tags: &[(String, String)], pictures: &[crate::demux::Picture], path: &Path) -> Result<Self> {
         let mut e = Encoder::empty(channels);
         // SAFETY: once open, the context is there and its configuration is as long as it says.
         let (priming, config, version) = unsafe {
@@ -78,7 +78,7 @@ impl Encoder<'static> {
             (c.initial_padding.max(0) as u32, config, ffi::avcodec_version())
         };
         let encoder = format!("Lavc{}.{}.{} {}", version >> 16, version >> 8 & 255, version & 255, spec.encoder().to_string_lossy());
-        let begin = Begin { rate, channels: channels as u16, frame: e.size as u32, priming, vbr: matches!(spec, Spec::Mp3Vbr(_)), config, encoder: &encoder, tags };
+        let begin = Begin { rate, channels: channels as u16, frame: e.size as u32, priming, vbr: matches!(spec, Spec::Mp3Vbr(_)), config, encoder: &encoder, tags, pictures };
         let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
         let file = BufWriter::with_capacity(1 << 18, file);
         let out = match spec {

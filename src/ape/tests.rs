@@ -440,6 +440,42 @@ fn many_as_one_by_one() {
     }
 }
 
+/// The lanes give the right samples by themselves: `decode_many` does again one by one what they got wrong.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn eight_really_go_together() {
+    if !x86::avx2() {
+        return;
+    }
+    let mut rng = Rng(12);
+    let (mut all, mut together) = (0, 0);
+    for level in [1000, 2000, 3000, 4000, 5000] {
+        for channels in [1, 2, 5] {
+            for depth in [8, 16, 24] {
+                let plan = Plan { version: 3990, level, depth, channels, wide: false };
+                let mut d = ours(&plan);
+                for frames in [128, 127, 129, 1001, 3000] {
+                    let sounds: Vec<_> = (0..3 + rng.below(6)).map(|_| sound(&mut rng, frames, channels, depth)).collect();
+                    let packets: Vec<_> = sounds.iter().map(|s| packet(plan, rng.below(4) as u32, s)).collect();
+                    let packets: Vec<&[u8]> = packets.iter().map(|p| &p[..]).collect();
+                    let mut out = vec![];
+                    all += 1;
+                    // What hardly ever comes up in music they leave to the others.
+                    let Some(done) = d.row(&packets, &mut out) else {
+                        println!("{plan:?}, {frames}: one by one");
+                        continue;
+                    };
+                    together += 1;
+                    // A silent one, or one whose channels are alike, goes by itself.
+                    assert!(done.0 <= packets.len() && (done.0 == 0 || done.1 == frames), "{plan:?}: {done:?}");
+                    same(&out, &sounds[..done.0].iter().flat_map(|s| justified(s, depth)).collect::<Vec<_>>(), &format!("{plan:?}, {frames}"));
+                }
+            }
+        }
+    }
+    assert!(20 * together > 19 * all, "{together} of {all}");
+}
+
 /// What `f` gives with the portable code.
 #[cfg(target_arch = "x86_64")]
 fn plainly<T>(f: impl FnOnce() -> T) -> T {
