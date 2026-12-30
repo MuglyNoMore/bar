@@ -1,5 +1,6 @@
-//! Writes the files `lossy` makes: MP3 and AAC in MP4.
+//! Writes the files `lossy` makes, MP3 and AAC in MP4, and Matroska files of FLAC or of packets as they are.
 
+pub mod mka;
 pub mod mp3;
 pub mod mp4;
 

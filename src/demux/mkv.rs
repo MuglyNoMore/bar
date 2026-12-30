@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 /// Elements' ids, with their length marks.
-mod id {
+pub mod id {
     pub const EBML: u32 = 0x1a45_dfa3;
     pub const DOC_TYPE: u32 = 0x4282;
     pub const VOID: u32 = 0xec;

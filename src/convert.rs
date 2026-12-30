@@ -1,4 +1,5 @@
-//! The converter uses native FLAC and WavPack encoders, and libavcodec's for MP3 and AAC.
+//! The converter uses native FLAC and WavPack encoders, and libavcodec's for MP3 and AAC. MKA is the
+//! native encoder's FLAC, put into Matroska by `mux::mka`.
 //!
 //! Untouched audio stays bit-exact: when no remix, resample or bit-depth reduction is
 //! asked for, samples go to the encoder as decoded. Otherwise the work is done in 64-bit
@@ -10,6 +11,7 @@ use crate::decode::{Decoder, PcmFormat};
 use crate::demux::Picture;
 use crate::flac::encoder::{Config as FlacConfig, Encoder as FlacEncoder};
 use crate::lossy;
+use crate::mux::mka;
 use crate::tags;
 use crate::titlefmt::{self, Fields};
 use crate::track::Track;
@@ -34,10 +36,16 @@ pub enum Codec {
     WavPack,
     Mp3,
     Aac,
+    /// FLAC in a Matroska file.
+    Mka,
+    /// The source's own compressed audio in a Matroska file, not converted (`original`).
+    Original,
 }
 
-pub const CODECS: [(Codec, &str); 4] =
-    [(Codec::Flac, "FLAC"), (Codec::WavPack, "WavPack"), (Codec::Mp3, "MP3 (LAME)"), (Codec::Aac, "AAC (FFmpeg)")];
+/// The window remembers a codec by its place here: new ones go to the end.
+pub const CODECS: [(Codec, &str); 6] =
+    [(Codec::Flac, "FLAC"), (Codec::WavPack, "WavPack"), (Codec::Mp3, "MP3 (LAME)"), (Codec::Aac, "AAC (FFmpeg)"), (Codec::Mka, "MKA (FLAC in Matroska)"),
+     (Codec::Original, "MKA (original track, not converted)")];
 
 impl Codec {
     pub fn ext(self) -> &'static str {
@@ -46,16 +54,18 @@ impl Codec {
             Codec::WavPack => "wv",
             Codec::Mp3 => "mp3",
             Codec::Aac => "m4a",
+            Codec::Mka | Codec::Original => "mka",
         }
     }
 
     /// Quality settings offered, and the default among them.
     pub fn qualities(self) -> (&'static [&'static str], usize) {
         match self {
-            Codec::Flac => (
+            Codec::Flac | Codec::Mka => (
                 &["Level 0 (fastest)", "Level 1", "Level 2", "Level 3", "Level 4", "Level 5", "Level 6", "Level 7", "Level 8 (smallest)"],
                 5,
             ),
+            Codec::Original => (&["Original, nothing changed"], 0),
             // foobar2000's WavPack preset: compression mode, extra processing off by default.
             Codec::WavPack => (&["Fast", "Normal", "High", "Very high", "High, extra processing", "Very high, extra processing"], 1),
             // foobar2000's LAME slider: CBR 320 at the top, then VBR V0 to V9; V2 by default.
@@ -313,8 +323,8 @@ fn scan_outputs(outputs: &[Option<PathBuf>], mode: OutputScan, threads: Option<u
                 if f.is_empty() {
                     Err("too quiet or too short to measure".to_string())
                 } else {
-                    tags::read(&t.path)
-                        .and_then(|cur| tags::write(&t.path, &cur, &f))
+                    tags::read_t(t)
+                        .and_then(|cur| tags::write_t(t, &cur, &f))
                         .map(|_| format!("ReplayGain {}", said.join(", ")))
                         .map_err(|e| format!("ReplayGain tags not written: {e:#}"))
                 }
@@ -361,9 +371,9 @@ fn plan(fmt: &PcmFormat, s: &Settings) -> Plan {
         None => source_layout(&fmt.chmap),
     };
     // Atmos can be rendered for more speakers than these hold.
-    if matches!(s.codec, Codec::Flac | Codec::Aac) && (layout.len() > 8 || s.codec == Codec::Aac && layout.contains(&12)) {
+    if matches!(s.codec, Codec::Flac | Codec::Mka | Codec::Aac) && (layout.len() > 8 || s.codec == Codec::Aac && layout.contains(&12)) {
         layout = LAYOUTS[4].1.to_vec();
-        let what = if s.codec == Codec::Flac { "FLAC can't hold more than 8 channels" } else { "AAC can't hold these channels" };
+        let what = if s.codec != Codec::Aac { "FLAC can't hold more than 8 channels" } else { "AAC can't hold these channels" };
         notes.push(format!("{what}: mixed to 7.1"));
     }
     let mut rate = s.rate.unwrap_or(fmt.rate);
@@ -390,7 +400,7 @@ fn plan(fmt: &PcmFormat, s: &Settings) -> Plan {
             }
             bits = 24;
         }
-        Codec::Flac | Codec::WavPack => {}
+        Codec::Flac | Codec::Mka | Codec::WavPack | Codec::Original => {}
     }
     // A rate the format hasn't got becomes the next one up that it has.
     if let Some(spec) = lossy_spec(s.codec, s.quality, layout.len()) {
@@ -585,7 +595,7 @@ fn lossy_spec(codec: Codec, quality: usize, channels: usize) -> Option<lossy::Sp
             q => lossy::Spec::Mp3Vbr((q as u32 - 1).min(9)),
         }),
         Codec::Aac => Some(lossy::Spec::Aac([320, 256, 192, 160, 128][quality.min(4)] * channels.div_ceil(2) as u32)),
-        Codec::Flac | Codec::WavPack => None,
+        Codec::Flac | Codec::Mka | Codec::WavPack | Codec::Original => None,
     }
 }
 
@@ -871,6 +881,18 @@ fn encode_flac(dec: &mut Decoder, pump: &mut Pump, quality: usize, labels: Label
     pump.run_flac(dec, enc, cancel, progress)
 }
 
+/// Write the pump's audio to the file `tmp` as FLAC in Matroska.
+fn encode_mka(dec: &mut Decoder, pump: &mut Pump, quality: usize, labels: Labels, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
+    let file = std::fs::File::create(tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let tags = tags::ffmpeg_pairs(labels.fields);
+    let mut out = mka::FromFlac::new(std::io::BufWriter::with_capacity(1 << 20, file), &tags, labels.pictures);
+    let mut config = flac_config(pump, quality, &Fields::new());
+    config.padding = None;
+    pump.run_flac(dec, FlacEncoder::new_seekable(&mut out, config)?, cancel, progress)?;
+    out.finish()?;
+    Ok(())
+}
+
 /// Write the pump's audio to the file `tmp` as MP3 or AAC, with the tags.
 fn encode_lossy(dec: &mut Decoder, pump: &mut Pump, spec: lossy::Spec, labels: Labels, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
     // Channels that no mask describes are those that FLAC takes them for. FFmpeg's usual ones for three and four are others, one of them a
@@ -1143,7 +1165,7 @@ fn convert(t: &Track, s: &Settings, taken: &Taken, cancel: &AtomicBool, progress
         let fits = tags::TECHNICAL.contains(&k.as_str()) || v.is_empty() || match s.codec {
             Codec::Flac => tags::fits_vorbis(k, v),
             Codec::WavPack => tags::fits_ape(k),
-            Codec::Mp3 | Codec::Aac => true,
+            Codec::Mp3 | Codec::Aac | Codec::Mka | Codec::Original => true,
         };
         if !fits {
             lost.push(k.clone());
@@ -1216,6 +1238,22 @@ fn convert(t: &Track, s: &Settings, taken: &Taken, cancel: &AtomicBool, progress
         }
     }
 
+    // Tags kept for a file that was replaced would hide the new one's.
+    let forget = |notes: &mut Vec<String>| {
+        if let Err(e) = crate::metabase::forget(&out.to_string_lossy()) {
+            notes.push(format!("old tags in barfoo.xml not removed: {e:#}"));
+        }
+    };
+    if s.codec == Codec::Original {
+        let mut said = String::new();
+        taken.make_folder(dir)?;
+        let made = crate::original::copy(t, &tmp, &tags::ffmpeg_pairs(&fields), &pictures, cancel, &report);
+        place(made.map(|s| said = s))?;
+        let mut notes = vec![said];
+        forget(&mut notes);
+        return Ok((out, notes.into_iter().chain(lost).chain(unpictured).chain(damage()).collect::<Vec<_>>().join("; ")));
+    }
+
     let gain = match s.input_gain {
         InputGain::Off => None,
         g => crate::rg::factor(&fields, g == InputGain::Album, s.prevent_clipping),
@@ -1262,6 +1300,7 @@ fn convert(t: &Track, s: &Settings, taken: &Taken, cancel: &AtomicBool, progress
     taken.make_folder(dir)?;
     let made = match (s.codec, lossy_spec(s.codec, s.quality, pump.out_ch)) {
         (Codec::Flac, _) => encode_flac(&mut dec, &mut pump, s.quality, Labels { fields: &fields, pictures: &pictures }, &tmp, cancel, &report),
+        (Codec::Mka, _) => encode_mka(&mut dec, &mut pump, s.quality, Labels { fields: &fields, pictures: &pictures }, &tmp, cancel, &report),
         (_, Some(spec)) => encode_lossy(&mut dec, &mut pump, spec, Labels { fields: &fields, pictures: &pictures }, &tmp, cancel, &report),
         _ => encode_wavpack(&mut dec, &mut pump, s, Labels { fields: &fields, pictures: &pictures }, &tmp, cancel, &report),
     };
@@ -1269,6 +1308,7 @@ fn convert(t: &Track, s: &Settings, taken: &Taken, cancel: &AtomicBool, progress
     // As above.
     drop(dec);
     let mut notes = p.notes;
+    forget(&mut notes);
     notes.extend(gain_note);
     notes.extend(lost);
     notes.extend(unpictured);
@@ -1407,6 +1447,67 @@ mod tests {
                 }
                 assert!(got == samples[22_050 * 2..], "streamed");
             }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// MKA holds the same samples, speakers and tags, plays from anywhere, and leaves nothing else behind.
+    #[test]
+    fn mka_is_bit_perfect() {
+        crate::decode::init();
+        let dir = std::env::temp_dir().join(format!("barfoo-mka-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (bits, rate, layout) in [(16u8, 44_100, &[0, 1][..]), (24, 96_000, &[0, 1, 2, 3, 9, 10]), (24, 48_000, &[0, 1, 2, 3, 4, 5, 9, 10]), (24, 192_000, &[0, 1, 4, 5]), (32, 48_000, &[2])] {
+            let channels = layout.len();
+            let source = dir.join("a.flac");
+            let mut x = 1u32;
+            let samples: Vec<i32> = (0..150_001 * channels)
+                .map(|_| {
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((x as i32) >> 6) >> (32 - bits) << (32 - bits)
+                })
+                .collect();
+            let mut c = FlacConfig::new(rate, channels as u32, bits as u32);
+            c.channel_mask = Some(channel_mask(layout));
+            c.streamable_subset = false;
+            c.tags = ["TITLE=b", "ARTIST=c", "ALBUM=d", "ALBUMARTIST=e", "TRACKNUMBER=2", "TRACKTOTAL=9", "DISCNUMBER=1", "DATE=1999", "CATALOGNUMBER=x-1"].map(String::from).to_vec();
+            let mut e = FlacEncoder::new_seekable(std::fs::File::create(&source).unwrap(), c).unwrap();
+            e.write_interleaved_left_justified(&samples).unwrap();
+            e.finish().unwrap();
+            let t = crate::decode::probe_file(&source.to_string_lossy()).unwrap().remove(0);
+            let folder = dir.join("out");
+            let s = Settings {
+                codec: Codec::Mka, quality: 5, hybrid: None, precision: 28, bits: None, rate: None, layout: None, foobar_downmix: false, folder: Some(folder.clone()),
+                pattern: "%title%".into(), overwrite: true, input_gain: InputGain::Off, prevent_clipping: true, scan_output: OutputScan::Off, threads: None,
+            };
+            let run = || convert(&t, &s, &Default::default(), &AtomicBool::new(false), &|_| {}).unwrap();
+            let (out, notes) = run();
+            assert_eq!((out.file_name().unwrap().to_str().unwrap(), notes.as_str()), ("b.mka", ""));
+            let path = out.to_string_lossy().into_owned();
+            let mut d = Decoder::open(&path, 0).unwrap();
+            assert_eq!((d.fmt.bits, d.fmt.rate, &d.fmt.chmap[..]), (bits, rate, layout));
+            let rest = |d: &mut Decoder| {
+                let mut got = Vec::new();
+                while let Some(c) = d.next().unwrap() {
+                    got.extend(c.data);
+                }
+                got
+            };
+            assert!(rest(&mut d) == samples, "{bits} bit, {channels} channels");
+            d.seek(0.5).unwrap();
+            assert!(rest(&mut d) == samples[rate as usize / 2 * channels..], "from the middle: {bits} bit, {channels} channels");
+            let read = tags::read(&path).unwrap();
+            let get = |k: &str| read.get(k).map_or("", String::as_str);
+            assert_eq!(["title", "artist", "album", "album artist", "tracknumber", "totaltracks", "discnumber", "date", "catalognumber"].map(get), ["b", "c", "d", "e", "2", "9", "1", "1999", "x-1"]);
+            // Its tags are edited beside it, and not kept for a file that replaces it.
+            let m = crate::decode::probe_file(&path).unwrap().remove(0);
+            assert!((m.duration - 150_001.0 / rate as f64).abs() < 0.002, "{}", m.duration);
+            tags::write_t(&m, &read, &Fields::from([("title".to_string(), "other".to_string())])).unwrap();
+            assert_eq!(tags::read_t(&m).unwrap()["title"], "other");
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2, "the file and barfoo.xml");
+            run();
+            assert_eq!(tags::read_t(&m).unwrap()["title"], "b");
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

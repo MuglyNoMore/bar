@@ -97,6 +97,8 @@ Write what is the case, without dates or history. Figures are for one thread.
 | Sample rate changes | A port of [libsoxr](src/soxr.rs), linear phase, 28-bit by default | None |
 | DSD over DLNA | DSF made on the fly, 3.0 to 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
 | MP3 repair, ReplayGain | [src/mp3fix.rs](src/mp3fix.rs), [src/rg.rs](src/rg.rs), filters in [loudness.rs](src/rg/loudness.rs) | Decodes |
+| MKA from the converter | FLAC's encoder, and the file ([src/mux/mka.rs](src/mux/mka.rs)) | None |
+| MKA of the original track | Cuts songs at TrueHD's major syncs, nothing converted ([src/original.rs](src/original.rs)) | None |
 | MP3 and AAC encoding | Prepares planar PCM, drives the encoders ([src/lossy.rs](src/lossy.rs)) and writes the files ([src/mux](src/mux/mod.rs)) | `libmp3lame`, `aac` |
 | HDMI passthrough | [IEC 61937 bursts](src/spdif/burst.rs) | None |
 

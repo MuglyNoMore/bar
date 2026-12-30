@@ -738,6 +738,19 @@ pub fn follow(from: &str, to: &str, copied: bool) -> Result<()> {
     Ok(())
 }
 
+/// Remove what barfoo.xml holds for a file that another has replaced.
+pub fn forget(path: &str) -> Result<()> {
+    if !sidecar(path) || !xml_path(path).exists() {
+        return Ok(());
+    }
+    let mut mb = Metabase::open(path)?;
+    if !mb.items.is_empty() {
+        mb.items.clear();
+        mb.save()?;
+    }
+    Ok(())
+}
+
 /// The metabase of an image or file, when there is an XML for it.
 pub fn load(path: &str) -> Option<Metabase> {
     if !crate::vfs::exists(&xml_path(path).to_string_lossy()) {

@@ -137,6 +137,14 @@ struct Sync {
     len: usize,
 }
 
+/// Has the stream Dolby Atmos's objects? Only an access unit with a major sync tells.
+pub fn has_atmos(unit: &[u8]) -> Option<bool> {
+    if unit.get(4..7) != Some(&SYNC[..3]) {
+        return None;
+    }
+    Sync::read(&unit[4..]).ok().flatten().map(|s| s.objects.is_some())
+}
+
 const SYNC_BYTES: usize = 28;
 /// After as many major syncs with the same distance the next one is expected there, too.
 const REGULAR: u32 = 4;

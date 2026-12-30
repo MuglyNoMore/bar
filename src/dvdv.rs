@@ -1135,7 +1135,8 @@ pub(crate) mod tests {
             let whole = starts.iter().filter(|s| *s + all[0].len() <= stream.len()).count();
             let mut r = Reader::new(&d.path(), &title, 1).unwrap();
             let mut p = demux::Packet::default();
-            let mut check = |r: &mut Reader, cells: std::ops::Range<i64>| {
+            let check = |r: &mut Reader, cells: std::ops::Range<i64>| {
+                let mut p = demux::Packet::default();
                 for cell in cells {
                     for i in 0..whole {
                         assert!(r.read(&mut p).unwrap(), "{coding:?}: cell {cell}, frame {i}");
@@ -1151,6 +1152,20 @@ pub(crate) mod tests {
             r.until(60.0, 0.0);
             r.jump(20.5).unwrap();
             check(&mut r, 1..3);
+            if coding == Coding::Ac3 {
+                // The converter's copy of a chapter has its frames and no others.
+                let out = crate::testing::Folder::new("dvdv-copy").join("a.mka");
+                std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+                let t = crate::track::Track { path: d.path().into(), subtrack: subtrack(1, 1, 2), ..Default::default() };
+                let said = crate::original::copy(&t, &out, &[], &[], &std::sync::atomic::AtomicBool::new(false), &|_| {}).unwrap();
+                assert_eq!(said, "original AC-3");
+                let mut input = demux::open(out.to_str().unwrap(), demux::Want::Audio).unwrap();
+                for i in 0..whole {
+                    assert!(input.read(&mut p).unwrap() && p.data == all[i + 1], "copied frame {i}");
+                }
+                assert!(!input.read(&mut p).unwrap());
+                std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+            }
         }
     }
 
