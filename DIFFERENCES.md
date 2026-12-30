@@ -16,4 +16,4 @@ Everything else is the same in all three.
 ## The one difference from the pull request
 
 **Playlists are emptied on close unless told otherwise.** In this branch, on Windows, this is so until it is changed in Settings > Library,
-or while no file named `keep-playlist` is beside the program. In the pull request it is off until it is ticked. The code is in `src/db.rs`.
+unless a file named `keep-playlist` is beside the program. In the pull request it is off until it is ticked. The code is in `src/db.rs`.
