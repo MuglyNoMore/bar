@@ -32,11 +32,14 @@ pub enum Codec {
     Aac,
     /// FLAC in a Matroska file.
     Mka,
+    /// The source's own compressed audio in a Matroska file, not converted (`original`).
+    Original,
 }
 
 /// The window remembers a codec by its place here: new ones go to the end.
-pub const CODECS: [(Codec, &str); 5] =
-    [(Codec::Flac, "FLAC"), (Codec::WavPack, "WavPack"), (Codec::Mp3, "MP3 (LAME)"), (Codec::Aac, "AAC (FFmpeg)"), (Codec::Mka, "MKA (FLAC in Matroska)")];
+pub const CODECS: [(Codec, &str); 6] =
+    [(Codec::Flac, "FLAC"), (Codec::WavPack, "WavPack"), (Codec::Mp3, "MP3 (LAME)"), (Codec::Aac, "AAC (FFmpeg)"), (Codec::Mka, "MKA (FLAC in Matroska)"),
+     (Codec::Original, "MKA (original track, not converted)")];
 
 impl Codec {
     pub fn ext(self) -> &'static str {
@@ -45,7 +48,7 @@ impl Codec {
             Codec::WavPack => "wv",
             Codec::Mp3 => "mp3",
             Codec::Aac => "m4a",
-            Codec::Mka => "mka",
+            Codec::Mka | Codec::Original => "mka",
         }
     }
 
@@ -56,6 +59,7 @@ impl Codec {
                 &["Level 0 (fastest)", "Level 1", "Level 2", "Level 3", "Level 4", "Level 5", "Level 6", "Level 7", "Level 8 (smallest)"],
                 5,
             ),
+            Codec::Original => (&["Original, nothing changed"], 0),
             // foobar2000's WavPack preset: compression mode, extra processing off by default.
             Codec::WavPack => (&["Fast", "Normal", "High", "Very high", "High, extra processing", "Very high, extra processing"], 1),
             // foobar2000's LAME slider: CBR 320 at the top, then VBR V0 to V9; V2 by default.
@@ -365,7 +369,7 @@ fn plan(fmt: &PcmFormat, s: &Settings) -> Plan {
             }
             bits = 24;
         }
-        Codec::Flac | Codec::Mka | Codec::WavPack => {}
+        Codec::Flac | Codec::Mka | Codec::WavPack | Codec::Original => {}
     }
     // A rate the format hasn't got becomes the next one up that it has.
     if let Some(spec) = lossy_spec(s.codec, s.quality, layout.len()) {
@@ -647,7 +651,7 @@ fn lossy_spec(codec: Codec, quality: usize, channels: usize) -> Option<lossy::Sp
             q => lossy::Spec::Mp3Vbr((q as u32 - 1).min(9)),
         }),
         Codec::Aac => Some(lossy::Spec::Aac([320, 256, 192, 160, 128][quality.min(4)] * channels.div_ceil(2) as u32)),
-        Codec::Flac | Codec::Mka | Codec::WavPack => None,
+        Codec::Flac | Codec::Mka | Codec::WavPack | Codec::Original => None,
     }
 }
 
@@ -980,6 +984,22 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
         }
     }
 
+    // Tags kept for a file that was replaced would hide the new one's.
+    let forget = |notes: &mut Vec<String>| {
+        if let Err(e) = crate::metabase::forget(&out.to_string_lossy()) {
+            notes.push(format!("old tags in barfoo.xml not removed: {e:#}"));
+        }
+    };
+    if s.codec == Codec::Original {
+        let mut said = String::new();
+        // Atmos is copied, not rendered.
+        let made = crate::config::with_atmos("", || crate::original::copy(t, &tmp, &tags::ffmpeg_pairs(&fields), cancel, &report));
+        place(made.map(|s| said = s))?;
+        let mut notes = vec![said];
+        forget(&mut notes);
+        return Ok((out, notes.join("; ")));
+    }
+
     let mut dec = Decoder::open_for_conversion(&t.path, t.subtrack, s.precision)?;
     let p = plan(&dec.fmt, s);
     if dec.is_from_dsd() && p.rate != dec.fmt.rate {
@@ -1023,10 +1043,7 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
     };
     place(made)?;
     let mut notes = p.notes;
-    // Tags kept for a file that was replaced would hide the new one's.
-    if let Err(e) = crate::metabase::forget(&out.to_string_lossy()) {
-        notes.push(format!("old tags in barfoo.xml not removed: {e:#}"));
-    }
+    forget(&mut notes);
     notes.extend(gain_note);
     if pump.q.clipped > 0 {
         notes.push(format!("{} samples clipped", pump.q.clipped));

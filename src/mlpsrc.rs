@@ -173,6 +173,36 @@ impl Mlp {
         }
     }
 
+    /// The format, once something was read.
+    pub fn format(&self) -> Option<mlp::Format> {
+        self.format
+    }
+
+    /// The next access unit as it is, for a copy: with its time, and whether its sound is that of the one
+    /// before once more. Decoded only to know this. Not to be mixed with `read`, but for a seek between.
+    pub fn original(&mut self) -> Result<Option<(Vec<u8>, f64, bool)>> {
+        let Some((unit, time)) = self.unit()? else { return Ok(None) };
+        if let Some(t) = time.filter(|_| !self.settled) {
+            (self.base, self.count) = (t.max(0.0), 0);
+        }
+        self.data.clear();
+        let got = self.decoder.decode(&unit, &mut self.data);
+        let samples = match self.decoder.format() {
+            Some(f) => {
+                self.settled = true;
+                self.fmt.rate = f.rate;
+                f.unit() as u64
+            }
+            None => 0,
+        };
+        let again = matches!(got, Ok(0)) && self.count > 0;
+        let at = self.base + self.count as f64 / self.fmt.rate.max(1) as f64;
+        if !again {
+            self.count += samples;
+        }
+        Ok(Some((unit, at, again)))
+    }
+
     /// Decode the next access units into `data`. False at the end.
     pub fn read(&mut self) -> Result<bool> {
         self.data.clear();

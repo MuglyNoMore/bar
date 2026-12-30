@@ -232,7 +232,8 @@ pub fn convert(ui: &Rc<Ui>) {
     row(&g, 18, "If a file exists", &exists);
     let note = label("Changed audio is worked on in 64-bit float and dithered (TPDF) when the bit depth goes down. \
                       MP3 and AAC take 24-bit input; MP3 is limited to stereo at 48 kHz, AAC to 96 kHz. \
-                      MKA holds the same lossless audio as FLAC.");
+                      MKA holds the same lossless audio as FLAC, or the \
+                      source's own compressed track as it is, with Dolby Atmos or DTS:X.");
     note.set_wrap(true);
     note.add_css_class("dim-label");
     g.attach(&note, 0, 19, 3, 1);
@@ -283,6 +284,8 @@ pub fn convert(ui: &Rc<Ui>) {
         let (settings, preview, folder, choose, bits, tracks, ff) = (settings.clone(), preview.clone(), folder.clone(), choose.clone(), bits.clone(), tracks.clone(), all_fields.clone());
         let (downmix, downmix_label) = (downmix.clone(), downmix_label.clone());
         let (hybrid, hybrid_label, correction) = (hybrid.clone(), hybrid_label.clone(), correction.clone());
+        // The rows with what can be done to the audio, and their labels.
+        let audio_rows: Vec<gtk::Widget> = [1, 4, 5, 6, 7, 9, 10].iter().flat_map(|r| [g.child_at(0, *r), g.child_at(1, *r)]).flatten().collect();
         Rc::new(move || {
             let s = settings();
             // The downmix choice matters whenever some track loses channels: a smaller
@@ -307,6 +310,16 @@ pub fn convert(ui: &Rc<Ui>) {
             folder.set_sensitive(s.folder.is_some());
             choose.set_sensitive(s.folder.is_some());
             bits.set_sensitive(!s.codec.lossy());
+            // Nothing is changed in an original track.
+            for row in &audio_rows {
+                row.set_visible(s.codec != Codec::Original);
+            }
+            if s.codec == Codec::Original {
+                downmix.set_visible(false);
+                if let Some(l) = &downmix_label {
+                    l.set_visible(false);
+                }
+            }
             if let Some(fields) = ff.borrow().as_ref() {
                 let text: Vec<String> = tracks.iter().zip(fields).map(|(t, f)| convert::output_path(t, f, &s).to_string_lossy().into_owned()).collect();
                 preview.buffer().set_text(&text.join("\n"));

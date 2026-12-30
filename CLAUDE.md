@@ -87,6 +87,7 @@ Write what is the case, without dates or history. Figures are for one thread.
 | DSD over DLNA | DSF made on the fly, 3.0 to 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
 | MP3 repair, ReplayGain | [src/mp3fix.rs](src/mp3fix.rs), [src/rg.rs](src/rg.rs) | Decodes |
 | MKA from the converter | FLAC's encoder | Matroska container ([src/tags/remux.rs](src/tags/remux.rs)) |
+| MKA of the original track | Cuts songs at TrueHD's major syncs, nothing converted ([src/original.rs](src/original.rs)) | Matroska container |
 | MP3 and AAC encoding | Prepares planar PCM and drives the encoders ([src/lossy.rs](src/lossy.rs)) | `libmp3lame`, `aac` |
 | HDMI passthrough, Linux and Android | [Native IEC 61937 bursts](src/spdif/burst.rs) | Packet input and codec profiles |
 | Everything else | | Demuxes and decodes |

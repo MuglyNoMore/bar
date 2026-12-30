@@ -40,6 +40,7 @@ mod metabase;
 mod mlp;
 mod mlpsrc;
 mod mp3fix;
+mod original;
 #[cfg(target_os = "android")]
 mod nfs;
 #[cfg(feature = "gui")]
@@ -115,7 +116,11 @@ fn main() {
         None => ui::run(&[]),
         // convert <flac|wv|mp3|m4a> <quality> <bits|-> <rate|-> <layout index|-> <folder> <paths...>
         Some("convert") if args.len() > 7 => {
-            let codec = convert::CODECS.iter().find(|(c, _)| c.ext() == args[1]).expect("codec").0;
+            // "original": the source's own compressed audio in Matroska.
+            let codec = match args[1].as_str() {
+                "original" => convert::Codec::Original,
+                ext => convert::CODECS.iter().find(|(c, _)| c.ext() == ext).expect("codec").0,
+            };
             let opt = |s: &str| (s != "-").then(|| s.parse::<u32>().expect("number"));
             let settings = convert::Settings {
                 precision: 28,
