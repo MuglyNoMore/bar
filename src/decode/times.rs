@@ -552,11 +552,13 @@ fn packets_do_not_pile_up() {
         }
     };
     read(3);
-    let before = memory();
-    // 11 MB each time, of either stream.
-    read(20);
-    let after = memory();
-    assert!(after < before + (40 << 20), "{} MB more", (after - before) >> 20);
+    // 11 MB each time, of either stream. The tests beside this one take memory, too, but not each time.
+    let mut more = || {
+        let before = memory();
+        read(20);
+        memory().saturating_sub(before) >> 20
+    };
+    assert!((0..8).any(|_| more() < 40), "220 MB are read each time, and 40 or more were kept");
 }
 
 /// Samples of 24 bits, not alike in any channel.

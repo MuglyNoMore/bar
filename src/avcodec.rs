@@ -106,6 +106,13 @@ fn id(codec: Codec) -> Result<ff::AVCodecID> {
     unsafe { ff::avcodec_descriptor_get_by_name(name.as_ptr()).as_ref() }.map(|d| d.id).ok_or_else(|| anyhow!("FFmpeg doesn't know {}", codec.name()))
 }
 
+/// What libavcodec calls the decoder that it takes for a codec: for Opus there are two, whose sound isn't the same to the last bit.
+#[cfg(test)]
+pub fn decoder_name(codec: Codec) -> Option<String> {
+    // SAFETY: what comes back is a constant, and so is its name.
+    unsafe { ff::avcodec_find_decoder(id(codec).ok()?).as_ref().map(|d| std::ffi::CStr::from_ptr(d.name).to_str().unwrap().into()) }
+}
+
 impl Decoder {
     pub fn new(s: &Stream) -> Result<Self> {
         Self::open(&s.params, s.clock, if let Length::Exact(l) = s.length { Some(l) } else { None })
