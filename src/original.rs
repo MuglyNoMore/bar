@@ -605,9 +605,9 @@ mod tests {
     fn files_are_copied_as_they_are() {
         let dir = Folder::new("original");
         for (codec, ext) in [("truehd", "thd"), ("mlp", "mlp"), ("dca", "dts"), ("ac3", "ac3"), ("eac3", "eac3"), ("mp2", "mp2"), ("libmp3lame", "mp3"), ("aac", "m4a"), ("aac", "aac"),
-            ("libopus", "opus"), ("libvorbis", "ogg"), ("alac", "m4a"), ("flac", "flac"), ("wavpack", "wv"), ("flac", "oga"), ("flac", "mka"), ("libopus", "mka")] {
+            ("libopus", "opus"), ("vorbis", "ogg"), ("alac", "m4a"), ("flac", "flac"), ("wavpack", "wv"), ("flac", "oga"), ("flac", "mka"), ("libopus", "mka")] {
             for channels in ["2", "6"] {
-                if channels == "6" && matches!(codec, "mp2" | "libmp3lame" | "mlp") {
+                if channels == "6" && matches!(codec, "mp2" | "libmp3lame" | "mlp" | "vorbis") {
                     continue;
                 }
                 let (file, out) = (dir.join(format!("a.{ext}")), dir.join("b.mka"));

@@ -784,6 +784,8 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
   exclusive mode, `Out::PipeWire` shared mode.
 - A device for which nothing comes is stopped before it runs dry (`hold`), as in exclusive mode it may repeat its last buffer. One that goes away is opened again, and playing goes on from what was heard last
   (`reopen`). Shared mode follows the default device in the same way (`left_behind`). None of this was tried on a real device.
+- Between two exclusive streams with as many bytes a second but another rate and number of channels (192 kHz in stereo, 96 kHz in quad), the mixer has the device for a moment (`open_anew`): AMD's HDMI driver gave
+  loud noise otherwise.
 - `a_device_plays_pauses_and_empties` needs an output that is on: run it with `--ignored`.
 - `windows\setup-deps.ps1` once, then `windows\build.ps1` (`test` runs the tests, `-DaemonOnly` leaves GTK out), `windows\package.ps1`.
   `windows\build-native.ps1` takes the same arguments and builds for this processor alone, into `target\native`.
