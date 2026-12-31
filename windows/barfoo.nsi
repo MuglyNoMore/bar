@@ -72,11 +72,11 @@ Section "barfoo (required)" SecMain
   SectionIn RO
   SetShellVarContext all
   SetOutPath "$INSTDIR"
-  File /r "${STAGE}\*.*"
-  ; Not needed any more.
+  ; From an earlier version. If this one has them too, they come back with the rest.
   Delete "$INSTDIR\libxml2.dll"
   Delete "$INSTDIR\icuuc79.dll"
   Delete "$INSTDIR\icudt79.dll"
+  File /r "${STAGE}\*.*"
   ; Earlier versions had the player in barfoo-app.exe, started by barfoo.exe. The taskbar may have it
   ; pinned, so where there was one it stays, as a copy. (Not a link: an older installer run later writes
   ; different files to the two names.)

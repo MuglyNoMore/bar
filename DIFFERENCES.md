@@ -1,19 +1,16 @@
 # How this version differs from Walrusbonzo/barfoo
 
-This branch, `walrusbonzo-0.1.5-combined`, is Walrusbonzo/barfoo 0.1.2 (main at `f398d9f`) with MuglyNoMore's changes on top. The
-number is only in the branch's name: the program still calls itself 0.1.2.
+This branch, `walrusbonzo-0.1.5-combined`, is Walrusbonzo's main at `810c928` (version 0.1.2, with pull request
+[#5](https://github.com/Walrusbonzo/barfoo/pull/5) merged) plus the changes below. The number 0.1.5 is only in the branch's name: the
+program still calls itself 0.1.2.
 
-| | This branch | Pull request [#5](https://github.com/Walrusbonzo/barfoo/pull/5) | Walrusbonzo main |
-|---|---|---|---|
-| Convert to MKA (FLAC in Matroska) | Yes | Yes | No |
-| Convert to MKA (original track, not converted; keeps Dolby Atmos and DTS:X) | Yes | Yes | No |
-| Setting: empty all playlists when barfoo closes | Yes, **on** by default on Windows | Yes, **off** by default | No, only the tick for a single playlist |
-| `crash.log` beside `barfoo.db` | Yes | Yes | No |
-| Name files from the XML used for tagging | Yes | Yes | No |
+| | This branch | Walrusbonzo main at `810c928` |
+|---|---|---|
+| Setting: empty all playlists when barfoo closes | **On** by default on Windows | **Off** by default |
+| Command prompt when barfoo starts on Windows | No | Yes, until it has loaded (the fix is on their branch `mka-and-crash-log`) |
+| Installer removes libraries left by the 0.1.2 combined setup of December 30 | Yes | No |
 
-Everything else is the same in all three.
+Both MKA formats, the crash log and naming files from the tagging XML are in both.
 
-## The one difference from the pull request
-
-**Playlists are emptied on close unless told otherwise.** In this branch, on Windows, this is so until it is changed in Settings > Library,
-unless a file named `keep-playlist` is beside the program. In the pull request it is off until it is ticked. The code is in `src/db.rs`.
+**Playlists on close.** In this branch, on Windows, they are emptied until this is changed in Settings > Library, unless a file named
+`keep-playlist` is beside the program. The code is in `src/db.rs`.
