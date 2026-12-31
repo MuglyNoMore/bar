@@ -7,6 +7,7 @@
 
 use crate::decode::PcmFormat;
 use anyhow::{anyhow, bail, Context, Result};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{GUID, HRESULT};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -162,6 +163,61 @@ fn open_exclusive(dev: &IMMDevice, w: &WAVEFORMATEXTENSIBLE, buffer_ms: u32) -> 
     Err(last.unwrap())
 }
 
+/// What an exclusive stream asks of the link to the device.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Carrier {
+    rate: u32,
+    channels: u16,
+    container: u16,
+}
+
+impl Carrier {
+    fn of(w: &WAVEFORMATEXTENSIBLE) -> Self {
+        Carrier { rate: w.Format.nSamplesPerSec, channels: w.Format.nChannels, container: w.Format.wBitsPerSample }
+    }
+
+    /// Whether the driver may take a stream of this kind for one like `before`: as many bytes a second, but laid out otherwise.
+    fn mistaken_for(self, before: Carrier) -> bool {
+        let bytes = |c: Carrier| c.rate as u64 * c.channels as u64 * c.container as u64 / 8;
+        self != before && bytes(self) == bytes(before)
+    }
+}
+
+/// The device last opened in exclusive mode, and how.
+static LAST: Mutex<Option<(String, Carrier)>> = Mutex::new(None);
+
+/// Plays a moment of silence through Windows' mixer, which makes the driver set the link up anew.
+fn through_mixer(dev: &IMMDevice) -> windows::core::Result<()> {
+    let client = activate(dev)?;
+    unsafe {
+        let mix = client.GetMixFormat()?;
+        let begun = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, mix, None);
+        CoTaskMemFree(Some(mix as *const _));
+        begun?;
+        let frames = client.GetBufferSize()?;
+        let render = client.GetService::<IAudioRenderClient>()?;
+        render.GetBuffer(frames)?;
+        render.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+        client.Start()?;
+        std::thread::sleep(Duration::from_millis(200));
+        client.Stop()
+    }
+}
+
+/// `open_exclusive`, but not straight after a stream that the driver may take this one for: from 192 kHz in stereo to 96 kHz in
+/// quad, AMD's HDMI driver gave loud noise until the mixer had had the device.
+fn open_anew(dev: &IMMDevice, w: &WAVEFORMATEXTENSIBLE, buffer_ms: u32) -> windows::core::Result<IAudioClient> {
+    let (device, carrier) = (id(dev), Carrier::of(w));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref().is_some_and(|(d, before)| *d == device && carrier.mistaken_for(*before)) {
+        // Where the mixer can't have it, there is still the stream to try.
+        let _ = through_mixer(dev);
+    }
+    let client = open_exclusive(dev, w, buffer_ms)?;
+    *last = Some((device, carrier));
+    Ok(client)
+}
+
 impl DeviceOut {
     pub fn open(device: &str, fmt: &PcmFormat, buffer_ms: u32) -> Result<Self> {
         let dev = find(device)?;
@@ -169,7 +225,7 @@ impl DeviceOut {
         let shared = device == crate::config::PIPEWIRE_DEVICE;
         let (client, map, container, valid) = if let Some(codec) = fmt.spdif {
             let w = bitstream_wave(codec, fmt.rate, fmt.channels).filter(|_| !shared).ok_or_else(|| anyhow!("{device} can't take a {codec} bitstream"))?;
-            let client = open_exclusive(&dev, &w, buffer_ms).map_err(|e| explain(e, device))?;
+            let client = open_anew(&dev, &w, buffer_ms).map_err(|e| explain(e, device))?;
             (client, (0..channels).map(Some).collect(), 16, 16)
         } else if shared {
             let client = activate(&dev).map_err(|e| explain(e, device))?;
@@ -212,7 +268,7 @@ impl DeviceOut {
                 }
                 bail!("{device} does not accept {} Hz, {} bit, {} channels", fmt.rate, fmt.bits, fmt.channels);
             };
-            (open_exclusive(&dev, &w, buffer_ms).map_err(|e| explain(e, device))?, map, container, valid)
+            (open_anew(&dev, &w, buffer_ms).map_err(|e| explain(e, device))?, map, container, valid)
         };
         let (frames, render) = unsafe { (client.GetBufferSize()?, client.GetService::<IAudioRenderClient>()?) };
         let sample_format = SampleFormat { container, valid, shared };
@@ -446,6 +502,18 @@ mod tests {
         assert!(!out.running);
         out.drain();
         assert!(!out.running && out.delay_secs() == 0.0);
+    }
+
+    #[test]
+    fn as_many_bytes_a_second_laid_out_otherwise() {
+        let c = |rate, channels, container| Carrier { rate, channels, container };
+        assert!(c(96_000, 4, 32).mistaken_for(c(192_000, 2, 32)));
+        assert!(c(192_000, 2, 32).mistaken_for(c(96_000, 4, 32)));
+        assert!(!c(96_000, 4, 32).mistaken_for(c(96_000, 4, 32)));
+        assert!(!c(96_000, 6, 32).mistaken_for(c(192_000, 2, 32)));
+        assert!(!c(48_000, 2, 16).mistaken_for(c(44_100, 2, 16)));
+        let w = wave(96_000, 4, 0x33, 32, 24, KSDATAFORMAT_SUBTYPE_PCM);
+        assert_eq!(Carrier::of(&w), c(96_000, 4, 32));
     }
 
     #[test]
