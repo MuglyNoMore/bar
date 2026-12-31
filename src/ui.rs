@@ -2397,8 +2397,8 @@ const APP_ID: &str = "org.barfoo.Player";
 #[cfg(not(windows))]
 const ICON: &str = include_str!("../assets/barfoo.svg");
 
-/// Started from Explorer, barfoo.exe gets a console of its own (it is also the command-line
-/// program): close that. One shared with a shell is left alone.
+/// barfoo.exe itself has no console (`console`), but a copy of it marked as a command-line program gets
+/// one of its own from Explorer: close that. One shared with a shell is left alone.
 #[cfg(windows)]
 fn leave_console() {
     use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
