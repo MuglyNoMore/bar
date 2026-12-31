@@ -17,6 +17,13 @@ pub fn format(pattern: &str, fields: &Fields) -> String {
     out
 }
 
+/// `format`, or None when a field outside `[...]` is missing.
+pub fn complete(pattern: &str, fields: &Fields) -> Option<String> {
+    let mut text = String::new();
+    let (_, missing) = Parser { rest: pattern, fields }.seq(b"", &mut text);
+    (!missing && !text.trim().is_empty()).then_some(text)
+}
+
 struct Parser<'a> {
     rest: &'a str,
     fields: &'a Fields,

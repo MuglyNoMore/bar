@@ -18,6 +18,7 @@ mod config;
 mod speakers;
 mod convert;
 mod crc;
+mod crashlog;
 mod crew;
 mod cue;
 mod db;
@@ -52,6 +53,7 @@ mod mlp;
 mod mlpsrc;
 mod mp3fix;
 mod mux;
+mod original;
 #[cfg(target_os = "android")]
 mod nfs;
 #[cfg(feature = "gui")]
@@ -128,6 +130,7 @@ fn usage() {
 }
 
 fn main() {
+    crashlog::start();
     decode::init();
     isoformat::load();
     // (A name that isn't valid Unicode must not end the program.)
@@ -138,7 +141,11 @@ fn main() {
         None => ui::run(&[]),
         // convert <flac|wv|mp3|m4a> <quality> <bits|-> <rate|-> <layout index|-> <folder> <paths...>
         Some("convert") if args.len() > 7 => {
-            let codec = convert::CODECS.iter().find(|(c, _)| c.ext() == args[1]).expect("codec").0;
+            // "original": the source's own compressed audio in Matroska.
+            let codec = match args[1].as_str() {
+                "original" => convert::Codec::Original,
+                ext => convert::CODECS.iter().find(|(c, _)| c.ext() == ext).expect("codec").0,
+            };
             let opt = |s: &str| (s != "-").then(|| s.parse::<u32>().expect("number"));
             let settings = convert::Settings {
                 precision: 28,
@@ -293,6 +300,11 @@ fn main() {
                 println!("{n:>6}  {label}");
             }
         }
+        // crash [null]: to test the crash log
+        Some("crash") => match args.get(1) {
+            Some(_) => unsafe { std::ptr::null_mut::<u8>().write_volatile(1) },
+            None => unsafe { libc::abort() },
+        },
         Some("probe") if args.len() > 1 => match decode::probe(&args[1]) {
             Ok(t) => println!("{t:#?}"),
             Err(e) => eprintln!("{e:#}"),
