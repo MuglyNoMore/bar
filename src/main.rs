@@ -1,4 +1,6 @@
 #![cfg_attr(target_arch = "arm", feature(stdarch_arm_neon_intrinsics))]
+// A program with a window: Windows would open a console for it otherwise.
+#![cfg_attr(all(windows, feature = "gui", not(test)), windows_subsystem = "windows")]
 // Some parts are only there for the vector code of other CPUs.
 #![cfg_attr(target_arch = "arm", allow(dead_code))]
 // And some variables only change where x86-64's vectors have done the first part.
@@ -15,6 +17,8 @@ mod bench;
 mod bluray;
 mod columns;
 mod config;
+#[cfg(all(windows, feature = "gui"))]
+mod console;
 mod speakers;
 mod convert;
 mod crc;
@@ -130,6 +134,11 @@ fn usage() {
 }
 
 fn main() {
+    // A command, not files to open.
+    #[cfg(all(windows, feature = "gui"))]
+    if std::env::args_os().nth(1).is_some_and(|a| !std::path::Path::new(&a).exists()) {
+        console::attach();
+    }
     crashlog::start();
     decode::init();
     isoformat::load();
