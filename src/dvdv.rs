@@ -1164,6 +1164,7 @@ pub(crate) mod tests {
                     assert!(input.read(&mut p).unwrap() && p.data == all[i + 1], "copied frame {i}");
                 }
                 assert!(!input.read(&mut p).unwrap());
+                drop(input);
                 std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
             }
         }
