@@ -21,7 +21,9 @@ codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"
 ln -s /Applications "$out/Applications"
 cp mac/README.txt "$out/Read me first.txt"
-./check-personal.sh "$out/barfoo.app" "$out/Read me first.txt"
+# What was built here. (GTK names the folder of the server that conda-forge built it on.)
+c=$app/Contents
+./check-personal.sh "$c/MacOS" "$c/Resources" "$c/Info.plist" "$c"/Frameworks/libav* "$c"/Frameworks/libbluray* "$out/Read me first.txt"
 version=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$app/Contents/Info.plist")
 dmg=dist/mac/barfoo-$version-mac.dmg
 rm -f "$dmg"
