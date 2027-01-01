@@ -81,4 +81,5 @@ jobs:
           sleep 5
           bash mac/build.sh test output:: -- --include-ignored --nocapture --test-threads 1
       - name: Tests
+        if: ${{ !cancelled() }}
         run: bash mac/build.sh test

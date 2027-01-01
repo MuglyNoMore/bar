@@ -788,7 +788,7 @@ mod tests {
     fn nothing_is_changed_on_the_way() {
         let device = std::env::var("BARFOO_LOOPBACK").unwrap();
         let dev = find(&device).unwrap();
-        // A busy machine may leave out a block of the recording: then once more. Samples that are changed never pass.
+        // A busy machine may leave out a block: then once more. Samples that are changed never pass.
         let mut again = 6;
         let mut todo = vec![(192_000, 24), (48_000, 24), (96_000, 24), (44_100, 16)];
         while let Some((rate, bits)) = todo.pop() {
@@ -832,7 +832,9 @@ mod tests {
             let on = &rest[silent..rest.len().min(silent + 64)];
             let at = (0..sent.len() - 64).find(|i| on.len() == 64 && sent[*i..].iter().zip(on).all(|(s, g)| same(s, g)));
             println!("{rate} Hz, {bits} bits: at sample {wrong} {silent} silent ones, then on from {at:?}");
-            assert!(at.is_some_and(|at| at > wrong && silent == 0), "not a part of the recording left out");
+            // Left out of the recording, or not played in time by the device, which goes on in step. Had barfoo run dry it
+            // would go on from where it was.
+            assert!(at.is_some_and(|at| at > wrong && (silent == 0 || at == wrong + silent)), "the samples changed, or came too late");
             again -= 1;
             assert!(again > 0, "never a whole recording");
             todo.push((rate, bits));
