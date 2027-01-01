@@ -71,7 +71,8 @@ jobs:
         run: |
           bash mac/setup-deps.sh
           # The tests compare with it.
-          which ffmpeg || brew install -q ffmpeg
+          MAMBA_ROOT_PREFIX=/opt/barfoo-deps/conda /opt/barfoo-deps/src/bin/micromamba create -y -q -c conda-forge -n ffmpeg ffmpeg=9.1
+          echo /opt/barfoo-deps/conda/envs/ffmpeg/bin >> $GITHUB_PATH
       - name: Sound
         # Through a loopback device.
         run: |

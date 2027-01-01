@@ -2457,6 +2457,12 @@ fn within_bundle() {
 pub fn run(files: &[PathBuf]) {
     #[cfg(target_os = "macos")]
     within_bundle();
+    // Drawn with OpenGL, GTK's choice here, the window stayed black on Macs without a graphics card of their own (virtual ones).
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        // SAFETY: no other thread of barfoo's runs yet.
+        unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
+    }
     #[cfg(windows)]
     leave_console();
     #[cfg(windows)]

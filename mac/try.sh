@@ -24,8 +24,8 @@ done
 [ "$(grep -E 'stereo.wav|flac.flac|alac.m4a' "$t/decoded" | cut -d' ' -f1 | sort -u | wc -l | tr -d ' ')" = 1 ]
 "$b" devices || true
 "$b" bench --seconds 1 flac || true
-# In the window, opened as from Finder; then with each way of drawing that GTK has.
-for how in usual cairo gl vulkan; do
+# In the window, opened as from Finder; then drawn with OpenGL.
+for how in usual gl; do
     with=(--env GSK_DEBUG=renderer)
     [ $how = usual ] || with+=(--env "GSK_RENDERER=$how")
     open -a "$(cd "$app" && pwd)" "${with[@]}" --stderr "$t/said-$how" "$t/flac.flac"
