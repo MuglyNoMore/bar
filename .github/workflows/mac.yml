@@ -1,0 +1,69 @@
+name: Mac
+on:
+  push:
+    branches: [mac-port]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, name: arm64 }
+          - { runner: macos-15-intel, name: x86_64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
+      - name: Libraries
+        run: bash mac/setup-deps.sh
+      - name: App
+        run: bash mac/build.sh
+      - name: The app by itself, without the libraries it was built with
+        run: |
+          sudo mv /opt/barfoo-deps /opt/barfoo-away
+          bash mac/try.sh dist/mac/barfoo.app
+          sudo mv /opt/barfoo-away /opt/barfoo-deps
+      - run: tar cf barfoo-${{ matrix.name }}.tar -C dist/mac barfoo.app
+      - uses: actions/upload-artifact@v4
+        with: { name: "app-${{ matrix.name }}", path: "barfoo-${{ matrix.name }}.tar" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "window-${{ matrix.name }}", path: "window*.png", if-no-files-found: ignore }
+      - name: Tests
+        run: bash mac/build.sh test
+  package:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: "app-*", merge-multiple: true }
+      - run: |
+          for a in arm64 x86_64; do mkdir $a; tar xf barfoo-$a.tar -C $a; done
+          bash mac/package.sh arm64/barfoo.app x86_64/barfoo.app
+      - uses: actions/upload-artifact@v4
+        with: { name: installer, path: "dist/mac/*.dmg" }
+  installed:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix: { runner: [macos-15, macos-15-intel] }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: installer }
+      - run: |
+          hdiutil attach -nobrowse -mountpoint /tmp/image barfoo-*.dmg
+          cp -R /tmp/image/barfoo.app /Applications/
+          hdiutil detach /tmp/image
+          bash mac/try.sh /Applications/barfoo.app
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "installed-${{ matrix.runner }}", path: "window*.png", if-no-files-found: ignore }
