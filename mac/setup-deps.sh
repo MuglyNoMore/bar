@@ -14,8 +14,8 @@ mkdir -p "$deps/src"
 cd "$deps/src"
 curl -fsSL "https://micro.mamba.pm/api/micromamba/$conda/latest" | tar xj bin/micromamba
 export MAMBA_ROOT_PREFIX=$deps/conda
-./bin/micromamba create -y -q -c conda-forge -n barfoo \
-    gtk4=4.24.2 glib libglib lame=4.1 libopus libxml2-devel freetype zlib-devel expat \
+./bin/micromamba create -y -c conda-forge -n barfoo \
+    gtk4=4.24.2 glib libglib lame=4.1 libopus libxml2-devel freetype zlib expat \
     pkg-config meson ninja nasm librsvg
 env=$deps/conda/envs/barfoo
 ln -sfn "$env" "$deps/env"
