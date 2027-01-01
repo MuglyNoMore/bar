@@ -24,17 +24,23 @@ done
 [ "$(grep -E 'stereo.wav|flac.flac|alac.m4a' "$t/decoded" | cut -d' ' -f1 | sort -u | wc -l | tr -d ' ')" = 1 ]
 "$b" devices || true
 "$b" bench --seconds 1 flac || true
-# In the window, opened as from Finder.
-open -a "$(cd "$app" && pwd)" "$t/flac.flac"
-sleep 15
-pgrep -fl MacOS/barfoo
-if screencapture -x window.png; then
-    # Small, for the log too.
-    sips -s format jpeg -s formatOptions 60 -Z 1100 window.png --out window.jpg > /dev/null
-    echo "picture: $(base64 -i window.jpg | tr -d '\n')"
-fi
-osascript -e 'tell application "System Events" to get name of windows of process "barfoo"' || true
+# In the window, opened as from Finder; then with each way of drawing that GTK has.
+for how in usual cairo gl vulkan; do
+    with=(--env GSK_DEBUG=renderer)
+    [ $how = usual ] || with+=(--env "GSK_RENDERER=$how")
+    open -a "$(cd "$app" && pwd)" "${with[@]}" --stderr "$t/said-$how" "$t/flac.flac"
+    sleep 15
+    echo "== drawn by $how"
+    pgrep -fl MacOS/barfoo || [ $how != usual ]
+    head -40 "$t/said-$how" || true
+    if screencapture -x "window-$how.png"; then
+        # Small, for the log too.
+        sips -s format jpeg -s formatOptions 60 -Z 1100 "window-$how.png" --out window.jpg > /dev/null
+        echo "picture: $(base64 -i window.jpg | tr -d '\n')"
+    fi
+    pkill -TERM -f MacOS/barfoo || true
+    sleep 2
+done
 ls -la ~/Library/"Application Support"/barfoo
 sqlite3 ~/Library/"Application Support"/barfoo/barfoo.db "select count(*) from tracks" || true
-pkill -TERM -f MacOS/barfoo || true
 cat ~/Library/"Application Support"/barfoo/crash.log 2>/dev/null && exit 1 || true

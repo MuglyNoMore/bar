@@ -58,7 +58,7 @@ while waiting:
 # What GTK reads, and the icons it doesn't have.
 os.makedirs(share + "/glib-2.0")
 shutil.copytree(f"{env}/share/glib-2.0/schemas", share + "/glib-2.0/schemas")
-run(f"{env}/bin/glib-compile-schemas", share + "/glib-2.0/schemas")
+run(f"{deps}/tools/bin/glib-compile-schemas", share + "/glib-2.0/schemas")
 icons = share + "/icons/hicolor/scalable"
 shutil.copytree(top + "/windows/icons", icons + "/actions")
 os.makedirs(icons + "/apps")
@@ -72,7 +72,7 @@ for size in (16, 32, 128, 256, 512):
     for scale in (1, 2):
         name = f"icon_{size}x{size}{'@2x' if scale == 2 else ''}.png"
         n = str(size * scale)
-        run(f"{env}/bin/rsvg-convert", "-a", "-w", n, "-h", n, top + "/assets/barfoo.svg", "-o", f"{iconset}/{name}")
+        run(f"{deps}/tools/bin/rsvg-convert", "-a", "-w", n, "-h", n, top + "/assets/barfoo.svg", "-o", f"{iconset}/{name}")
 run("iconutil", "-c", "icns", iconset, "-o", contents + "/Resources/barfoo.icns")
 shutil.rmtree(iconset)
 
