@@ -759,6 +759,72 @@ mod tests {
         assert_eq!(ring.held(), 0);
     }
 
+    type Proc = extern "C" fn(Id, *const c_void, *const Buffers, *const c_void, *mut Buffers, *const c_void, *mut c_void) -> Status;
+
+    extern "C" {
+        fn AudioDeviceCreateIOProcID(dev: Id, proc: Proc, with: *mut c_void, id: *mut *mut c_void) -> Status;
+        fn AudioDeviceDestroyIOProcID(dev: Id, id: *mut c_void) -> Status;
+        fn AudioDeviceStart(dev: Id, id: *mut c_void) -> Status;
+        fn AudioDeviceStop(dev: Id, id: *mut c_void) -> Status;
+    }
+
+    type Heard = std::sync::Mutex<Vec<f32>>;
+
+    extern "C" fn listen(_: Id, _: *const c_void, from: *const Buffers, _: *const c_void, _: *mut Buffers, _: *const c_void, with: *mut c_void) -> Status {
+        // SAFETY: `with` outlives the listening, and the device gives floats.
+        unsafe {
+            let b = &(*from).first[0];
+            if (*from).number > 0 && !b.data.is_null() {
+                (*with.cast::<Heard>()).lock().unwrap().extend_from_slice(std::slice::from_raw_parts(b.data.cast(), b.bytes as usize / 4));
+            }
+        }
+        0
+    }
+
+    /// What a device that gives back what it plays (BlackHole, named by BARFOO_LOOPBACK) has got: every bit of 24, at the
+    /// music's own rate.
+    #[test]
+    #[ignore = "needs a loopback device"]
+    fn nothing_is_changed_on_the_way() {
+        let device = std::env::var("BARFOO_LOOPBACK").unwrap();
+        let dev = find(&device).unwrap();
+        for (rate, bits) in [(44_100, 16), (96_000, 24), (48_000, 24), (192_000, 24)] {
+            let mut seed = 1u32;
+            let sent: Vec<i32> = (0..rate as usize * 2)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    // Not the lowest value, and never 0.
+                    ((seed >> (32 - bits + 1)) as i32 | 1) << (32 - bits)
+                })
+                .collect();
+            let mut out = DeviceOut::open(&device, &pcm(rate, 2, bits as u16, &[0, 1]), 200).unwrap();
+            assert_eq!(one::<f64>(dev, b"nsrt", GLOBAL), Some(rate as f64));
+            let heard = Heard::default();
+            let mut id = std::ptr::null_mut();
+            // SAFETY: `heard` stays until the listening has ended.
+            unsafe {
+                assert_eq!(AudioDeviceCreateIOProcID(dev, listen, (&raw const heard).cast_mut().cast(), &mut id), 0);
+                assert_eq!(AudioDeviceStart(dev, id), 0);
+            }
+            out.write(&sent).unwrap();
+            out.drain();
+            std::thread::sleep(Duration::from_millis(200));
+            unsafe {
+                AudioDeviceStop(dev, id);
+                AudioDeviceDestroyIOProcID(dev, id);
+            }
+            drop(out);
+            assert_eq!(one::<i32>(dev, b"oink", GLOBAL), Some(-1));
+            let heard: Vec<f32> = heard.into_inner().unwrap();
+            let begin = heard.iter().position(|v| *v != 0.0).expect("nothing was heard");
+            let got = &heard[begin..];
+            assert!(got.len() >= sent.len(), "{rate} Hz: {} samples of {}", got.len(), sent.len());
+            let wrong = sent.iter().zip(got).position(|(s, g)| *s as f64 / 2f64.powi(31) != *g as f64);
+            assert_eq!(wrong, None, "{rate} Hz, {bits} bits");
+            println!("{rate} Hz, {bits} bits: all {} samples as sent", sent.len());
+        }
+    }
+
     /// Silence through a device: it takes its time, stands still when paused, and is empty when told.
     #[test]
     #[ignore = "needs a device"]

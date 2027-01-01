@@ -28,7 +28,11 @@ done
 open -a "$(cd "$app" && pwd)" "$t/flac.flac"
 sleep 15
 pgrep -fl MacOS/barfoo
-screencapture -x window.png || echo "no picture of the screen"
+if screencapture -x window.png; then
+    # Small, for the log too.
+    sips -s format jpeg -s formatOptions 60 -Z 1100 window.png --out window.jpg > /dev/null
+    echo "picture: $(base64 -i window.jpg | tr -d '\n')"
+fi
 osascript -e 'tell application "System Events" to get name of windows of process "barfoo"' || true
 ls -la ~/Library/"Application Support"/barfoo
 sqlite3 ~/Library/"Application Support"/barfoo/barfoo.db "select count(*) from tracks" || true

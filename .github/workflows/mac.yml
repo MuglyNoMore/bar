@@ -34,10 +34,21 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "window-${{ matrix.name }}", path: "window*.png", if-no-files-found: ignore }
+      - name: Sound
+        # Through a loopback device.
+        env: { CARGO_PROFILE_RELEASE_LTO: "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16", BARFOO_LOOPBACK: "BlackHole 2ch" }
+        run: |
+          brew install --cask blackhole-2ch || brew install blackhole-2ch
+          sudo killall coreaudiod || true
+          sleep 5
+          "dist/mac/barfoo.app/Contents/MacOS/barfoo" devices
+          bash mac/build.sh test output:: -- --include-ignored --nocapture --test-threads 1
       - name: Tests
+        env: { CARGO_PROFILE_RELEASE_LTO: "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16" }
         run: bash mac/build.sh test
   package:
     needs: build
+    # Also where a test failed: then its log tells. Without one of the apps it ends by itself.
     if: ${{ !cancelled() }}
     runs-on: macos-15
     steps:
