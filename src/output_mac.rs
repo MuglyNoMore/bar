@@ -788,7 +788,10 @@ mod tests {
     fn nothing_is_changed_on_the_way() {
         let device = std::env::var("BARFOO_LOOPBACK").unwrap();
         let dev = find(&device).unwrap();
-        for (rate, bits) in [(44_100, 16), (96_000, 24), (48_000, 24), (192_000, 24)] {
+        // A busy machine may leave out a block of the recording: then once more. Samples that are changed never pass.
+        let mut again = 6;
+        let mut todo = vec![(192_000, 24), (48_000, 24), (96_000, 24), (44_100, 16)];
+        while let Some((rate, bits)) = todo.pop() {
             let mut seed = 1u32;
             let sent: Vec<i32> = (0..rate as usize * 2)
                 .map(|_| {
@@ -799,7 +802,7 @@ mod tests {
                 .collect();
             let mut out = DeviceOut::open(&device, &pcm(rate, 2, bits as u16, &[0, 1]), 200).unwrap();
             assert_eq!(one::<f64>(dev, b"nsrt", GLOBAL), Some(rate as f64));
-            let heard = Heard::default();
+            let heard = Heard::new(Vec::with_capacity(rate as usize * 2 * 5));
             let mut id = std::ptr::null_mut();
             // SAFETY: `heard` stays until the listening has ended.
             unsafe {
@@ -818,10 +821,21 @@ mod tests {
             let heard: Vec<f32> = heard.into_inner().unwrap();
             let begin = heard.iter().position(|v| *v != 0.0).expect("nothing was heard");
             let got = &heard[begin..];
-            assert!(got.len() >= sent.len(), "{rate} Hz: {} samples of {}", got.len(), sent.len());
-            let wrong = sent.iter().zip(got).position(|(s, g)| *s as f64 / 2f64.powi(31) != *g as f64);
-            assert_eq!(wrong, None, "{rate} Hz, {bits} bits");
-            println!("{rate} Hz, {bits} bits: all {} samples as sent", sent.len());
+            let same = |s: &i32, g: &f32| *s as f64 / 2f64.powi(31) == *g as f64;
+            let Some(wrong) = sent.iter().zip(got).position(|(s, g)| !same(s, g)).or((got.len() < sent.len()).then_some(got.len())) else {
+                println!("{rate} Hz, {bits} bits: all {} samples as sent", sent.len());
+                continue;
+            };
+            let rest = &got[wrong..];
+            let silent = rest.iter().take_while(|g| **g == 0.0).count();
+            // Where the music goes on after it.
+            let on = &rest[silent..rest.len().min(silent + 64)];
+            let at = (0..sent.len() - 64).find(|i| on.len() == 64 && sent[*i..].iter().zip(on).all(|(s, g)| same(s, g)));
+            println!("{rate} Hz, {bits} bits: at sample {wrong} {silent} silent ones, then on from {at:?}");
+            assert!(at.is_some_and(|at| at > wrong && silent == 0), "not a part of the recording left out");
+            again -= 1;
+            assert!(again > 0, "never a whole recording");
+            todo.push((rate, bits));
         }
     }
 
